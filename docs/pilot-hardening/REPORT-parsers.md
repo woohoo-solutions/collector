@@ -175,3 +175,50 @@ both resolvers and the LLDP brief reader without an exception. A long run
 No crash was found in this module by fuzzing; the quadratic
 `_JUNOS_ANNOTATION` it shared with collector.py and inheritance.py is fixed
 under module 1 (`RedactStaysLinearOnLongLines.test_junos_paths`).
+
+## Module 3: configuration inheritance (`netstate/inheritance.py`)
+
+All top-level functions and `_JunosResolver`. Tests: test_parser_fuzz,
+test_collector_collection.
+
+| | mutants | killed (incl. timeout) | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 956 | 313 | 609 | 34 | 32.7% |
+| after | 956 | 943 | 13 | 0 | 98.6% |
+
+No collector test exercised IOS-XR groups before (resolve_iosxr: 9 of 328
+mutants killed). Now one synthetic configuration per platform uses every
+construct the resolver reads or refuses (IOS-XR: regex interface patterns,
+first group to set a knob wins, explicit overrides, non-interface group
+content, an unreadable regex, a group without `end-group`, an apply inside a
+stanza, an undefined group; Junos: `<wildcard>` and quoted patterns, list
+and single-value leaves, nested group-created containers, inactive groups
+and statements, `protect:`, engine groups, every `apply-groups-except` case
+the documentation leaves open, comments, annotations, a stray `}`), and
+`InheritanceGoldens` compares the whole `ResolvedConfig` (lines with their
+line numbers and origins, groups, applications, exceptions, overrides,
+unresolved, structure) and the ledger credit of `resolve`. The expected
+values were generated from the resolver and checked by hand against the
+module's documented semantics; no disagreement was found.
+
+Remaining, all **equivalent**:
+
+- `resolve_iosxr` 132: `_XrPattern.line_no` is never read.
+- `resolve_iosxr` 285: a top-level `!` taken as a one-line stanza is flushed
+  to the same place, and `inherit` ignores a stanza that is no interface.
+- `_junos_tree` 37: `inactive = None` for `False`; only its truth is read.
+- `_is_pattern` 6: `len >= 1` for `> 1`; a one-character word cannot both
+  start with `<` and end with `>`.
+- `_matches` 24: also stripping `X` from a pattern word changes nothing; once
+  its quotes are gone it starts with `<` and ends with `>`.
+- `merge` 51: the origin of an explicit node is always `explicit`, the default.
+- `merge` 62, 157: `keys` is read for membership only.
+- `merge` 97: the default word of an empty key, `""` or `"XXXX"`, is in
+  neither case a single-value knob.
+- `merge` 150, 154, 155: the `path` / `excepted` handed to a container a
+  group creates are read only for explicit statements at that level, and
+  there are none; the contexts were filtered for exceptions before.
+- `resolve` 18: `dataclasses.replace(resolved, device="")` equals `resolved`.
+
+Behaviour recorded, not changed: a stray `;` inside a Junos group is carried
+into the effective configuration as an empty statement, as written.

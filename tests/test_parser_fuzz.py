@@ -611,5 +611,528 @@ class JunosLldpBrief(unittest.TestCase):
         self.assertEqual(readers._far_port("ge-0/0/1", "ge-0/0/9"), "ge-0/0/1")
 
 
+
+# --------------------------------------------------------------------------
+# netstate.inheritance
+# --------------------------------------------------------------------------
+
+# One configuration per platform that uses every construct the resolver reads
+# or refuses. The expected results were generated from the resolver and
+# checked by hand against netstate/inheritance.py's documented semantics:
+# explicit statements win and are recorded as overrides, the first group to
+# set an IOS-XR knob keeps it, a Junos `<pattern>` only adds to statements it
+# matches, inactive groups and statements give nothing, and every case the
+# documentation leaves open is listed as unresolved, not guessed.
+
+XR_GROUPS = """
+ stray indented line before any stanza
+hostname pe1
+group G-BUNDLE
+ interface 'Bundle-Ether.*'
+  mtu 9000
+  load-interval 30
+  ipv4 mtu 1500
+  service-policy input QOS-IN
+  bfd address-family ipv4 fast-detect
+   ! nested comment
+  lldp
+   enable
+  !
+ !
+ interface "GigabitEthernet0/0/0/[0-3]"
+  description from-group
+ !
+ router bgp 65000
+ !
+ interface '([unclosed'
+  mtu 1
+ !
+ interface 'TenGigE.*'
+  mtu 9100
+ !
+end-group
+group G-SECOND
+ interface 'Bundle-Ether1'
+  mtu 1514
+  carrier-delay up 10
+ !
+ interface 'Bundle-Ether2'
+  mtu 1600
+  carrier-delay up 20
+ !
+end-group
+group G-OPEN
+ interface 'x'
+apply-group G-BUNDLE G-SECOND G-MISSING
+!
+interface Bundle-Ether1
+ mtu 9216
+ ipv4 mtu 1500
+ apply-group G-SECOND
+!
+interface Bundle-Ether2
+!
+
+interface TenGigE0/0/0/0
+!
+interface GigabitEthernet0/0/0/1
+ shutdown
+!
+interface GigabitEthernet0/0/0/9
+!
+interface Loopback0
+ ipv4 address 192.0.2.1 255.255.255.255
+!
+end
+"""
+
+JUNOS_GROUPS = """## Last changed by a synthetic author
+groups {
+    G-IF {
+        snmp {
+            contact from-g-if;
+        }
+        interfaces {
+            <ge-*> {
+                mtu 9192;
+                description from-group;
+                unit 0 {
+                    family inet;
+                }
+            }
+            "<xe-*>" {
+                speed 10g;
+            }
+        }
+    }
+    G-SYS {
+        system {
+            host-name from-group;
+            name-server 192.0.2.53;
+            ntp {
+                server 192.0.2.123;
+            }
+            services {
+                ssh {
+                    root-login deny;
+                }
+            }
+            ;
+            apply-groups G-IF;
+            apply-groups-except G-IF;
+        }
+        inactive: snmp {
+            location nowhere;
+        }
+    }
+    re0 {
+        system {
+            host-name r1-re0;
+        }
+    }
+    re1 {
+        system {
+            host-name r1-re1;
+        }
+    }
+    "X-RAY" {
+        system {
+            location LAX;
+        }
+    }
+    inactive: G-OFF {
+        system {
+            location off;
+        }
+    }
+}
+apply-groups [ G-SYS G-MISSING re0 re1 "X-RAY" ];
+apply-groups-except G-SYS;
+apply-groups-except re0;
+
+/* a block comment
+ * over two lines */
+# a hash comment
+system {
+    protect: host-name r1; ## the name
+    name-server 192.0.2.54;
+    protect:time-zone UTC;
+    inactive: protect: domain-name "a:b";
+    syslog{
+        bare word
+    }
+}
+interfaces {
+    apply-groups G-IF;
+    ge-0/0/0 {
+        description explicit;
+    }
+    ge-0/0/1 {
+        apply-groups-except G-IF;
+        mtu 1500;
+    }
+    xe-0/0/0;
+    et-0/0/0 {
+        apply-groups G-IF;
+        apply-groups-except G-IF;
+    }
+    inactive: ge-0/0/2 {
+        mtu 1;
+    }
+}
+protocols {
+    apply-groups-except [ G-IF G-NONE ];
+    lldp {
+        apply-groups G-IF;
+    }
+}
+}
+policy-options;
+"""
+
+XR_EXPECTED = {'lines': [(1, '', 'explicit'),
+           (2, ' stray indented line before any stanza', 'explicit'),
+           (3, 'hostname pe1', 'explicit'),
+           (38, 'group G-OPEN', 'explicit'),
+           (39, " interface 'x'", 'explicit'),
+           (41, '!', 'explicit'),
+           (42, 'interface Bundle-Ether1', 'explicit'),
+           (43, ' mtu 9216', 'explicit'),
+           (44, ' ipv4 mtu 1500', 'explicit'),
+           (45, ' apply-group G-SECOND', 'explicit'),
+           (7, ' load-interval 30', 'group:G-BUNDLE'),
+           (9, ' service-policy input QOS-IN', 'group:G-BUNDLE'),
+           (10, ' bfd address-family ipv4 fast-detect', 'group:G-BUNDLE'),
+           (12, ' lldp', 'group:G-BUNDLE'),
+           (13, '  enable', 'group:G-BUNDLE'),
+           (31, ' carrier-delay up 10', 'group:G-SECOND'),
+           (46, '!', 'explicit'),
+           (47, 'interface Bundle-Ether2', 'explicit'),
+           (6, ' mtu 9000', 'group:G-BUNDLE'),
+           (7, ' load-interval 30', 'group:G-BUNDLE'),
+           (8, ' ipv4 mtu 1500', 'group:G-BUNDLE'),
+           (9, ' service-policy input QOS-IN', 'group:G-BUNDLE'),
+           (10, ' bfd address-family ipv4 fast-detect', 'group:G-BUNDLE'),
+           (12, ' lldp', 'group:G-BUNDLE'),
+           (13, '  enable', 'group:G-BUNDLE'),
+           (35, ' carrier-delay up 20', 'group:G-SECOND'),
+           (48, '!', 'explicit'),
+           (49, '', 'explicit'),
+           (50, 'interface TenGigE0/0/0/0', 'explicit'),
+           (25, ' mtu 9100', 'group:G-BUNDLE'),
+           (51, '!', 'explicit'),
+           (52, 'interface GigabitEthernet0/0/0/1', 'explicit'),
+           (53, ' shutdown', 'explicit'),
+           (17, ' description from-group', 'group:G-BUNDLE'),
+           (54, '!', 'explicit'),
+           (55, 'interface GigabitEthernet0/0/0/9', 'explicit'),
+           (56, '!', 'explicit'),
+           (57, 'interface Loopback0', 'explicit'),
+           (58, ' ipv4 address 192.0.2.1 255.255.255.255', 'explicit'),
+           (59, '!', 'explicit'),
+           (60, 'end', 'explicit')],
+ 'groups_applied': ['G-BUNDLE', 'G-SECOND'],
+ 'groups': [('G-BUNDLE',
+             4,
+             [(4, 'group G-BUNDLE'),
+              (5, " interface 'Bundle-Ether.*'"),
+              (6, '  mtu 9000'),
+              (7, '  load-interval 30'),
+              (8, '  ipv4 mtu 1500'),
+              (9, '  service-policy input QOS-IN'),
+              (10, '  bfd address-family ipv4 fast-detect'),
+              (11, '   ! nested comment'),
+              (12, '  lldp'),
+              (13, '   enable'),
+              (14, '  !'),
+              (15, ' !'),
+              (16, ' interface "GigabitEthernet0/0/0/[0-3]"'),
+              (17, '  description from-group'),
+              (18, ' !'),
+              (19, ' router bgp 65000'),
+              (20, ' !'),
+              (21, " interface '([unclosed'"),
+              (22, '  mtu 1'),
+              (23, ' !'),
+              (24, " interface 'TenGigE.*'"),
+              (25, '  mtu 9100'),
+              (26, ' !'),
+              (27, 'end-group')]),
+            ('G-SECOND',
+             28,
+             [(28, 'group G-SECOND'),
+              (29, " interface 'Bundle-Ether1'"),
+              (30, '  mtu 1514'),
+              (31, '  carrier-delay up 10'),
+              (32, ' !'),
+              (33, " interface 'Bundle-Ether2'"),
+              (34, '  mtu 1600'),
+              (35, '  carrier-delay up 20'),
+              (36, ' !'),
+              (37, 'end-group')])],
+ 'applications': [(40, ['G-BUNDLE', 'G-SECOND', 'G-MISSING'], [])],
+ 'exceptions': [],
+ 'overrides': [(('interface Bundle-Ether1',), 'G-BUNDLE', 6, 'mtu 9000', 43, 'mtu 9216'),
+               (('interface Bundle-Ether1',), 'G-SECOND', 30, 'mtu 1514', 43, 'mtu 9216')],
+ 'unresolved': [(19, 'router bgp 65000', 'group content other than interface blocks'),
+                (21, "interface '([unclosed'", 'a regex Python cannot read'),
+                (38, 'group G-OPEN', 'group without end-group'),
+                (45, 'apply-group G-SECOND', 'apply-group inside a stanza'),
+                (40, 'apply-group G-MISSING', 'no such group')],
+ 'structure': [4, 5, 16, 24, 27, 28, 29, 33, 37, 40]}
+
+JUNOS_EXPECTED = {'lines': [(68, 'system {', 'explicit'),
+           (69, '    host-name r1;', 'explicit'),
+           (70, '    name-server 192.0.2.54;', 'explicit'),
+           (71, '    time-zone UTC;', 'explicit'),
+           (73, '    syslog {', 'explicit'),
+           (74, '        bare word;', 'explicit'),
+           (0, '    }', 'explicit'),
+           (23, '    name-server 192.0.2.53;', 'group:G-SYS'),
+           (24, '    ntp {', 'group:G-SYS'),
+           (25, '        server 192.0.2.123;', 'group:G-SYS'),
+           (0, '    }', 'group:G-SYS'),
+           (27, '    services {', 'group:G-SYS'),
+           (28, '        ssh {', 'group:G-SYS'),
+           (29, '            root-login deny;', 'group:G-SYS'),
+           (0, '        }', 'group:G-SYS'),
+           (0, '    }', 'group:G-SYS'),
+           (32, '    ;', 'group:G-SYS'),
+           (52, '    location LAX;', 'group:X-RAY'),
+           (0, '}', 'explicit'),
+           (77, 'interfaces {', 'explicit'),
+           (79, '    ge-0/0/0 {', 'explicit'),
+           (80, '        description explicit;', 'explicit'),
+           (9, '        mtu 9192;', 'group:G-IF'),
+           (11, '        unit 0 {', 'group:G-IF'),
+           (12, '            family inet;', 'group:G-IF'),
+           (0, '        }', 'group:G-IF'),
+           (0, '    }', 'explicit'),
+           (82, '    ge-0/0/1 {', 'explicit'),
+           (84, '        mtu 1500;', 'explicit'),
+           (0, '    }', 'explicit'),
+           (86, '    xe-0/0/0 {', 'explicit'),
+           (16, '        speed 10g;', 'group:G-IF'),
+           (0, '    }', 'explicit'),
+           (87, '    et-0/0/0 {', 'explicit'),
+           (0, '    }', 'explicit'),
+           (0, '}', 'explicit'),
+           (95, 'protocols {', 'explicit'),
+           (97, '    lldp {', 'explicit'),
+           (0, '    }', 'explicit'),
+           (0, '}', 'explicit'),
+           (102, 'policy-options;', 'explicit')],
+ 'groups_applied': ['G-SYS', 'X-RAY', 'G-IF'],
+ 'groups': [('G-IF',
+             3,
+             [(3, 'G-IF {'),
+              (4, '    snmp {'),
+              (5, '        contact from-g-if;'),
+              (0, '    }'),
+              (7, '    interfaces {'),
+              (8, '        <ge-*> {'),
+              (9, '            mtu 9192;'),
+              (10, '            description from-group;'),
+              (11, '            unit 0 {'),
+              (12, '                family inet;'),
+              (0, '            }'),
+              (0, '        }'),
+              (15, '        "<xe-*>" {'),
+              (16, '            speed 10g;'),
+              (0, '        }'),
+              (0, '    }'),
+              (0, '}')]),
+            ('G-SYS',
+             20,
+             [(20, 'G-SYS {'),
+              (21, '    system {'),
+              (22, '        host-name from-group;'),
+              (23, '        name-server 192.0.2.53;'),
+              (24, '        ntp {'),
+              (25, '            server 192.0.2.123;'),
+              (0, '        }'),
+              (27, '        services {'),
+              (28, '            ssh {'),
+              (29, '                root-login deny;'),
+              (0, '            }'),
+              (0, '        }'),
+              (32, '        ;'),
+              (33, '        apply-groups G-IF;'),
+              (34, '        apply-groups-except G-IF;'),
+              (0, '    }'),
+              (36, '    snmp {'),
+              (37, '        location nowhere;'),
+              (0, '    }'),
+              (0, '}')]),
+            ('re0',
+             40,
+             [(40, 're0 {'), (41, '    system {'), (42, '        host-name r1-re0;'), (0, '    }'), (0, '}')]),
+            ('re1',
+             45,
+             [(45, 're1 {'), (46, '    system {'), (47, '        host-name r1-re1;'), (0, '    }'), (0, '}')]),
+            ('X-RAY',
+             50,
+             [(50, '"X-RAY" {'), (51, '    system {'), (52, '        location LAX;'), (0, '    }'), (0, '}')])],
+ 'applications': [(61, ['G-SYS', 'G-MISSING', 're0', 're1', 'X-RAY'], []),
+                  (78, ['G-IF'], ['interfaces']),
+                  (88, ['G-IF'], ['interfaces', 'et-0/0/0']),
+                  (98, ['G-IF'], ['protocols', 'lldp'])],
+ 'exceptions': [(62, ['G-SYS'], []),
+                (63, ['re0'], []),
+                (83, ['G-IF'], ['interfaces', 'ge-0/0/1']),
+                (89, ['G-IF'], ['interfaces', 'et-0/0/0']),
+                (96, ['G-IF', 'G-NONE'], ['protocols'])],
+ 'overrides': [(('system',), 'G-SYS', 22, 'host-name from-group', 69, 'host-name r1'),
+               (('interfaces', 'ge-0/0/0'), 'G-IF', 10, 'description from-group', 80, 'description explicit')],
+ 'unresolved': [(62,
+                 'apply-groups-except G-SYS',
+                 'apply-groups-except at the top level, which Junos does not accept'),
+                (63, 'apply-groups-except re0', 'apply-groups-except at the top level, which Junos does not accept'),
+                (61, 'apply-groups [ G-SYS G-MISSING re0 re1 "X-RAY" ]', 'no such group G-MISSING'),
+                (61,
+                 'apply-groups [ G-SYS G-MISSING re0 re1 "X-RAY" ]',
+                 're0 applies on one routing engine of re0, re1; which answered is not known'),
+                (61,
+                 'apply-groups [ G-SYS G-MISSING re0 re1 "X-RAY" ]',
+                 're1 applies on one routing engine of re0, re1; which answered is not known'),
+                (33, 'apply-groups G-IF', 'apply-groups inside a group'),
+                (34, 'apply-groups-except G-IF', 'apply-groups-except inside a group'),
+                (88, 'apply-groups G-IF', 'G-IF is applied and excepted at the same level; not applied'),
+                (96, 'apply-groups-except [ G-IF G-NONE ]', 'no such group G-NONE'),
+                (98, 'apply-groups G-IF', 'G-IF is applied below an apply-groups-except that names it; not applied')],
+ 'structure': [61, 62, 63, 78, 83, 88, 89, 96, 98]}
+
+
+def _resolved_summary(resolved):
+    return {
+        "lines": [(l.line_no, l.text, l.origin) for l in resolved.lines],
+        "groups_applied": list(resolved.groups_applied),
+        "groups": [(g.name, g.line_no, [(l.line_no, l.text) for l in g.lines]) for g in resolved.groups],
+        "applications": [(a.line_no, list(a.groups), list(a.context)) for a in resolved.applications],
+        "exceptions": [(a.line_no, list(a.groups), list(a.context)) for a in resolved.exceptions],
+        "overrides": [(o.context, o.group, o.group_line, o.group_text, o.explicit_line, o.explicit_text)
+                      for o in resolved.overridden_by_explicit],
+        "unresolved": [(u.line_no, u.text, u.reason) for u in resolved.unresolved],
+        "structure": list(resolved.structure),
+    }
+
+
+class InheritanceGoldens(unittest.TestCase):
+    maxDiff = None
+
+    def test_iosxr_groups_resolve_whole(self):
+        from netstate.inheritance import resolve_iosxr
+
+        resolved = resolve_iosxr(XR_GROUPS, "pe1")
+        self.assertEqual(_resolved_summary(resolved), XR_EXPECTED)
+        self.assertEqual((resolved.device, resolved.os_name, resolved.inherits), ("pe1", "iosxr", True))
+
+    def test_junos_groups_resolve_whole(self):
+        from netstate.inheritance import resolve_junos
+
+        resolved = resolve_junos(JUNOS_GROUPS, "r1")
+        self.assertEqual(_resolved_summary(resolved), JUNOS_EXPECTED)
+        self.assertEqual((resolved.device, resolved.os_name, resolved.inherits), ("r1", "junos", True))
+
+    def test_text_and_origins_of_the_resolved_configuration(self):
+        from netstate.inheritance import resolve_iosxr
+
+        resolved = resolve_iosxr(XR_GROUPS)
+        self.assertEqual(resolved.text(), "\n".join(text for _, text, _ in XR_EXPECTED["lines"]) + "\n")
+        self.assertEqual(resolved.origins(), {n: o for n, _, o in XR_EXPECTED["lines"] if o != "explicit"})
+        self.assertEqual([(l, l.line_no) for l in resolved.config_lines()],
+                         [(text, n) for n, text, _ in XR_EXPECTED["lines"]])
+        plain = resolve_iosxr("")
+        self.assertEqual((plain.text(), plain.lines, plain.inherits), ("", (), False))
+
+    def test_resolve_credits_the_structure_and_labels_the_device(self):
+        from netstate.inheritance import effective_lines, resolve
+
+        for nested, text, expected in ((False, XR_GROUPS, XR_EXPECTED), (True, JUNOS_GROUPS, JUNOS_EXPECTED)):
+            with self.subTest(nested=nested):
+                resolved, consumed = _consumed(resolve, text, nested, "dev9")
+                self.assertEqual(resolved.device, "dev9")
+                self.assertEqual(consumed, {n: "inheritance.resolve" for n in expected["structure"]})
+                self.assertEqual(resolve(text, nested).device, "")
+                self.assertEqual([(str(l), l.line_no) for l in effective_lines(text, nested)],
+                                 [(t, n) for n, t, _ in expected["lines"]])
+        self.assertEqual(resolve(None, False).lines, ())
+
+    def test_iosxr_knobs_and_items(self):
+        from netstate.inheritance import _xr_items, _xr_knob
+
+        self.assertEqual([_xr_knob(t) for t in ("", "  MTU 9000", "ipv4 address 192.0.2.1/32", "ipv4", "No Shutdown",
+                                                 "service-policy input X", "load-interval 30")],
+                         ["", "mtu", "ipv4 address", "ipv4", "no shutdown", "service-policy input", "load-interval"])
+        body = [(1, "  a"), (2, "   b"), (3, "  !"), (4, ""), (5, "  c"), (6, "    d")]
+        self.assertEqual(_xr_items(body), [[(1, "  a"), (2, "   b")], [(5, "  c"), (6, "    d")]])
+        self.assertEqual(_xr_items([(1, "   x"), (2, "  y")]), [[(1, "   x")], [(2, "  y")]])
+        self.assertEqual(_xr_items([(1, " !"), (2, "")]), [])
+
+    def test_junos_words_patterns_and_matches(self):
+        from netstate.inheritance import _is_pattern, _matches
+
+        self.assertEqual([_is_pattern(w) for w in ("<*>", '"<ge-*>"', "<", "<>", "ge-0/0/0", "<a", "a>")],
+                         [True, True, False, True, False, False, False])
+        self.assertTrue(_matches("ge-0/0/0", "ge-0/0/0"))
+        self.assertTrue(_matches("<ge-*>", "ge-0/0/0"))
+        self.assertTrue(_matches('unit "<*>"', "unit 0"))
+        self.assertFalse(_matches("<ge-*>", "xe-0/0/0"))
+        self.assertFalse(_matches("<ge-*> x", "ge-0/0/0"))
+        self.assertFalse(_matches("ge-0/0/0", "ge-0/0/1"))
+        self.assertFalse(_matches("unit 0", "unit 1"))
+        self.assertFalse(_matches("<GE-*>", "ge-0/0/0"))   # case matters, as on the device
+
+    def test_plain_configurations_keep_their_device_and_os(self):
+        from netstate.inheritance import resolve_iosxr, resolve_junos
+
+        for resolver, os_name in ((resolve_iosxr, "iosxr"), (resolve_junos, "junos")):
+            with self.subTest(os_name=os_name):
+                plain = resolver("a\n b\n")
+                self.assertEqual((plain.device, plain.os_name, [(l.line_no, l.text, l.origin) for l in plain.lines]),
+                                 ("", os_name, [(1, "a", "explicit"), (2, " b", "explicit")]))
+                self.assertEqual(resolver("a\n", "dev9").device, "dev9")
+
+    def test_one_engine_group_alone_is_applied(self):
+        from netstate.inheritance import resolve_junos
+
+        text = "groups {\n    re0 {\n        system {\n            host-name r1-re0;\n        }\n    }\n}\napply-groups re0;\n"
+        resolved = resolve_junos(text)
+        self.assertEqual(resolved.text(), "system {\n    host-name r1-re0;\n}\n")
+        self.assertEqual(resolved.unresolved, ())
+
+    def test_two_groups_setting_one_knob_is_no_override(self):
+        from netstate.inheritance import resolve_junos
+
+        text = ("groups {\n    a {\n        system {\n            host-name one;\n        }\n    }\n"
+                "    b {\n        system {\n            host-name two;\n        }\n    }\n}\napply-groups [ a b ];\n")
+        resolved = resolve_junos(text)
+        self.assertEqual(resolved.text(), "system {\n    host-name one;\n}\n")
+        self.assertEqual(resolved.overridden_by_explicit, ())
+
+    def test_apply_names_read_only_an_apply_leaf(self):
+        from netstate.inheritance import _apply_names, _except_names, _junos_tree
+
+        leaf, block, other, empty = _junos_tree('apply-groups [ "g1" g2 ];\napply-groups g3 {\n}\nhost-name x;\n;\n')
+        self.assertEqual(_apply_names(leaf), ["g1", "g2"])
+        self.assertIsNone(_apply_names(block))
+        self.assertIsNone(_apply_names(other))
+        self.assertIsNone(_apply_names(empty))
+        self.assertEqual(_except_names(_junos_tree("apply-groups-except g4;\n")[0]), ["g4"])
+
+    def test_quoted_and_unusual_words_in_patterns(self):
+        from netstate.inheritance import _is_pattern, _matches
+
+        self.assertFalse(_is_pattern("X<a>"))
+        self.assertTrue(_matches("<ge-*>", '"ge-0/0/0"'))
+        self.assertFalse(_matches("<ge*>", "Xge"))
+
+    def test_a_flag_is_cut_at_its_own_colon_only(self):
+        from netstate.inheritance import _junos_tree
+
+        node, = _junos_tree('protect: inactive: description "a:b:c";\n')
+        self.assertEqual((node.text, node.inactive), ('description "a:b:c"', True))
+
+
 if __name__ == "__main__":
     unittest.main()

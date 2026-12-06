@@ -1706,5 +1706,399 @@ class VrfNamesAndNeighbourTables(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertEqual(neighbour_tables(other), [])
 
+
+# --------------------------------------------------------------------------
+# netstate.naming: interface and hostname spellings
+# --------------------------------------------------------------------------
+
+# name -> (normalise_interface with no OS, iosxr, junos, nxos; abbreviate_interface;
+#          is_interface_name; interface_capacity; interface_match_key; is_loopback, is_tunnel, is_physical)
+INTERFACE_TABLE = {'Gi0/0/0/0': ('GigabitEthernet0/0/0/0',
+               'GigabitEthernet0/0/0/0',
+               'Gi0/0/0/0',
+               'Gi0/0/0/0',
+               'Gi0/0/0/0',
+               True,
+               1000,
+               ('1000', '0/0/0/0'),
+               False,
+               False,
+               True),
+ 'gi0/1': ('GigabitEthernet0/1',
+           'GigabitEthernet0/1',
+           'gi0/1',
+           'gi0/1',
+           'gi0/1',
+           True,
+           1000,
+           ('1000', '0/1'),
+           False,
+           False,
+           True),
+ 'GigabitEthernet1': ('GigabitEthernet1',
+                      'GigabitEthernet1',
+                      'GigabitEthernet1',
+                      'GigabitEthernet1',
+                      'Gi1',
+                      True,
+                      1000,
+                      ('1000', '1'),
+                      False,
+                      False,
+                      True),
+ 'Te0/0/0/1': ('TenGigabitEthernet0/0/0/1',
+               'TenGigE0/0/0/1',
+               'Te0/0/0/1',
+               'Te0/0/0/1',
+               'Te0/0/0/1',
+               True,
+               10000,
+               ('10000', '0/0/0/1'),
+               False,
+               False,
+               True),
+ 'TenGigE0/0/0/1': ('TenGigE0/0/0/1',
+                    'TenGigE0/0/0/1',
+                    'TenGigE0/0/0/1',
+                    'TenGigE0/0/0/1',
+                    'Te0/0/0/1',
+                    True,
+                    10000,
+                    ('10000', '0/0/0/1'),
+                    False,
+                    False,
+                    True),
+ 'TenGigabitEthernet1/1': ('TenGigabitEthernet1/1',
+                           'TenGigE1/1',
+                           'TenGigabitEthernet1/1',
+                           'TenGigabitEthernet1/1',
+                           'Te1/1',
+                           True,
+                           10000,
+                           ('10000', '1/1'),
+                           False,
+                           False,
+                           True),
+ 'Hu0/0/0/0': ('HundredGigE0/0/0/0',
+               'HundredGigE0/0/0/0',
+               'Hu0/0/0/0',
+               'Hu0/0/0/0',
+               'Hu0/0/0/0',
+               True,
+               100000,
+               ('100000', '0/0/0/0'),
+               False,
+               False,
+               True),
+ 'BE10': ('BE10', 'Bundle-Ether10', 'BE10', 'BE10', 'BE10', True, None, ('be', '10'), False, False, True),
+ 'Bundle-Ether10.100': ('Bundle-Ether10.100',
+                        'Bundle-Ether10.100',
+                        'Bundle-Ether10.100',
+                        'Bundle-Ether10.100',
+                        'BE10.100',
+                        True,
+                        None,
+                        ('bundle-ether', '10.100'),
+                        False,
+                        False,
+                        True),
+ 'Po1': ('Port-channel1',
+         'Po1',
+         'Po1',
+         'Port-channel1',
+         'Po1',
+         True,
+         None,
+         ('port-channel', '1'),
+         False,
+         False,
+         True),
+ 'Port-channel1': ('Port-channel1',
+                   'Port-channel1',
+                   'Port-channel1',
+                   'Port-channel1',
+                   'Po1',
+                   True,
+                   None,
+                   ('port-channel', '1'),
+                   False,
+                   False,
+                   True),
+ 'tt5': ('tt5', 'Tunnel-te5', 'tt5', 'tt5', 'tt5', True, None, ('tt', '5'), False, False, True),
+ 'tunnel-te5': ('Tunnel-te5',
+                'Tunnel-te5',
+                'Tunnel-te5',
+                'Tunnel-te5',
+                'tt5',
+                True,
+                None,
+                ('tunnel-te', '5'),
+                False,
+                True,
+                False),
+ 'Lo0': ('Loopback0', 'Loopback0', 'Lo0', 'Loopback0', 'Lo0', True, None, ('loopback', '0'), True, False, False),
+ 'Loopback0': ('Loopback0',
+               'Loopback0',
+               'Loopback0',
+               'Loopback0',
+               'Lo0',
+               True,
+               None,
+               ('loopback', '0'),
+               True,
+               False,
+               False),
+ 'lo0.0': ('lo0', 'lo0', 'lo0', 'lo0', 'lo0.0', True, None, ('lo', '0'), True, False, False),
+ 'ge-0/0/0.0': ('ge-0/0/0',
+                'ge-0/0/0',
+                'ge-0/0/0',
+                'ge-0/0/0',
+                'ge-0/0/0.0',
+                True,
+                1000,
+                ('1000', '0/0/0'),
+                False,
+                False,
+                True),
+ 'ge-0/0/0.5': ('ge-0/0/0.5',
+                'ge-0/0/0.5',
+                'ge-0/0/0.5',
+                'ge-0/0/0.5',
+                'ge-0/0/0.5',
+                True,
+                1000,
+                ('1000', '0/0/0.5'),
+                False,
+                False,
+                True),
+ 'xe-0/0/1': ('xe-0/0/1',
+              'xe-0/0/1',
+              'xe-0/0/1',
+              'xe-0/0/1',
+              'xe-0/0/1',
+              True,
+              10000,
+              ('10000', '0/0/1'),
+              False,
+              False,
+              True),
+ 'ae0.0': ('ae0', 'ae0', 'ae0', 'ae0', 'ae0.0', True, None, ('ae', '0'), False, False, True),
+ 'irb.100': ('irb.100', 'irb.100', 'irb.100', 'irb.100', 'irb.100', True, None, ('irb.100', ''), False, False, False),
+ 'Eth1/1': ('Ethernet1/1',
+            'Eth1/1',
+            'Eth1/1',
+            'Ethernet1/1',
+            'Et1/1',
+            True,
+            None,
+            ('ethernet', '1/1'),
+            False,
+            False,
+            True),
+ 'mgmt0': ('mgmt0', 'mgmt0', 'mgmt0', 'mgmt0', 'mg0', True, None, ('mgmt', '0'), False, False, False),
+ 'Vlan10': ('Vlan10', 'Vlan10', 'Vlan10', 'Vlan10', 'Vlan10', True, None, ('vlan', '10'), False, False, False),
+ 'Twe1/0/1': ('TwentyFiveGigE1/0/1',
+              'TwentyFiveGigE1/0/1',
+              'Twe1/0/1',
+              'Twe1/0/1',
+              'Tw1/0/1',
+              True,
+              25000,
+              ('25000', '1/0/1'),
+              False,
+              False,
+              True),
+ 'TwentyFiveGigE1/0/1': ('TwentyFiveGigE1/0/1',
+                         'TwentyFiveGigE1/0/1',
+                         'TwentyFiveGigE1/0/1',
+                         'TwentyFiveGigE1/0/1',
+                         'Twe1/0/1',
+                         True,
+                         25000,
+                         ('25000', '1/0/1'),
+                         False,
+                         False,
+                         True),
+ 'FH0/0/0/0': ('FH0/0/0/0',
+               'FourHundredGigE0/0/0/0',
+               'FH0/0/0/0',
+               'FH0/0/0/0',
+               'FH0/0/0/0',
+               True,
+               None,
+               ('fh', '0/0/0/0'),
+               False,
+               False,
+               True),
+ 'FourHundredGigE0/0/0/0': ('FourHundredGigE0/0/0/0',
+                            'FourHundredGigE0/0/0/0',
+                            'FourHundredGigE0/0/0/0',
+                            'FourHundredGigE0/0/0/0',
+                            'FH0/0/0/0',
+                            True,
+                            400000,
+                            ('400000', '0/0/0/0'),
+                            False,
+                            False,
+                            True),
+ 'Tu1': ('Tunnel1', 'Tunnel1', 'Tu1', 'Tunnel1', 'Tu1', True, None, ('tunnel', '1'), False, True, True),
+ 'Mg0/RP0/CPU0/0': ('Management0/RP0/CPU0/0',
+                    'MgmtEth0/RP0/CPU0/0',
+                    'Mg0/RP0/CPU0/0',
+                    'Mg0/RP0/CPU0/0',
+                    'Mg0/RP0/CPU0/0',
+                    True,
+                    None,
+                    ('management', '0/RP0/CPU0/0'),
+                    False,
+                    False,
+                    False),
+ 'MgmtEth0/RP0/CPU0/0': ('MgmtEth0/RP0/CPU0/0',
+                         'MgmtEth0/RP0/CPU0/0',
+                         'MgmtEth0/RP0/CPU0/0',
+                         'MgmtEth0/RP0/CPU0/0',
+                         'Mg0/RP0/CPU0/0',
+                         True,
+                         None,
+                         ('mgmteth', '0/RP0/CPU0/0'),
+                         False,
+                         False,
+                         False),
+ 'foo1': ('foo1', 'foo1', 'foo1', 'foo1', 'fo1', False, None, ('foo', '1'), False, False, True),
+ '': ('', '', '', '', '', False, None, ('', ''), False, False, False),
+ '  Gi1  ': ('GigabitEthernet1',
+             'GigabitEthernet1',
+             'Gi1',
+             'Gi1',
+             '  Gi1  ',
+             True,
+             1000,
+             ('1000', '1'),
+             False,
+             False,
+             True),
+ 'ap1': ('AppGigabitEthernet1',
+         'ap1',
+         'ap1',
+         'ap1',
+         'ap1',
+         False,
+         None,
+         ('appgigabitethernet', '1'),
+         False,
+         False,
+         True),
+ 'ce0/1': ('Cellular0/1', 'ce0/1', 'ce0/1', 'ce0/1', 'ce0/1', True, None, ('cellular', '0/1'), False, False, True),
+ '1/1': ('1/1', '1/1', '1/1', '1/1', '1/1', False, None, ('1/1', ''), False, False, True),
+ 'em0': ('em0', 'em0', 'em0', 'em0', 'em0', True, None, ('em', '0'), False, False, False),
+ 'fxp0': ('fxp0', 'fxp0', 'fxp0', 'fxp0', 'fxp0', True, None, ('fxp', '0'), False, False, False),
+ 'Nu0': ('Null0', 'Null0', 'Nu0', 'Null0', 'Nu0', True, None, ('null', '0'), False, False, True),
+ 'Null0': ('Null0', 'Null0', 'Null0', 'Null0', 'Nu0', True, None, ('null', '0'), False, False, False),
+ 'TwoHundredGigE0/0/0/0': ('TwoHundredGigE0/0/0/0',
+                           'TwoHundredGigE0/0/0/0',
+                           'TwoHundredGigE0/0/0/0',
+                           'TwoHundredGigE0/0/0/0',
+                           'TH0/0/0/0',
+                           True,
+                           200000,
+                           ('200000', '0/0/0/0'),
+                           False,
+                           False,
+                           True)}
+
+HOSTNAME_TABLE = {'pe1.example.net': ('pe1', 'pe1'),
+ 'PE1': ('PE1', 'pe1'),
+ 'pe1(FOC1234)': ('pe1', 'pe1'),
+ 'pe1-re0': ('pe1-re0', 'pe1'),
+ 'Router': ('Router', 'router'),
+ '': ('', ''),
+ ' sw-1 ': ('sw-1', 'sw-1'),
+ 'r1.lab.example.com': ('r1', 'r1'),
+ '...': ('', '')}
+
+# abbreviate_interface is a diagram-label shortener; these types' labels do
+# not read back as the same interface on their platform (REPORT-parsers.md).
+ABBREVIATION_ROUND_TRIP_EXCEPTIONS = {("iosxr", "tunnel-ip"), ("nxos", "Ethernet"), ("nxos", "mgmt"), ("nxos", "nve"),
+                                      ("asa", "BVI"), ("asa", "Redundant")}
+
+
+class InterfaceAndHostnameSpellings(unittest.TestCase):
+    maxDiff = None
+
+    def test_the_interface_table(self):
+        from netstate import naming as N
+
+        for name, expected in INTERFACE_TABLE.items():
+            with self.subTest(name=name):
+                self.assertEqual((N.normalise_interface(name), N.normalise_interface(name, "iosxr"),
+                                  N.normalise_interface(name, "junos"), N.normalise_interface(name, "nxos"),
+                                  N.abbreviate_interface(name), N.is_interface_name(name), N.interface_capacity(name),
+                                  N.interface_match_key(name), N.is_loopback(name), N.is_tunnel(name), N.is_physical(name)),
+                                 expected)
+        self.assertEqual((N.normalise_interface(None), N.abbreviate_interface(None), N.interface_capacity(None),
+                          N.interface_match_key(None), N.is_interface_name(None)), ("", "", None, ("", ""), False))
+
+    def test_capacity_labels(self):
+        from netstate.naming import capacity_label
+
+        self.assertEqual([capacity_label(x) for x in (None, 0, 100, 1000, 1500, 10000, 400000)],
+                         ["capacity not known", "capacity not known", "100 Mbit/s", "1 Gbit/s", "1500 Mbit/s",
+                          "10 Gbit/s", "400 Gbit/s"])
+
+    def test_the_hostname_table_and_natural_order(self):
+        from netstate import naming as N
+
+        for name, expected in HOSTNAME_TABLE.items():
+            with self.subTest(name=name):
+                self.assertEqual((N.normalise_hostname(name), N.hostname_key(name)), expected)
+        self.assertEqual((N.normalise_hostname(None), N.hostname_key(None)), ("", ""))
+        self.assertEqual(sorted(["r10", "r2", "R2", "r01", "10.0.0.4:0", "r1", "Gi1/\u00b2"], key=N.natural_key),
+                         ["10.0.0.4:0", "Gi1/\u00b2", "r01", "r1", "R2", "r2", "r10"])
+        # An address and an IS-IS system id are no dotted hostnames to cut; a name that is only a suffix stays.
+        self.assertEqual([N.normalise_hostname(h) for h in ("192.0.2.1", "1921.6800.1001")], ["192.0.2.1", "1921.6800.1001"])
+        self.assertEqual(N.hostname_key("-re1"), "-re1")
+        self.assertFalse(N.is_loopback("lo"))
+        self.assertEqual(sorted(["a1", "_1"], key=N.natural_key), ["_1", "a1"])
+        # A superscript digit is a digit to str.isdigit() but not to `\d` or int(): it raised (found by the long fuzz run).
+        self.assertEqual(sorted(["r\u00b9", "\u00b9", "r1"], key=N.natural_key), ["r1", "r\u00b9", "\u00b9"])
+
+    def test_every_abbreviation_reads_back_on_its_platform(self):
+        """The brief's round trip: short form -> full form -> label -> the same interface, per platform."""
+        from netstate import naming as N
+        from netstate.platforms import PLATFORMS
+
+        failing = set()
+        for platform in PLATFORMS:
+            for short, full in platform.abbreviations.items():
+                for rest in ("0/0/0/1", "1", "0/1.100"):
+                    name = N.normalise_interface(full + rest, platform.key)
+                    with self.subTest(os=platform.key, short=short, rest=rest):
+                        self.assertEqual(N.normalise_interface(short + rest, platform.key), name)
+                        self.assertTrue(N.is_interface_name(name))
+                    back = N.normalise_interface(N.abbreviate_interface(name), platform.key)
+                    if N.interface_match_key(back, platform.key) != N.interface_match_key(name, platform.key):
+                        failing.add((platform.key, full))
+        self.assertEqual(failing, ABBREVIATION_ROUND_TRIP_EXCEPTIONS)
+
+
+@requires_hypothesis
+class NamingProperties(unittest.TestCase):
+    if st is not None:
+        @given(st.text(alphabet=st.characters(codec=None), max_size=60), st.sampled_from([None, "iosxe", "iosxr", "junos", "nxos", "asa", "x"]))
+        def test_any_name_is_read(self, name, os_name):
+            from netstate import naming as N
+
+            normalised = N.normalise_interface(name, os_name)
+            self.assertIsInstance(normalised, str)
+            self.assertEqual(N.normalise_interface(normalised, os_name), normalised)   # idempotent
+            self.assertIsInstance(N.abbreviate_interface(name), str)
+            key = N.interface_match_key(name, os_name)
+            self.assertTrue(isinstance(key, tuple) and len(key) == 2)
+            capacity = N.interface_capacity(name)
+            self.assertTrue(capacity is None or capacity > 0)
+            self.assertIsInstance(N.normalise_hostname(name), str)
+            self.assertEqual(N.hostname_key(N.hostname_key(name)), N.hostname_key(name))
+            N.natural_key(name)
+
 if __name__ == "__main__":
     unittest.main()

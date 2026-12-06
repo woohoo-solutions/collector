@@ -340,3 +340,99 @@ neighbour-table layouts.
 Remaining, all **equivalent**: `vrf_names_from_config` 10 (`"XXXX"` declares
 no VRF), `config_stanzas` 3 (`current = None` for `[]`, read only for truth),
 `config_stanzas` 8 (`nested=None` for `False`; `resolve` takes its truth).
+
+## Module 7: interface and hostname spellings (`netstate/naming.py`, part)
+
+Covered: `normalise_interface`, `abbreviate_interface`, `_is_fixed_type`,
+`_starts_with_type`, `is_interface_name`, `interface_capacity`,
+`interface_match_key`, `capacity_label`, `is_loopback`, `is_tunnel`,
+`hostname_key`, `normalise_hostname`, `natural_key`. Tests: test_parser_fuzz,
+test_platforms, test_crawl, test_collector_collection, test_nxos_field_run.
+
+| | mutants | killed | survived | no tests | score |
+|---|---|---|---|---|---|
+| whole module, before | 669 | 62 | 33 | 574 | 9.3% |
+| covered functions, after | 202 | 189 | 13 | 0 | 93.6% |
+
+`InterfaceAndHostnameSpellings` pins a table of 42 interface spellings
+(abbreviated, full, Junos units, bundles, management and internal ports,
+unknown types, padding) through every function above with no OS and as
+IOS-XR, Junos and NX-OS read them, a hostname table, and the natural order.
+Property (`NamingProperties`): any string is read by each of them without
+an exception; `normalise_interface` and `hostname_key` are idempotent.
+
+### Bug fixed (regression test fails before the fix)
+
+5. **`natural_key` raised on a superscript digit.** It split names on `\d`
+   and called `int()` on every part `str.isdigit()` accepted; `¹` is a digit
+   to `isdigit()` but neither to `\d` nor to `int()`, so a name holding one
+   raised ValueError, which the function's own docstring says must never
+   happen (it would take a whole diagram down). Now `isdecimal()`, which
+   agrees with `\d`. Found by the long fuzz profile. Test:
+   `test_the_hostname_table_and_natural_order`.
+
+### The round trip the brief asked for
+
+Short form → full form holds for every abbreviation of every platform, and
+every full form is an interface name. Full form → `abbreviate_interface` →
+`normalise_interface` gives back the same interface except for six types,
+pinned in `ABBREVIATION_ROUND_TRIP_EXCEPTIONS` so any change shows:
+IOS-XR `tunnel-ip` (labelled `tu`, read back as `Tunnel`), NX-OS `Ethernet`
+(`Et`; NX-OS reads `Eth`), `mgmt` (`mg`), `nve` (`nv`), ASA `BVI` (`BV`) and
+`Redundant` (`Re`). `abbreviate_interface` is a diagram-label shortener the
+collector itself never calls, so its output was not changed from here; if a
+label is ever parsed back, give it the platform and use the platform's own
+abbreviation.
+
+Also recorded: `is_physical` judges the spelling it is given, so `Tu1` is
+physical while `Tunnel1` is not, and `Nu0` while `Null0` is not. Callers
+that pass names unnormalised get the wrong answer; not changed here.
+
+Remaining, all **equivalent**: `normalise_interface` 29, 33 (no platform
+abbreviation expands to a spelling whose case differs from the canonical
+table's); `abbreviate_interface` 4 (`"XXXX"` is no interface), 19, 20, 21
+(`Port-channel` falls through to `prefix[:2]`, which is `Po` as well);
+`is_interface_name` 4, `is_loopback` 4, `is_tunnel` 4 (`"XXXX"` defaults);
+`natural_key` 7, 8, 9 (the constants inside each run's tag never decide an
+order the first tag has not), 19 (keeping empty runs adds an empty word run
+at each end of a name, which ties).
+
+Not covered: the rest of naming.py, the hostname convention and site
+heuristics (`_is_role_word` through `_strip_leading_role`, `location_codes`,
+`site_of`, `site_groups`, `device_name_index`, `NameIndex`), and
+`is_physical`, `is_internal`, the VRF and built-in-name predicates, and
+`is_system_id` / `is_chassis_id` beyond what the tables reach: about 470
+mutants. They name and group devices for documents rather than read device
+output, and covering them in a reasonable time was not possible within this
+run's budget.
+
+## Summary
+
+| module | before | after | bugs fixed |
+|---|---|---|---|
+| redaction (collector.py) | 92.4% | 99.6% | 2 (secret leak; quadratic regexes, also in readers/inheritance) |
+| readers.py | 34.1% | 97.8% | 0 |
+| inheritance.py | 32.7% | 98.6% | 0 |
+| platforms.py (readers) | 31.7% | 98.1% | 2 (MTU crash on `²`; bool read as serial) |
+| testbed.py | 24.4% | 93.6% | 0 |
+| collector.py (stanzas, banners, VRFs, neighbours) | 63.4% | 97.9% | 0 |
+| naming.py (interface and hostname spellings) | 9.3% (whole module) | 93.6% (covered functions) | 1 (`natural_key` crash) |
+
+Every survivor in the covered functions is listed above as equivalent with a
+reason. Not covered at all: the remainder of naming.py (above), and
+collector.py beyond the functions named in modules 1 and 6 (sessions, login
+and enable dialogs, collection, manifest), export.py and store.py, which
+the brief put out of scope.
+
+Hand-overs:
+
+- CI: install `-c constraints/dev.txt hypothesis` in `tests.yml` so the
+  property tests run there instead of skipping (owner of CI).
+- `netstate/export.py:617`: the `isdigit()`/`int()` pattern fixed twice here
+  (owner of export).
+- `credential_set_of` and YAML merge keys (module 5), and the six
+  abbreviation round-trip exceptions (module 7): design decisions for the
+  owner.
+- The two commits before this work on the branch (the briefs) carry no
+  `Signed-off-by`, so `tools/check_dco.sh origin/main HEAD` fails on them;
+  every commit of this work is signed off.

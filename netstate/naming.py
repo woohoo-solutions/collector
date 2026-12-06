@@ -1027,8 +1027,10 @@ def natural_key(name: str) -> tuple:
     by whichever end reported it, and drawn twice. The name as spelled settles
     that tie, and only that, so R2 still sorts before R10.
     """
+    # isdecimal(), not isdigit(): a superscript `¹` is a digit to isdigit()
+    # but neither to `\d` nor to int(), and it raised here.
     runs = tuple(
-        (0, int(part), "") if part.isdigit() else (1, 0, part.lower())
+        (0, int(part), "") if part.isdecimal() else (1, 0, part.lower())
         for part in re.split(r"(\d+)", str(name))
         if part != ""
     )

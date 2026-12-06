@@ -86,7 +86,9 @@ def _hostname_from(snapshot: Any, device: str, declared_os: str) -> str:
     return platform.version(snapshot.state(device, VERSION_COMMAND)).hostname
 
 
-_JUNOS_ANNOTATION = re.compile(r"\s*##.*$")
+# From the start of a run of blanks only: from each position in a long run
+# it was quadratic, and a match inside a run is one from its start.
+_JUNOS_ANNOTATION = re.compile(r"(?<!\s)\s*##.*$")
 
 
 def junos_paths(config: str, inherit: bool = True) -> list[list[str]]:

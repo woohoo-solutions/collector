@@ -1,0 +1,128 @@
+# Pilot hardening: mutation testing and fuzzing of the collector's parsers
+
+Scope: the text readers in this repository (package `netstate`), worked in
+the brief's order: redaction first, then the structure readers. The brief
+(BRIEF-parsers.md) is deleted; this report replaces it.
+
+## How to reproduce
+
+```bash
+pip install -c constraints/py3.12.txt -c constraints/dev.txt -e . hypothesis mutmut pytest
+python -m unittest discover -s tests -t .                      # property tests in their short profile
+NETSTATE_FUZZ=long python -m unittest tests.test_parser_fuzz   # long profile, randomised
+python tools/mutation_run.py netstate/collector.py redact ... --tests tests/test_redaction_battery.py ...
+```
+
+- `constraints/dev.txt` pins hypothesis, mutmut and pytest (with their own
+  dependencies) exactly, on top of the runtime lock. They are in no extra and
+  never installed by `pip install .`.
+- `tests/fuzzing.py` holds the hypothesis profiles: `netstate-short` (default,
+  60 examples, derandomised, no example database) and `netstate-long`
+  (`NETSTATE_FUZZ=long`, 3000 examples, randomised). Tests marked `long_fuzz`
+  run only in the long profile.
+- Without hypothesis the property tests skip with a reason; the regression and
+  mutant-killing tests beside them are plain unittest and always run.
+- `tools/mutation_run.py` copies the tracked tree to a work directory, fences
+  every top-level definition that is not a target with `# pragma: no mutate
+  start/end`, writes `[tool.mutmut]` into the copy's pyproject only and runs
+  mutmut 3.10. Fencing is required: unfenced, mutmut wrote a 69 MB mutant file
+  for collector.py and did not finish generating in 20 minutes.
+
+**CI does not run the property tests.** `.github/workflows/tests.yml`
+installs `-e .` only, so hypothesis is absent there and the property classes
+skip; the regression tests run. Changing CI is outside this workstream:
+adding `-c constraints/dev.txt hypothesis` to the install step is a one-line
+change for the session that owns CI.
+
+## Limits of the method
+
+- mutmut 3 mutates code inside functions only. Every `re.compile` at module
+  level, which is where most of the parsing grammar lives (collector.py has
+  about 70), is never mutated. A mutation score here says nothing about
+  those regexes; the hypothesis properties are what covers them.
+- Survivors reported as "timeout" are counted as killed (the mutant hung or
+  ran past mutmut's limit, which the suite detects).
+
+## Module 1: redaction (`netstate/collector.py`)
+
+Functions: `redact`, `_secret_line`, `_object_names`, `_banner_text_end`,
+`_asa_bare_snmp_host`, `_ntp_key_number`, `_junos_secret_data`,
+`_eem_asks_for_secret`, `_ssh_names`, `_junos_ssh_names`, `_asa_ssh_setting`,
+`clean_text`, `_printed`, `_secret_spellings`, `redact_transcript`.
+Tests: test_collector_redaction, test_redaction_battery, test_parser_fuzz.
+
+| | mutants | killed (incl. timeout) | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 726 | 671 | 53 | 2 | 92.4% |
+| after | 726 | 723 | 1 | 2 | 99.6% |
+
+Remaining, each explained:
+
+- `_eem_asks_for_secret` mutant 21 (drops `re.IGNORECASE` where an EEM
+  pattern that is not a valid regex is compiled escaped): **equivalent**. An
+  invalid regex holds a character such as `(` or `[` that no secret prompt
+  (`Password:`, `PIN: ` ...) contains, so its escaped literal never matches a
+  prompt in either case.
+- `_junos_ssh_names` mutant 1, `_asa_ssh_setting` mutant 1 ("no tests"):
+  **not measurable by mutmut**. Both run once at import to build the module
+  constants `_SSH_ALGORITHM_LINE` / `_JUNOS_SSH_ALGORITHM_LINE`, before
+  mutmut's trampoline can switch a mutant on. The regexes they build are
+  exercised by the battery's SSH algorithm tests.
+
+Survivors killed by new tests (tests/test_parser_fuzz.py `RedactEdges`,
+`SecretSpellings`, and the property classes): description-table state at the
+first line and after the table ends; EEM `answering` state before the first
+action; Junos `login` message depth (`blocks[-1:]`); SNMP host community with
+and without `version`; value glued to `{`; NTP key number only for `key`;
+`^C` banner with text on its opening line; `_junos_secret_data` kept words
+and leaf end; `_secret_spellings` order, escaping and an empty secret;
+`redact_transcript` keeping non-DEBUG lines.
+
+### Properties (tests/test_parser_fuzz.py)
+
+- A secret planted after any of 34 keyword forms (IOS, IOS-XE, IOS-XR,
+  NX-OS, ASA, Junos braces and set form; keywords also in capitals) never
+  reaches the output, with in front of the line: terminal escapes, NUL, BEL,
+  zero-width and BOM characters, pager prompts erased by backspaces or CR; as
+  line ends: LF, CRLF, lone CR, blank lines; around it: prompt echo, `%
+  Invalid input`, `% Authorization failed`, 5000-character lines; and the
+  whole output given twice.
+- A second pass over the written raw file (`redacted + "\n"`, as
+  `_write_raw` writes it) changes nothing and counts nothing.
+- Any string, lone surrogates (undecodable bytes) and control characters
+  included, gives one output line per cleaned input line and a changed-line
+  count equal to the lines that differ. Arbitrary bytes decoded as
+  surrogateescape, latin-1 or replace do not stop a following secret line
+  from being redacted.
+- `redact_transcript` removes every spelling of every testbed secret (as
+  typed, as a repr prints it, with doubled backslashes).
+
+### Bugs fixed (each with a regression test that fails before the fix)
+
+1. **Secret leak: pager prompt after a lone CR.** `redact` splits lines on a
+   lone carriage return, but `_PAGER_PROMPT` anchored only after `\n`, so in
+   `...\r --More-- <BS>... snmp-server community X RO` the prompt stayed in
+   front of the next line and hid the community from every rule anchored at
+   the line's start: the community was written in clear. The prompt is now
+   recognised after a lone CR too.
+   Test: `test_redaction_battery.AControlCharacterDefeatsNoRule.test_a_pager_prompt_after_a_bare_carriage_return_is_read_as_at_a_line_start`.
+2. **Quadratic time on long blank runs (hang).** `_JUNOS_SECRET_DATA`
+   (`\s+.*##`) tried every split of a blank run; `_JUNOS_ANNOTATION` in
+   collector.py, inheritance.py and readers.py tried a match at every
+   position in it. 256k blanks between two words took 22 s in `redact` and
+   50 s in `junos_paths`; a megabyte, about an hour. Rewritten to match the
+   same strings linearly (`\s.*##`; a run is entered only at its start).
+   Tests: `test_parser_fuzz.RedactStaysLinearOnLongLines` (300k blanks, bound
+   3 s; before the fix `redact` and `junos_paths` failed it, after it each
+   takes milliseconds).
+
+### Behaviour recorded, not changed
+
+- `redact` normalises line ends to `\n` and drops the trailing line break
+  (`str.splitlines`), so `redact(redact(x))` can differ from `redact(x)` by
+  one trailing empty line when `x` ends in blank lines. On what is written to
+  disk (`redacted + "\n"`) a second pass is exact; the property test checks
+  that form.
+- A free-text line (banner, Junos login `message`, description) still loses
+  what follows `password`, `secret`, `community` and the like: deliberate
+  (`_DESCRIPTION_SECRET`), and the conservative side.

@@ -1376,5 +1376,225 @@ class PlatformReadersTakeAnyShape(unittest.TestCase):
             self.assertIsInstance(P.detect(text), str)
             self.assertIsInstance(P.hint_from_banner(text), str)
 
+
+# --------------------------------------------------------------------------
+# netstate.testbed: the testbed file read as text
+# --------------------------------------------------------------------------
+
+TESTBED = """# synthetic testbed
+testbed:
+  name: lab
+devices:
+  # above r1
+  r1: &base
+    os: iosxe
+    connections:
+      cli:
+        ip: 192.0.2.1
+    credentials:
+      default:
+        username: '%ENV{DISCONET_USERNAME_2}'  # username: '%ENV{DISCONET_USERNAME_9}'
+        password: '%ENV{DISCONET_PASSWORD_2}'
+
+  # --- Site B ---
+  r2:
+    <<: *base
+    connections:
+      cli:
+        ip: "192.0.2.2"  # ip: 192.0.2.99
+  # --- NOT REACHED: r3 (192.0.2.3) ---
+  # reason: timed out
+  # Uncomment when it is fixed and run finalize again.
+  # # above r3
+  # r3:
+  #   os: junos
+  #   connections:
+  #     cli:
+  #       ip: 192.0.2.3
+  #   credentials:
+  #     default:
+  #       username: '%ENV{DISCONET_USERNAME_3}'
+
+  # a note an engineer wrote
+  r4:
+    os: nxos
+    connections:
+      cli:
+        ip: 192.0.2.4
+  # --- NOT REACHED: r5 (192.0.2.5) ---
+  # r5:
+  #   os: iosxr
+  #   connections:
+  #     cli:
+  #       ip: 192.0.2.5
+  # trailing comment
+topology:
+  r1: {}
+"""
+
+# Checked by hand against _split_blocks' docstring: comments above a device
+# travel with it (before the first device they stay in the preamble), a
+# disabled block keeps its reason and loses its marker and banner, a comment
+# in no commented-out shape after a disabled block waits for the next block
+# or goes to the trailer.
+TESTBED_EXPECTED = {'preamble': ['# synthetic testbed', 'testbed:', '  name: lab', 'devices:', '  # above r1'],
+ 'blocks': [('r1',
+             ['  r1: &base',
+              '    os: iosxe',
+              '    connections:',
+              '      cli:',
+              '        ip: 192.0.2.1',
+              '    credentials:',
+              '      default:',
+              "        username: '%ENV{DISCONET_USERNAME_2}'  # username: '%ENV{DISCONET_USERNAME_9}'",
+              "        password: '%ENV{DISCONET_PASSWORD_2}'"],
+             False),
+            ('r2',
+             ['',
+              '  # --- Site B ---',
+              '  r2:',
+              '    <<: *base',
+              '    connections:',
+              '      cli:',
+              '        ip: "192.0.2.2"  # ip: 192.0.2.99'],
+             False),
+            ('r3',
+             ['  # reason: timed out',
+              '  # # above r3',
+              '  # r3:',
+              '  #   os: junos',
+              '  #   connections:',
+              '  #     cli:',
+              '  #       ip: 192.0.2.3',
+              '  #   credentials:',
+              '  #     default:',
+              "  #       username: '%ENV{DISCONET_USERNAME_3}'",
+              ''],
+             True),
+            ('r4',
+             ['  # a note an engineer wrote',
+              '  r4:',
+              '    os: nxos',
+              '    connections:',
+              '      cli:',
+              '        ip: 192.0.2.4'],
+             False),
+            ('r5',
+             ['  # r5:', '  #   os: iosxr', '  #   connections:', '  #     cli:', '  #       ip: 192.0.2.5'],
+             True)],
+ 'trailer': ['  # trailing comment', 'topology:', '  r1: {}']}
+
+
+class TestbedText(unittest.TestCase):
+    maxDiff = None
+
+    def test_the_blocks_of_a_testbed(self):
+        from netstate.testbed import _split_blocks
+
+        preamble, blocks, trailer = _split_blocks(TESTBED)
+        self.assertEqual({"preamble": preamble, "blocks": blocks, "trailer": trailer}, TESTBED_EXPECTED)
+
+    def test_credential_sets_and_disabled_devices(self):
+        from netstate.testbed import credential_sets, disabled_devices
+
+        # r2 takes r1's credentials through the merge key `<<: *base`, but the
+        # set is read from the block's own lines: "1" (REPORT-parsers.md).
+        self.assertEqual(credential_sets(TESTBED), {"r1": "2", "r2": "1", "r3": "3", "r4": "1", "r5": "1"})
+        self.assertEqual(disabled_devices(TESTBED), {"r3": "192.0.2.3", "r5": "192.0.2.5"})
+
+    def test_a_file_without_devices_is_all_preamble(self):
+        from netstate.testbed import _split_blocks
+
+        self.assertEqual(_split_blocks("testbed:\n  name: x\n"), (["testbed:", "  name: x"], [], []))
+        self.assertEqual(_split_blocks("devices:\n# only a note\n"), (["devices:", "# only a note"], [], []))
+        self.assertEqual(_split_blocks("devices:\n  r1:\n    os: x\n  # after\n"),
+                         (["devices:"], [("r1", ["  r1:", "    os: x", "  # after"], False)], []))
+
+    def test_a_marker_with_no_device_under_it_leaves_its_lines_waiting(self):
+        from netstate.testbed import _split_blocks
+
+        text = "devices:\n  r1:\n    os: x\n  # --- NOT REACHED: nothing ---\n  # stray\n  r2:\n    os: y\n"
+        self.assertEqual(_split_blocks(text)[1],
+                         [("r1", ["  r1:", "    os: x"], False), ("r2", ["  # stray", "  r2:", "    os: y"], False)])
+
+    def test_rarer_block_shapes(self):
+        from netstate.testbed import _split_blocks, credential_sets
+
+        # Notes between two disabled blocks, and a comment above the second's
+        # name, go into it commented as _comment_out writes them; a first
+        # disabled block without a reason gets none.
+        text = ("devices:\n  # --- NOT REACHED: r1 ---\n  # r1:\n  #   os: x\n  # note1\n  # note2\n"
+                "  # --- NOT REACHED: r2 ---\n  # --- Site C ---\n  # r2:\n  #   os: y\n  r3:\n    os: z\n")
+        self.assertEqual(_split_blocks(text), (["devices:"], [
+            ("r1", ["  # r1:", "  #   os: x"], True),
+            ("r2", ["  # # note1", "  # # note2", "  # # --- Site C ---", "  # r2:", "  #   os: y"], True),
+            ("r3", ["  r3:", "    os: z"], False)], []))
+        # A commented-out name line with no marker above it is a comment.
+        text = "devices:\n  r1:\n    os: x\n  # r9:\n  #   os: y\n  r2:\n    os: z\n"
+        self.assertEqual(_split_blocks(text)[1], [("r1", ["  r1:", "    os: x"], False),
+                                                  ("r2", ["  # r9:", "  #   os: y", "  r2:", "    os: z"], False)])
+        # After a disabled last block, a comment goes to the trailer, not into the block.
+        text = "devices:\n  # --- NOT REACHED: r1 ---\n  # r1:\n  #   os: x\n  # note\n"
+        self.assertEqual(_split_blocks(text), (["devices:"], [("r1", ["  # r1:", "  #   os: x"], True)], ["  # note"]))
+        # A marker with nothing under it before any device: its lines are preamble.
+        self.assertEqual(_split_blocks("devices:\n  # --- NOT REACHED: nothing ---\n  # x\n"),
+                         (["devices:", "  # x"], [], []))
+        # A live block's commented-out username is no credential set.
+        self.assertEqual(credential_sets("devices:\n  r1:\n  #     username: '%ENV{DISCONET_USERNAME_7}'\n    os: x\n"),
+                         {"r1": "1"})
+
+    def test_the_small_readers(self):
+        from netstate import testbed as T
+
+        self.assertEqual(T.placeholder_name("192.0.2.1"), "dev_192_0_2_1")
+        self.assertEqual(T.placeholder_name("2001:db8::1"), "dev_2001_db8__1")
+        self.assertEqual([T._commented(x) for x in ("", "  ", "  os: x", "os: x")], ["", "", "  # os: x", "  # os: x"])
+        self.assertEqual([T._is_commented(x) for x in (" # ", "#", "  #   os: x", "  #  os: x", "  # # note", "  # --- Site ---",
+                                                       "  os: x", "  #x")],
+                         [True, True, True, True, True, False, False, False])
+        self.assertEqual(T._uncomment(["  # reason: x", "  #   os: x", " #", "   ", "  # # n", "plain", "", "  #   "]),
+                         ["    os: x", "", "", "  # n", "plain"])
+        self.assertEqual(T.credential_set_of(["  # username: '%ENV{DISCONET_USERNAME_4}'",
+                                              "    password: '%ENV{DISCONET_USERNAME_5}'",
+                                              "    username: '%ENV{DISCONET_USERNAME}'"]), "1")
+        self.assertEqual(T.credential_set_of(["    username: '%ENV{DISCONET_USERNAME_12}'"]), "12")
+        self.assertEqual(T.credential_set_of(["    username: admin  # '%ENV{DISCONET_USERNAME_4}' # z"]), "1")
+        self.assertEqual(T.credential_set_of(["    username: admin", "    username: '%ENV{DISCONET_USERNAME_3}'"]), "3")
+        self.assertEqual(T.block_address(["    # ip: 192.0.2.9", "      ip: '192.0.2.7'  # ip: x # y", "      ip: 192.0.2.8"]),
+                         "192.0.2.7")
+        self.assertEqual(T.block_address(["ip:192.0.2.8"]), "192.0.2.8")
+        self.assertEqual(T.block_address(["ip: 'jumpX'"]), "jumpX")
+        self.assertEqual(T.block_address(["    os: x"]), "")
+
+
+if st is not None:
+    _TB_LINES = st.sampled_from(["    os: iosxe", "    connections:", "      cli:", "        ip: 192.0.2.1", "",
+                                 "  # a comment", "    # deep comment", "  # --- Site ---", "    credentials: {}"])
+    _TB_DEVICE = st.builds(lambda name, body: [f"  {name}:"] + body,
+                           st.from_regex(r"\A[a-z][a-z0-9_.-]{0,8}\Z"), st.lists(_TB_LINES, max_size=5))
+
+
+@requires_hypothesis
+class TestbedProperties(unittest.TestCase):
+    if st is not None:
+        @given(st.lists(st.sampled_from(["testbed:", "  name: lab", "# note", ""]), max_size=3),
+               st.lists(_TB_DEVICE, max_size=5), st.lists(st.sampled_from(["topology:", "  r1: {}", "# end"]), max_size=3))
+        def test_a_file_without_disabled_blocks_splits_losslessly(self, head, devices, tail):
+            from netstate.testbed import _split_blocks
+
+            tail = (["topology:"] + tail) if tail else []
+            lines = head + ["devices:"] + [line for device in devices for line in device] + tail
+            preamble, blocks, trailer = _split_blocks("\n".join(lines) + "\n")
+            self.assertEqual(preamble + [line for _, block, _ in blocks for line in block] + trailer, lines)
+            self.assertEqual([name for name, _, _ in blocks], [device[0].strip()[:-1] for device in devices])
+            self.assertFalse(any(disabled for _, _, disabled in blocks))
+
+        @given(st.text(alphabet=st.characters(codec=None), max_size=400))
+        def test_any_text_is_read(self, text):
+            from netstate.testbed import credential_sets, disabled_devices
+
+            self.assertTrue(all(isinstance(v, str) and v for v in credential_sets("devices:\n" + text).values()))
+            self.assertIsInstance(disabled_devices(text), dict)
+
 if __name__ == "__main__":
     unittest.main()

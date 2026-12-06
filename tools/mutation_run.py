@@ -77,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     module.write_text(fence(module.read_text(encoding="utf-8"), set(args.functions)), encoding="utf-8")
     config = {
         "source_paths": [args.module],
-        "also_copy": ["netstate", "tests", "tools", "constraints", "docs", "README.md", ".git"],
+        # Every tracked top-level entry: tests read NOTICE, README.md, the workflows.
+        "also_copy": sorted({name.split("/")[0] for name in filter(None, tracked.split("\0"))} | {".git"}),
         "pytest_add_cli_args_test_selection": list(args.tests),
         "pytest_add_cli_args": ["-q", "-p", "no:cacheprovider"],
     }

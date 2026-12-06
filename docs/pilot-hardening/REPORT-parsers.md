@@ -281,3 +281,37 @@ for type or truth); `_whole_mtu` 4 (`str(None)` is no digit either).
   `int()` pattern on a markup path segment, so `%{a.²}` would raise. Export
   is out of this workstream's scope (brief: export/store handling); a
   one-line fix (`isascii() and isdigit()`) for whoever owns export.
+
+## Module 5: the testbed read as text (`netstate/testbed.py`)
+
+All functions. Tests: test_parser_fuzz, test_collector_collection,
+test_collector_enable.
+
+| | mutants | killed (incl. timeout) | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 250 | 61 | 107 | 82 | 24.4% |
+| after | 250 | 234 | 16 | 0 | 93.6% |
+
+A synthetic testbed with live, anchored and disabled blocks (marker, reason,
+banner, comments above and after), and the rarer shapes (notes between two
+disabled blocks, a disabled block without a reason, a commented name line
+with no marker, a file ending in a disabled block, a lone marker), are
+pinned whole. Properties (`TestbedProperties`): a testbed without disabled
+blocks splits losslessly (preamble + blocks + trailer is the file, line for
+line) with one block per device in order; any text gives every block a
+non-empty credential set and never raises. Clean in the long profile.
+
+Remaining, all **equivalent**: `_split_blocks` 24, 25, 26, 27, 29, 31, 65,
+91, 97, 113, 114 (initial or reset values of `name`, `disabled`, `armed`,
+`pending_reason` that are overwritten before they are read, or read only for
+truth); `_split_blocks` 73 (the append at a disabled name line is dead: the
+marker that arms it has already closed the current block);
+`credential_set_of` 5, 8 and `block_address` 5, 8 (`split("#")` with no or a
+larger limit: `[0]` is the same).
+
+Finding, not changed: `credential_set_of` reads only a block's own lines. A
+device that takes its credentials through a YAML merge key (`<<: *base`,
+the anchors `_DEVICE_LINE` accepts) is reported as set `1` whatever the
+anchor's set is, so a retry would count its sets wrongly. Fixing it means
+resolving anchors in the text reader or reading the set from pyATS; that is
+a design decision for the owner. The test pins today's behaviour and says so.

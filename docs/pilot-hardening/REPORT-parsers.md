@@ -315,3 +315,28 @@ the anchors `_DEVICE_LINE` accepts) is reported as set `1` whatever the
 anchor's set is, so a retry would count its sets wrongly. Fixing it means
 resolving anchors in the text reader or reading the set from pyATS; that is
 a design decision for the owner. The test pins today's behaviour and says so.
+
+## Module 6: the collector's other readers (`netstate/collector.py`)
+
+`config_stanzas`, `_banner_end`, `_asa_output`, `vrf_names_from_config`,
+`neighbour_tables`, `detect_os`. Tests: test_parser_fuzz,
+test_collector_enable, test_platforms, test_probes, test_redaction_battery.
+
+| | mutants | killed (incl. timeout) | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 142 | 90 | 36 | 16 | 63.4% |
+| after | 142 | 139 | 3 | 0 | 97.9% |
+
+`StanzasAndBanners` pins the stanza split with line numbers (as run and as
+written, IOS-XR groups resolved or not) and every banner rule `_banner_end`
+documents (`^C` only at a line's end, a typed delimiter alone or at the end
+of text, `*`-like characters only alone, a delimiter inside a line opening
+no banner, `#\` only for the stanza split, a following `banner` line or an
+ASA closing nothing, a lone `!` a separator, a banner never closed read
+line by line). `VrfNamesAndNeighbourTables` pins each platform's VRF
+declarations (once each, in order, CRLF, indented ones not counted) and both
+neighbour-table layouts.
+
+Remaining, all **equivalent**: `vrf_names_from_config` 10 (`"XXXX"` declares
+no VRF), `config_stanzas` 3 (`current = None` for `[]`, read only for truth),
+`config_stanzas` 8 (`nested=None` for `False`; `resolve` takes its truth).

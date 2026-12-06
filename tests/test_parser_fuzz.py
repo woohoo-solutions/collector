@@ -1596,5 +1596,115 @@ class TestbedProperties(unittest.TestCase):
             self.assertTrue(all(isinstance(v, str) and v for v in credential_sets("devices:\n" + text).values()))
             self.assertIsInstance(disabled_devices(text), dict)
 
+
+# --------------------------------------------------------------------------
+# netstate.collector: the stanza split, banners, VRF names, neighbour tables
+# --------------------------------------------------------------------------
+
+STANZA_CONFIG = """!
+hostname pe1
+banner motd ^C
+router bgp is not a stanza
+^C
+banner exec # Key personnel only#
+interface Gi1
+ description x
+\tmtu 9000
+!
+banner login *
+  text
+*
+banner incoming #
+rack #4 uplink#
+interface Gi2
+banner prompt-timeout %
+never closed
+"""
+
+
+class StanzasAndBanners(unittest.TestCase):
+    def test_stanzas_with_their_line_numbers(self):
+        from netstate.collector import config_stanzas
+
+        expected = [
+            [("hostname pe1", 2)],
+            [("banner motd ^C", 3), ("router bgp is not a stanza", 4), ("^C", 5)],
+            [("banner exec # Key personnel only#", 6)],
+            [("interface Gi1", 7), (" description x", 8), ("\tmtu 9000", 9)],
+            [("banner login *", 11), ("  text", 12), ("*", 13)],
+            # A delimiter inside the line after it: no banner was opened.
+            [("banner incoming #", 14)], [("rack #4 uplink#", 15)], [("interface Gi2", 16)],
+            # Never closed: read line by line, not swallowed.
+            [("banner prompt-timeout %", 17)], [("never closed", 18)],
+        ]
+        for inherit in (True, False):
+            stanzas = config_stanzas(STANZA_CONFIG, inherit=inherit)
+            self.assertEqual([[(str(l), l.line_no) for l in stanza] for stanza in stanzas], expected)
+        self.assertEqual(config_stanzas("  indented before anything\nhostname r1  \n"), [["hostname r1"]])
+
+    def test_iosxr_groups_are_resolved_unless_asked_not_to(self):
+        from netstate.collector import config_stanzas
+
+        text = "group G\n interface 'Gi.*'\n  mtu 1\n !\nend-group\napply-group G\ninterface Gi1\n!\nbanner motd #\nx\n#\\\nfoo\n"
+        as_run = [[(str(l), l.line_no) for l in s] for s in config_stanzas(text)]
+        self.assertEqual(as_run, [[("interface Gi1", 7), (" mtu 1", 3)],
+                                  [("banner motd #", 9), ("x", 10), ("#\\", 11)], [("foo", 12)]])
+        as_written = [[(str(l), l.line_no) for l in s] for s in config_stanzas(text, inherit=False)]
+        self.assertEqual(as_written[:3], [[("group G", 1), (" interface 'Gi.*'", 2), ("  mtu 1", 3), (" !", 4)],
+                                          [("end-group", 5)], [("apply-group G", 6)]])
+
+    def test_banner_end(self):
+        from netstate.collector import _banner_end
+
+        def end(text, **kw):
+            return _banner_end(text.split("\n"), 0, **kw)
+
+        self.assertEqual(end("banner motd ^C\ntext\nlast line^C\nafter"), 2)
+        self.assertIsNone(end("banner motd ^C text ^C"))
+        self.assertEqual(end("banner motd #\n!\ntext\n#"), 3)
+        self.assertEqual(end("banner motd #\nKey personnel only#"), 1)
+        self.assertIsNone(end("banner motd *\nremark ***\n*"))
+        self.assertEqual(end("banner motd *\nend of text.*\n*"), 2)     # `*` closes only alone
+        self.assertIsNone(end("banner motd #\n#\\"))
+        self.assertEqual(end("banner motd #\n#\\", escaped_close=True), 1)
+        self.assertIsNone(end("banner motd #\nbanner exec #\n#"))
+        self.assertIsNone(end("banner motd #\nASA Version 9.16\n#"))
+        self.assertIsNone(end("banner motd (text\nnameif inside\n("))
+        self.assertIsNone(end("hostname r1\n#"))
+        self.assertIsNone(end("banner motd #\ntext"))
+        self.assertEqual(end("banner motd ^C\ntext ^C more\nend^C"), 2)   # `^C` closes only at a line's end
+        self.assertEqual(end("banner motd !\ntext\n!\nmore!"), 3)        # a lone `!` is a separator
+        self.assertIsNone(end("banner motd #\ntext##"))
+
+
+class VrfNamesAndNeighbourTables(unittest.TestCase):
+    def test_vrf_names_in_the_order_declared_once_each(self):
+        from netstate.collector import vrf_names_from_config
+
+        cases = {
+            "iosxe": ("vrf definition A\r\n!\nip vrf B\nvrf definition A\n vrf definition C\n", ["A", "B"]),
+            "iosxr": ("vrf A\n address-family ipv4 unicast\nrouter bgp 1\n vrf B\nvrf C\n", ["A", "C"]),
+            "nxos": ("vrf context A\nvrf context management\n", ["A", "management"]),
+            "ios": ("ip vrf C\n", ["C"]),
+            "junos": ("routing-instances {\n    A {\n        instance-type vrf;\n    }\n}\n", []),
+            "nope": ("vrf A\n", []),
+        }
+        for os_name, (config, names) in cases.items():
+            with self.subTest(os_name=os_name):
+                self.assertEqual(vrf_names_from_config(config, os_name), names)
+        self.assertEqual(vrf_names_from_config(None, "iosxe"), [])
+
+    def test_neighbour_tables_in_either_layout(self):
+        from netstate.collector import neighbour_tables
+
+        cisco = {"interfaces": {"Gi1": {}}, "interface": {"Gi2": {}}}
+        self.assertEqual(neighbour_tables(cisco), [{"Gi1": {}}, {"Gi2": {}}])
+        self.assertEqual(neighbour_tables({"interface": {"Gi2": {}}, "interfaces": "x"}), [{"Gi2": {}}])
+        asa = {"inside": {"ipv4": {}}, "outside": {"ipv4": {"neighbors": {}}}}
+        self.assertEqual(neighbour_tables(asa), [asa])
+        for other in ({}, {"inside": {"ipv4": {}}, "outside": {"ipv6": {}}}, {"inside": "x"}, {"inside": {"ipv4": "x"}}):
+            with self.subTest(other=other):
+                self.assertEqual(neighbour_tables(other), [])
+
 if __name__ == "__main__":
     unittest.main()

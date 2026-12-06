@@ -1134,5 +1134,247 @@ class InheritanceGoldens(unittest.TestCase):
         self.assertEqual((node.text, node.inactive), ('description "a:b:c"', True))
 
 
+
+# --------------------------------------------------------------------------
+# netstate.platforms: the version, serial, address and MTU readers
+# --------------------------------------------------------------------------
+
+from netstate import platforms as P   # noqa: E402  (grouped with the tests that use it)
+from netstate.platforms import VersionFacts   # noqa: E402
+
+
+class PlatformVersionReaders(unittest.TestCase):
+    def test_iosxe_falls_back_from_platform_to_chassis_to_router_type(self):
+        self.assertEqual(P._iosxe_version({"version": {"chassis": "C1", "rtr_type": "R"}}), VersionFacts("", "C1", ""))
+        self.assertEqual(P._iosxe_version({"version": {"rtr_type": "R"}}), VersionFacts("", "R", ""))
+        self.assertEqual(P._iosxe_version({"version": {"platform": "P", "chassis": "C1", "hostname": 7}}),
+                         VersionFacts("", "P", "7"))
+
+    def test_iosxr_falls_back_to_the_chassis_detail(self):
+        self.assertEqual(P._iosxr_version({"chassis_detail": "ASR 9K"}), VersionFacts("", "ASR 9K", ""))
+        self.assertEqual(P._iosxr_version({"device_family": "NCS", "chassis_detail": "x"}), VersionFacts("", "NCS", ""))
+
+    def test_nxos_reads_under_platform_and_names_an_aci_fabric(self):
+        parsed = {"platform": {"system_version": "9.3", "software": {"kickstart_image_file": "bootflash:///ACI-N9000-dk9.bin"},
+                               "hardware": {"chassis": "Nexus9000 C93180", "device_name": "leaf1"}}}
+        self.assertEqual(P._nxos_version(parsed), VersionFacts("9.3", "Nexus9000 C93180", "leaf1", "ACI"))
+        parsed = {"platform": {"system_version": "9.2", "software": {"system_version": "9.3(8)", "system_image_file": "nxos.bin"},
+                               "hardware": {"model": "N9K-C93180YC-FX", "chassis": "x"}}}
+        self.assertEqual(P._nxos_version(parsed), VersionFacts("9.3(8)", "N9K-C93180YC-FX", "", ""))
+        parsed = {"platform": {"software": {"system_image_file": "bootflash:///aci-n9000-dk9.bin"}, "hardware": {}}}
+        self.assertEqual(P._nxos_version(parsed).fabric, "ACI")
+        for broken in ({"platform": "x"}, {"platform": {"software": "x", "hardware": 3}}, {}):
+            self.assertEqual(P._nxos_version(broken), VersionFacts())
+        self.assertEqual(P._fabric_in(None, {"a": "b"}), "")
+        self.assertEqual(P._fabric_in("x b y", {"a": "A", "b": "B"}), "B")
+
+    def test_junos_and_asa(self):
+        self.assertEqual(P._junos_version({"software-information": {"junos-version": "21.4R3", "product-model": "mx204",
+                                                                    "host-name": "r1"}}), VersionFacts("21.4R3", "mx204", "r1"))
+        self.assertEqual(P._junos_version({"software-information": "x"}), VersionFacts())
+        self.assertEqual(P._asa_version({"version": {"asa_version": "9.16", "platform": "ASAv", "hostname": "fw1"}}),
+                         VersionFacts("9.16", "ASAv", "fw1"))
+        self.assertEqual(P._asa_version({"version": {"asa_model": "ASA5516", "platform": "x"}}), VersionFacts("", "ASA5516", ""))
+        self.assertEqual(P._asa_version({"version": "x"}), VersionFacts())
+
+    def test_banner_hints_and_detection_say_nothing_when_unsure(self):
+        self.assertEqual(P.hint_from_banner(None), "")
+        self.assertEqual(P.hint_from_banner("SSH-2.0-OpenSSH_8.0"), "")
+        self.assertEqual(P.detect(""), "")
+        self.assertEqual(P.detect("Welcome\nr1#"), "")
+
+
+class PlatformSerialReaders(unittest.TestCase):
+    def test_serials_are_cleaned_sorted_and_upper_case(self):
+        self.assertEqual(P._clean_serials([" foc1 ", "FOC1", "n/a", "N/A", "0000", "", None, "abc", "-"]), ("ABC", "FOC1"))
+        # A flag is no serial: `sn: true` in a damaged parse read as the serial TRUE.
+        self.assertEqual(P._serials_under({"a": {"sn": "X1", "b": [{"sn": 2}, {"sn": ["no"]}, "sn"]}, "sn": True}, "sn"),
+                         ["X1", "2"])
+        self.assertEqual(P._serials_under({"a": {"sn": "X1", "b": [{"sn": 2}, {"sn": ["no"]}, "sn"]}}, "sn"), ["X1", "2"])
+        self.assertEqual(P._serials_under({"sn": "TOP", "x": {"sn": "IN"}}, "sn"), ["TOP", "IN"])
+        self.assertEqual(P._serials_under("sn", "sn"), [])
+
+    def test_iosxe_reads_version_and_every_member_under_main(self):
+        version = {"version": {"chassis_sn": "foc1", "system_sn": "FOC2"}}
+        inventory = {"main": {"chassis": {"C9300": {"sn": "FOC3"}}, "x": [{"sn": "FOC4"}]}, "slot": {"1": {"sn": "PART"}}}
+        self.assertEqual(P._iosxe_serials(version, inventory), ("FOC1", "FOC2", "FOC3", "FOC4"))
+        self.assertEqual(P._iosxe_serials({"version": "x"}, "x"), ())
+        self.assertEqual(P._iosxe_serials(None, None), ())
+        self.assertEqual(P._iosxe_serials("x", None), ())
+
+    def test_chassis_rank(self):
+        cases = {("Rack 0", ""): 2, ("Chassis", ""): 2, (" CHASSIS ", ""): 2, ("chassis ASR-9006", ""): 2,
+                 ("chassis 1 fan tray", ""): 0, ("0/RP0", "ASR 9006 chassis"): 1, ("0/FT0", "chassis fan tray"): 0,
+                 ("0/0", "line card"): 0, (None, None): 0, ("rackmount", ""): 0, ("0/PM0", "Chassis power supply"): 0}
+        for (name, descr), rank in cases.items():
+            with self.subTest(name=name, descr=descr):
+                self.assertEqual(P.chassis_rank(name, descr), rank)
+
+    def test_iosxr_takes_the_rack_entries_and_the_described_chassis_only_without_them(self):
+        modules = {"bad": "x", "Rack 1": {"descr": "x"}, "Rack 0": {"descr": "x", "sn": "RACK0"},
+                   "0/RP0": {"descr": "chassis", "sn": "RP0"}, "0/FT0": {"descr": "fan", "sn": "FAN"}}
+        self.assertEqual(P._iosxr_serials(None, {"module_name": modules}), ("RACK0",))
+        del modules["Rack 0"], modules["Rack 1"]
+        self.assertEqual(P._iosxr_serials(None, {"module_name": modules}), ("RP0",))
+        self.assertEqual(P._iosxr_serials(None, {"module_name": "x"}), ())
+        self.assertEqual(P._iosxr_serials(None, "x"), ())
+
+    def test_nxos_reads_the_board_id_and_every_chassis_row(self):
+        version = {"platform": {"hardware": {"processor_board_id": "fdo1"}}}
+        inventory = {"name": {"Chassis": {"serial_number": "FDO2"}, "Slot 1": {"serial_number": "PART"},
+                              "chassis 2": "x", "CHASSIS 3": {"serial_number": "FDO3"}}}
+        self.assertEqual(P._nxos_serials(version, inventory), ("FDO1", "FDO2", "FDO3"))
+        self.assertEqual(P._nxos_serials({"platform": "x"}, {"name": "x"}), ())
+        self.assertEqual(P._nxos_serials({"platform": {"hardware": {}}}, {"name": {"Chassis": {}}}), ())
+        self.assertEqual(P._nxos_serials("x", "x"), ())
+
+    def test_junos_reads_the_chassis_serial_from_the_parse_or_the_text(self):
+        self.assertEqual(P._junos_serials(None, {"chassis-inventory": {"chassis": {"serial-number": "jn1"}}}), ("JN1",))
+        for broken in ({"chassis-inventory": {"chassis": "x"}}, {"chassis-inventory": "x"}, "x", None):
+            self.assertEqual(P._junos_serials(None, broken), ())
+        text = ("Hardware inventory:\nItem             Version  Part number  Serial number     Description\n"
+                "Chassis                                JN1234567890      MX204\n"
+                "Chassis          REV 01   650-012345   JN0000000002      EX4300\n"
+                "Midplane         REV 01   711-000001   ABCDEF            Midplane\n"
+                "Chassis                                short             X\n")
+        self.assertEqual(P._junos_serials_text(text), ("JN0000000002", "JN1234567890"))
+
+    def test_asa_reads_show_version_and_the_chassis_row(self):
+        self.assertEqual(P._asa_serials({"version": {"serial_number": "jad1"}},
+                                        {"Chassis": {"sn": "JAD2"}, "Slot 0": {"sn": "PART"}, "chassis": "x"}),
+                         ("JAD1", "JAD2"))
+        self.assertEqual(P._asa_serials({"version": "x"}, "x"), ())
+        self.assertEqual(P._asa_serials("x", None), ())
+        self.assertEqual(P._asa_serials({"version": {}}, {"Chassis": {}}), ())
+
+
+class PlatformAddressAndMtuReaders(unittest.TestCase):
+    def test_junos_addresses(self):
+        parsed = {
+            "ge-0/0/3.0": {"protocol": "x"}, "ge-0/0/4.0": "x", "ge-0/0/5.0": {"protocol": {"inet": "x"}},
+            "ge-0/0/0.0": {"protocol": {"inet": {"junk": {}, "key-only": {"local": "192.0.2.1/30"}},
+                                        "inet6": {"fe80::1/64": {"local": "fe80::1/64"},
+                                                  "2001:db8::1/64": {"local": "2001:db8::1/64"}}}},
+            "lo0.0": {"protocol": {"inet": {"127.0.0.1": {"local": "127.0.0.1"},
+                                            "192.0.2.9": {"local": "192.0.2.9", "remote": ""},
+                                            "192.0.2.10/24": {"local": "192.0.2.10/24"}}}},
+            "ge-0/0/1.0": {"protocol": {"inet": {"198.51.100.1": {"local": "198.51.100.1", "remote": "0/0"},
+                                                 "198.51.100.5": "x", "198.51.100.6": {}}}},
+            "ge-0/0/2.0": {"protocol": {"inet": {"203.0.113.1": {"local": "203.0.113.1"}}}},
+        }
+        self.assertEqual(P._junos_addresses(parsed, "ipv4"), {
+            "ge-0/0/0.0": ["192.0.2.1/30"], "lo0.0": ["192.0.2.10/24", "192.0.2.9/32"],
+            "ge-0/0/1.0": ["198.51.100.1/32", "198.51.100.5", "198.51.100.6"], "ge-0/0/2.0": ["203.0.113.1"],
+        })
+        self.assertEqual(P._junos_addresses(parsed, "ipv6"), {"ge-0/0/0.0": ["2001:db8::1/64"]})
+        self.assertEqual(P._junos_addresses({"lo0.0": {"protocol": {"inet6": {"2001:db8::9": {}}}}}, "inet6"),
+                         {"lo0.0": ["2001:db8::9/128"]})
+
+    def test_asa_addresses_join_address_and_mask(self):
+        parsed = {"interfaces": {
+            "Management0/0": "x", "GigabitEthernet0/4": {"ipv4": "x"},
+            "GigabitEthernet0/0": {"name": "outside", "subnet": "255.255.255.0",
+                                   "ipv4": {"junk": {}, "key-only": {"ip": "192.0.2.1"}}},
+            "GigabitEthernet0/1": {"name": "inside", "ipv4": {"198.51.100.1/25": {"prefix_length": "25"}}},
+            "GigabitEthernet0/2": {"subnet": "255.0.255.0", "ipv4": {"203.0.113.1": "x"}},
+            "GigabitEthernet0/3": {"ipv4": {"203.0.113.9": {}}},
+        }}
+        self.assertEqual(P._asa_addresses(parsed, "ipv4"), {
+            "GigabitEthernet0/0": ["192.0.2.1/24"], "GigabitEthernet0/1": ["198.51.100.1/25"],
+            "GigabitEthernet0/2": ["203.0.113.1"], "GigabitEthernet0/3": ["203.0.113.9"],
+        })
+        self.assertEqual(P._asa_addresses(parsed, "ipv6"), {})
+        self.assertEqual(P._asa_addresses({"interfaces": "x"}, "ipv4"), {})
+        self.assertEqual(P._asa_aliases(parsed), {"outside": "GigabitEthernet0/0", "inside": "GigabitEthernet0/1"})
+        self.assertEqual(P._asa_aliases({"interfaces": "x"}), {})
+
+    def test_whole_mtu(self):
+        cases = {" 1500 ": 1500, 9000: 9000, "1": 1, "0": None, 0: None, "-5": None, "1500.0": None, True: None, None: None,
+                 "": None, "\u00b2": None, "\u0661\u0665\u0660\u0660": None}
+        for value, mtu in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(P._whole_mtu(value), mtu)
+
+    def test_mtu_tables_of_each_platform(self):
+        self.assertEqual(P._mappings({"a": 1}), [{"a": 1}])
+        self.assertEqual(P._mappings([{"a": 1}, "x", 3]), [{"a": 1}])
+        self.assertEqual(P._mappings("x"), [])
+        self.assertEqual(P._iosxe_ip_mtu({"Gi1": {"mtu": 1500}, "Gi2": {"mtu": "x"}, "Gi3": "x", "Gi4": {}}), {"Gi1": 1500})
+        self.assertEqual(P._nxos_ip_mtu({"Eth1/1": {"ip_mtu": "9216"}, "Eth1/2": {"mtu": 1}, "Eth1/3": 7}), {"Eth1/1": 9216})
+        self.assertEqual(P._iosxr_ip_mtu({"Gi0/0/0/0": {"ipv4": {"mtu": 1514, "mtu_available": 1500}},
+                                          "Gi0/0/0/1": {"ipv4": "x"}, "Gi0/0/0/2": "x", "Gi0/0/0/3": {"ipv4": {"mtu": 1514}}}),
+                         {"Gi0/0/0/0": 1500})
+        parsed = {"interface-information": {"physical-interface": [
+            {"logical-interface": [
+                {"name": "ge-0/0/0.0", "address-family": [{"address-family-name": "mpls", "mtu": "1488"},
+                                                          {"address-family-name": "INET", "mtu": "1500"}]},
+                {"name": "", "address-family": {"address-family-name": "inet", "mtu": "1500"}},
+                {"name": "ge-0/0/0.1", "address-family": {"address-family-name": "inet", "mtu": "Unlimited"}},
+            ]},
+            {"logical-interface": {"name": "ge-0/0/1.0", "address-family": {"address-family-name": "inet", "mtu": 9000}}},
+        ]}}
+        self.assertEqual(P._junos_ip_mtu(parsed), {"ge-0/0/0.0": 1500, "ge-0/0/1.0": 9000})
+        self.assertEqual(P._junos_ip_mtu({"interface-information": "x"}), {})
+
+    def test_junos_mtu_from_the_text(self):
+        text = """    Protocol inet, MTU: 1100
+Physical interface: ge-0/0/0, Enabled, Physical link is Up
+  Link-level type: Ethernet, MTU: 1514
+  Logical interface ge-0/0/0.0 (Index 333)
+    Protocol inet, MTU: 1500
+    Protocol inet, MTU: 1400
+    Protocol mpls, MTU: 1488
+  Logical interface ge-0/0/0.1 (Index 334)
+    Protocol inet, MTU: Unlimited
+Physical interface: ge-0/0/1, Enabled
+    Protocol inet, MTU: 1300
+  Logical interface ge-0/0/1.0 (Index 335)
+    Protocol inet, MTU: 1500\u00b2
+    Protocol inet,  MTU:  9000
+"""
+        self.assertEqual(P._junos_ip_mtu_text(text), {"ge-0/0/0.0": 1500, "ge-0/0/1.0": 9000})
+
+
+if st is not None:
+    _KEYS = st.sampled_from(["version", "platform", "software", "hardware", "main", "sn", "name", "module_name", "descr",
+                             "chassis-inventory", "chassis", "serial-number", "serial_number", "software-information",
+                             "protocol", "inet", "inet6", "local", "remote", "interfaces", "ipv4", "subnet", "ip",
+                             "prefix_length", "mtu", "ip_mtu", "mtu_available", "interface-information",
+                             "physical-interface", "logical-interface", "address-family", "address-family-name",
+                             "Chassis", "Rack 0", "lo0.0", "192.0.2.1", "processor_board_id"])
+    _SCALARS = st.one_of(st.none(), st.booleans(), st.integers(-2, 70000), st.floats(allow_nan=True),
+                         st.text(max_size=12), st.sampled_from(["192.0.2.1/24", "255.255.255.0", "0/0", "inet", "1500"]))
+    _PARSES = st.recursive(_SCALARS, lambda inner: st.one_of(st.lists(inner, max_size=4),
+                                                              st.dictionaries(_KEYS, inner, max_size=5)), max_leaves=25)
+
+
+@requires_hypothesis
+class PlatformReadersTakeAnyShape(unittest.TestCase):
+    """A parse of any shape (a Genie schema change, a Junos single-versus-list quirk, a damaged state file) gives a result, never an exception."""
+
+    if st is not None:
+        @given(st.dictionaries(_KEYS, _PARSES, max_size=6), _PARSES)
+        def test_every_reader(self, parsed, other):
+            for platform in P.PLATFORMS:
+                self.assertIsInstance(platform.version(parsed), VersionFacts)
+                serials = platform.serials(parsed, other if isinstance(other, dict) else parsed)
+                self.assertTrue(isinstance(serials, tuple) and all(isinstance(x, str) and x for x in serials))
+                mtus = platform.ip_mtus(parsed)
+                self.assertTrue(all(isinstance(v, int) and v > 0 for v in mtus.values()))
+            for reader in (P._junos_addresses, P._asa_addresses):
+                for family in ("ipv4", "ipv6"):
+                    found = reader(parsed, family)
+                    self.assertTrue(all(isinstance(v, list) and v for v in found.values()))
+            P._asa_aliases(parsed)
+
+        @given(st.text(alphabet=st.characters(codec=None), max_size=300))
+        def test_every_text_reader(self, text):
+            for platform in P.PLATFORMS:
+                self.assertIsInstance(platform.version_from_text(text), VersionFacts)
+                self.assertIsInstance(platform.serials_from_text(text), tuple)
+                self.assertIsInstance(platform.ip_mtus(None, text), dict)
+            self.assertIsInstance(P.detect(text), str)
+            self.assertIsInstance(P.hint_from_banner(text), str)
+
 if __name__ == "__main__":
     unittest.main()

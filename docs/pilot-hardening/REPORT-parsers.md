@@ -222,3 +222,62 @@ Remaining, all **equivalent**:
 
 Behaviour recorded, not changed: a stray `;` inside a Junos group is carried
 into the effective configuration as an empty statement, as written.
+
+## Module 4: platform readers (`netstate/platforms.py`)
+
+The version, serial, address and MTU readers and the detectors:
+`_fabric_in`, `_iosxe_version`, `_iosxe_version_text`, `_iosxr_version`,
+`_nxos_version`, `_clean_serials`, `_serials_under`, `_iosxe_serials`,
+`chassis_rank`, `_iosxr_serials`, `_nxos_serials`, `_junos_serials`,
+`_junos_serials_text`, `_junos_version`, `_junos_addresses`, `_whole_mtu`,
+`_mappings`, `_iosxe_ip_mtu`, `_iosxr_ip_mtu`, `_nxos_ip_mtu`,
+`_junos_ip_mtu`, `_junos_ip_mtu_text`, `_asa_version`, `_asa_serials`,
+`_asa_addresses`, `_asa_aliases`, `detect`, `hint_from_banner`. The
+`Platform` class's own methods (session set-up, prompts) were not mutated:
+they are not parsers. Tests: test_platforms, test_parser_fuzz,
+test_collector_collection, test_nxos_field_run.
+
+| | mutants | killed | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 748 | 237 | 98 | 413 | 31.7% |
+| after | 751 | 737 | 14 | 0 | 98.1% |
+
+(Three more mutants after the fixes below: the new conditions.)
+
+### Bugs fixed (regression tests fail before the fix)
+
+3. **Crash on a non-ASCII digit in an MTU.** `_whole_mtu` tested
+   `str.isdigit()`, which accepts `²`, and then called `int()`, which
+   refuses it: `Protocol inet, MTU: 1500²` in the text of a Junos `show
+   interfaces` raised ValueError out of `_junos_ip_mtu_text`. Digits of
+   another script (`١٥٠٠`) were read as 1500. Now only ASCII digits are an
+   MTU; anything else is no MTU, which is what the reader already returns for
+   `Unlimited`. Tests: `PlatformAddressAndMtuReaders.test_whole_mtu`,
+   `test_junos_mtu_from_the_text`.
+4. **A boolean read as a serial.** `_serials_under` took `sn: true` (a bool
+   is an int to `isinstance`) as the serial `TRUE`. Test:
+   `PlatformSerialReaders.test_serials_are_cleaned_sorted_and_upper_case`.
+
+Properties (`PlatformReadersTakeAnyShape`): a parse of any shape built from
+the readers' own keys, scalars of every type (None, bools, NaN, text) and
+lists where maps are expected, through every platform's version, serial and
+MTU readers and both address readers, gives a result of the documented type
+(serials non-empty strings, MTUs positive ints) and never raises; any text
+through every text reader and both detectors likewise. Clean in the long
+profile too.
+
+Remaining, all **equivalent**: the defaults `"XXXX"` for `""` in
+`_fabric_in` 4, `_nxos_version` 25, `chassis_rank` 5 and 9, `_junos_addresses`
+55, `_whole_mtu` 6, `_junos_ip_mtu` 27, `_asa_addresses` 27 (an invalid mask
+is no prefix either way) and `hint_from_banner` 4 (no marker, rank word,
+family name or `0/0` is in `xxxx`); `_nxos_version` 21 (`"XX XX"` as the
+join of the two image names: the one marker, `aci-n9000`, cannot span it);
+`_junos_serials` 1 and `_junos_ip_mtu_text` 2, 5 (`""` or `None`, read only
+for type or truth); `_whole_mtu` 4 (`str(None)` is no digit either).
+
+### Found, not fixed (outside this brief)
+
+- `netstate/export.py:617` (`_markup_slot`) has the same `isdigit()` then
+  `int()` pattern on a markup path segment, so `%{a.²}` would raise. Export
+  is out of this workstream's scope (brief: export/store handling); a
+  one-line fix (`isascii() and isdigit()`) for whoever owns export.

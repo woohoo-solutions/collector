@@ -18,8 +18,11 @@ python tools/mutation_run.py netstate/collector.py redact ... --tests tests/test
   never installed by `pip install .`.
 - `tests/fuzzing.py` holds the hypothesis profiles: `netstate-short` (default,
   60 examples, derandomised, no example database) and `netstate-long`
-  (`NETSTATE_FUZZ=long`, 3000 examples, randomised). Tests marked `long_fuzz`
-  run only in the long profile.
+  (`NETSTATE_FUZZ=long`, 3000 examples per property, randomised, about 40 s
+  for the file). `long_fuzz` in the same module marks any test that should
+  run only in the long profile. The `differing_executors` health check is
+  suppressed: mutmut runs the suite in-process more than once, and the
+  properties keep no state on the TestCase instance.
 - Without hypothesis the property tests skip with a reason; the regression and
   mutant-killing tests beside them are plain unittest and always run.
 - `tools/mutation_run.py` copies the tracked tree to a work directory, fences
@@ -126,3 +129,49 @@ and leaf end; `_secret_spellings` order, escaping and an empty secret;
 - A free-text line (banner, Junos login `message`, description) still loses
   what follows `password`, `secret`, `community` and the like: deliberate
   (`_DESCRIPTION_SECRET`), and the conservative side.
+
+## Module 2: structure readers (`netstate/readers.py`)
+
+Functions: `junos_paths`, `junos_leaf_paths`, `_junos_walk`, `_far_port`,
+`_junos_lldp_links_from_text`, `_hostname_from`, `device_version`,
+`device_serials`. Tests: test_collector_collection, test_nxos_field_run,
+test_platforms, test_crawl, test_parser_fuzz.
+
+| | mutants | killed | survived | no tests | score |
+|---|---|---|---|---|---|
+| before | 367 | 125 | 180 | 62 | 34.1% |
+| after | 367 | 359 | 8 | 0 | 97.8% |
+
+The collector's own suite barely exercised this module (the brief's point
+that its tests lived in DiscoNet holds). New full-structure tests
+(`HostnameFromTheDeviceItself`, `VersionAndSerials`, `JunosPaths`,
+`JunosLldpBrief`) pin whole outputs with `assertEqual`, the ledger credit
+of every hostname line, and the LLDP brief table's column-boundary cases
+(no Parent Interface column, a chassis id that is no MAC, a port id that is
+a MAC, Port info ending one short of the System Name column, a word under
+System Name with no Port info).
+
+Remaining, all **equivalent**:
+
+- `_hostname_from` 55, 76: `str.count("\n", None, end)` is `count("\n", 0, end)`.
+- `_junos_lldp_links_from_text` 15: `rindex("System Name")` for `index`; the
+  header holds the phrase once.
+- `_junos_lldp_links_from_text` 103, 106: `_far_port(port, None|"XXXX")` for
+  `_far_port(port, "")`; `port` is never empty there (a row has at least one
+  word after the chassis id), so the description argument is never returned,
+  and "XXXX" is no interface name.
+- `device_version` 12, `device_serials` 2, 11: the empty-OS default becomes
+  `"XXXX"`, or the OS is upper-cased; `platform_for` is case-insensitive and
+  knows neither `""` nor `"XXXX"`.
+
+Properties (`JunosPathProperties`): a random brace-balanced tree written as
+Junos text, with LF or CRLF, gives exactly its statements on their paths,
+leaves and blocks; without `groups` inheriting changes no path and
+`resolve_junos` / `resolve_iosxr` return the text unchanged; any string
+(lone surrogates and control characters included) is read by `junos_paths`,
+both resolvers and the LLDP brief reader without an exception. A long run
+(`NETSTATE_FUZZ=long`, 3000 examples per property) found nothing further.
+
+No crash was found in this module by fuzzing; the quadratic
+`_JUNOS_ANNOTATION` it shared with collector.py and inheritance.py is fixed
+under module 1 (`RedactStaysLinearOnLongLines.test_junos_paths`).

@@ -28,13 +28,17 @@ except ImportError:   # the suite runs without the dev tools; the properties ski
     st = None
 else:
     HAVE_HYPOTHESIS = True
+    # differing_executors: mutmut runs the suite in-process more than once, so
+    # one property method meets a second TestCase instance. The properties
+    # keep no state on the instance, which is what that check guards against.
+    QUIET = [HealthCheck.too_slow, HealthCheck.data_too_large, HealthCheck.differing_executors]
     settings.register_profile(
         "netstate-short", max_examples=60, derandomize=True, deadline=None, database=None,
-        suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+        suppress_health_check=QUIET,
     )
     settings.register_profile(
         "netstate-long", max_examples=3000, deadline=None, database=None,
-        suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+        suppress_health_check=QUIET,
     )
     settings.load_profile("netstate-long" if os.environ.get("NETSTATE_FUZZ") == "long" else "netstate-short")
 

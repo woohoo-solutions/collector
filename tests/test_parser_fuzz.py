@@ -31,7 +31,8 @@ from netstate.collector import (
     redact,
     redact_transcript,
 )
-from tests.fuzzing import long_fuzz, requires_hypothesis, st
+from netstate import readers
+from tests.fuzzing import requires_hypothesis, st
 
 if st is not None:
     from hypothesis import given, settings
@@ -159,11 +160,6 @@ class RedactProperties(unittest.TestCase):
             for decoded in (raw.decode("utf-8", "surrogateescape"), raw.decode("latin-1"), raw.decode("utf-8", "replace")):
                 out, _ = redact(decoded + "\nenable secret Zq9fuzz")
                 self.assertNotIn("Zq9fuzz", out)
-
-    @long_fuzz
-    def test_long_run(self):
-        """The long profile: many more examples of the planted-secret property."""
-        self.test_a_planted_secret_never_survives()
 
 
 @requires_hypothesis
@@ -305,6 +301,314 @@ class SecretSpellings(unittest.TestCase):
     def test_a_transcript_keeps_its_lines_but_the_debug_ones(self):
         text = f"r1#show version\n{UNICON_DEBUG_STAMP} buffer 'S7x'\nPassword: S7x\nr1#"
         self.assertEqual(redact_transcript(text, ["S7x"]), f"r1#show version\nPassword: {REDACTION_MARKER}\nr1#")
+
+
+
+# --------------------------------------------------------------------------
+# netstate.readers
+# --------------------------------------------------------------------------
+
+
+class _Snapshot:
+    """The four things the readers ask a snapshot, for one device `r1`."""
+
+    def __init__(self, os_name=None, config="", state=None, raw=None):
+        self.devices = {"r1": {"os": os_name}} if os_name is not None else {}
+        self._config, self._state, self._raw = config, state or {}, raw or {}
+
+    def config(self, device):
+        return self._config if device == "r1" else ""
+
+    def state(self, device, command):
+        return self._state.get(command) if device == "r1" else None
+
+    def raw(self, device, command):
+        return self._raw.get(command) if device == "r1" else None
+
+
+def _consumed(reader, *args, recorded="r1"):
+    """(what the reader returned, {line number: reader key} it consumed while `recorded` is recorded)."""
+    from netstate.ledger import StatementLedger, recording
+
+    ledger = StatementLedger()
+    with recording(ledger, recorded):
+        result = reader(*args)
+    return result, {line: key for line, (_bucket, key) in ledger.for_device(recorded).items()}
+
+
+JUNOS_TWO_ENGINES = """groups {
+    re0 {
+        system {
+            host-name r1-re0;
+        }
+    }
+}
+system {
+    host-name r1;
+}
+"""
+
+
+class HostnameFromTheDeviceItself(unittest.TestCase):
+    def test_cisco_reads_the_hostname_line_and_credits_it(self):
+        snapshot = _Snapshot("iosxe", "!\nhostname pe1\n!\n")
+        self.assertEqual(_consumed(readers._hostname_from, snapshot, "r1", "iosxe"), ("pe1", {2: "readers.hostname"}))
+        self.assertEqual(readers._hostname_from(_Snapshot("nxos", "switchname sw2\n"), "r1", "nxos"), "sw2")
+        # The line number counts from the text's first character, a blank first line included.
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("iosxe", "\nhostname pe1\n"), "r1", "iosxe"),
+                         ("pe1", {2: "readers.hostname"}))
+
+    def test_a_reader_credits_only_the_device_it_was_given(self):
+        for os_name, config, parsed in (
+            ("iosxe", "hostname pe1\n", {}),
+            ("nxos", "hostname vdc2\n", {"show version": {"platform": {"hardware": {"device_name": "sw1-vdc2"}}}}),
+            ("junos", JUNOS_TWO_ENGINES, {}),
+        ):
+            with self.subTest(os_name=os_name):
+                self.assertEqual(_consumed(readers._hostname_from, _Snapshot(os_name, config, parsed), "r1", os_name,
+                                           recorded="r2")[1], {})
+
+    def test_cisco_without_the_line_falls_back_to_show_version(self):
+        parsed = {"show version": {"version": {"version": "17.9.4a", "platform": "ASR-920", "hostname": "pe9"}}}
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("iosxe", "!\n", parsed), "r1", "iosxe"), ("pe9", {}))
+        self.assertEqual(readers._hostname_from(_Snapshot("nope", "!\n", parsed), "r1", "nope"), "")
+        self.assertEqual(readers._hostname_from(_Snapshot("nope", "hostname pe3\n"), "r1", "nope"), "pe3")
+
+    def test_nxos_takes_show_version_and_still_credits_the_vdc_line(self):
+        parsed = {"show version": {"platform": {"hardware": {"device_name": "sw1-vdc2"}}}}
+        snapshot = _Snapshot("nxos", "!\nhostname vdc2\n", parsed)
+        self.assertEqual(_consumed(readers._hostname_from, snapshot, "r1", "nxos"), ("sw1-vdc2", {2: "readers.hostname"}))
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("nxos", "!\n", parsed), "r1", "nxos"), ("sw1-vdc2", {}))
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("nxos", "\n!\nhostname vdc2\n", parsed), "r1", "nxos"),
+                         ("sw1-vdc2", {3: "readers.hostname"}))
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("nxos", "!\nhostname vdc2\n"), "r1", "nxos"),
+                         ("vdc2", {2: "readers.hostname"}))
+
+    def test_junos_prefers_show_version_then_its_own_system_host_name(self):
+        parsed = {"show version": {"software-information": {"host-name": "r1-version"}}}
+        self.assertEqual(readers._hostname_from(_Snapshot("junos", JUNOS_TWO_ENGINES, parsed), "r1", "junos"), "r1-version")
+        self.assertEqual(_consumed(readers._hostname_from, _Snapshot("junos", JUNOS_TWO_ENGINES), "r1", "junos"),
+                         ("r1", {8: "readers.hostname", 9: "readers.hostname"}))
+        self.assertEqual(readers._hostname_from(_Snapshot("junos", "system {\n    ntp;\n}\n"), "r1", "junos"), "")
+        # Deeper, or not under system, is no hostname.
+        self.assertEqual(readers._hostname_from(
+            _Snapshot("junos", "system {\n    x {\n        host-name r9;\n    }\n}\nfoo {\n    host-name r8;\n}\n"),
+            "r1", "junos"), "")
+
+
+class VersionAndSerials(unittest.TestCase):
+    PARSED = {"show version": {"version": {"version": "17.9.4a", "platform": "ASR-920", "hostname": "pe1"}}}
+    TEXT = {"show version": "cisco C9300-48P (X86) processor with 1K bytes of memory.\n"}
+    HARDWARE = ("Hardware inventory:\nItem             Version  Part number  Serial number     Description\n"
+                "Chassis                                JN1234567890      MX204\n")
+
+    def test_the_parse_first_then_the_text_only_where_there_is_no_parse(self):
+        from netstate.platforms import VersionFacts
+
+        self.assertEqual(readers.device_version(_Snapshot("iosxe", state=self.PARSED, raw=self.TEXT), "r1"),
+                         VersionFacts("17.9.4a", "ASR-920", "pe1"))
+        self.assertEqual(readers.device_version(_Snapshot("IOSXE", raw=self.TEXT), "r1"), VersionFacts("", "C9300-48P", ""))
+        self.assertEqual(readers.device_version(_Snapshot("iosxe", state={"show version": {}}, raw=self.TEXT), "r1"),
+                         VersionFacts())
+        self.assertEqual(readers.device_version(_Snapshot("nope", state=self.PARSED), "r1"), VersionFacts())
+        self.assertEqual(readers.device_version(_Snapshot(None, state=self.PARSED), "r1"), VersionFacts())
+
+    def test_serials_from_the_parse_then_from_the_inventory_text(self):
+        self.assertEqual(readers.device_serials(_Snapshot("iosxe", state={"show version": {"version": {"chassis_sn": "FOC2"}}}), "r1"),
+                         ("FOC2",))
+        self.assertEqual(readers.device_serials(_Snapshot("JUNOS", raw={"show chassis hardware": self.HARDWARE}), "r1"),
+                         ("JN1234567890",))
+        self.assertEqual(readers.device_serials(_Snapshot("junos", state={"show chassis hardware": {}},
+                                                          raw={"show chassis hardware": self.HARDWARE}), "r1"),
+                         ("JN1234567890",))
+        self.assertEqual(readers.device_serials(_Snapshot("iosxe", state={"show inventory": {"main": {"chassis": {"x": {"sn": "FOC3"}}}}}), "r1"),
+                         ("FOC3",))
+        self.assertEqual(readers.device_serials(_Snapshot("iosxe"), "r1"), ())
+        self.assertEqual(readers.device_serials(_Snapshot("nope", raw={"show inventory": "x"}), "r1"), ())
+        self.assertEqual(readers.device_serials(_Snapshot(None), "r1"), ())
+
+
+JUNOS_CONFIG = """## Last commit: 2026-01-01 by admin
+system {
+    host-name r1; ## a note
+    ntp {
+        server 192.0.2.1 prefer;
+    }
+    /* a comment */
+}
+interfaces {
+    inactive: ge-0/0/1 {
+        unit 0 {
+            family inet;
+        }
+    }
+    protect: ge-0/0/0 {
+        description "to r2";
+    }
+    inactive: ge-0/0/2;
+}
+}
+"""
+
+
+class JunosPaths(unittest.TestCase):
+    def test_each_statement_on_the_path_of_its_blocks(self):
+        paths = readers.junos_paths(JUNOS_CONFIG, inherit=False)
+        self.assertEqual(paths, [
+            ["system"], ["system", "host-name r1"], ["system", "ntp"], ["system", "ntp", "server 192.0.2.1 prefer"],
+            ["interfaces"], ["interfaces", "ge-0/0/0"], ["interfaces", "ge-0/0/0", 'description "to r2"'],
+        ])
+        self.assertEqual([path.line_nos for path in paths], [
+            (2,), (2, 3), (2, 4), (2, 4, 5), (9,), (9, 15), (9, 15, 16),
+        ])
+        self.assertEqual(readers.junos_paths(JUNOS_CONFIG), paths)
+
+    def test_by_default_the_paths_are_those_the_device_runs(self):
+        text = "groups {\n    g1 {\n        system {\n            ntp;\n        }\n    }\n}\napply-groups g1;\n"
+        self.assertEqual(readers.junos_paths(text), [["system"], ["system", "ntp"]])
+
+    def test_comments_braces_without_a_space_and_a_leaf_without_its_semicolon(self):
+        text = "a {\n    # hash\n    /* one\n     * two */\n    syslog{\n        file LAX;\n        bare word\n    }\n}\n"
+        self.assertEqual(readers.junos_paths(text, inherit=False),
+                         [["a"], ["a", "syslog"], ["a", "syslog", "file LAX"], ["a", "syslog", "bare word"]])
+
+    def test_leaf_paths_leave_out_the_blocks(self):
+        self.assertEqual(readers.junos_leaf_paths(JUNOS_CONFIG, inherit=False), [
+            ["system", "host-name r1"], ["system", "ntp", "server 192.0.2.1 prefer"],
+            ["interfaces", "ge-0/0/0", 'description "to r2"'],
+        ])
+
+    def test_an_inactive_block_is_skipped_to_its_own_close_only(self):
+        text = "a {\n    inactive: b {\n        c {\n            d;\n        }\n        e;\n    }\n    f;\n}\ng;\n"
+        self.assertEqual(readers.junos_leaf_paths(text, inherit=False), [["a", "f"], ["g"]])
+
+    def test_inherited_statements_come_from_the_group(self):
+        text = "groups {\n    g1 {\n        system {\n            ntp;\n        }\n    }\n}\napply-groups g1;\nsystem {\n    host-name r1;\n}\n"
+        self.assertEqual(sorted(map(list, readers.junos_leaf_paths(text))), [["system", "host-name r1"], ["system", "ntp"]])
+        self.assertIn(["groups", "g1", "system", "ntp"], readers.junos_leaf_paths(text, inherit=False))
+
+
+
+def _render_junos(tree, depth=0):
+    """(text, expected paths) of a tree of (name, children-or-None) written as Junos braces."""
+    text, paths = "", []
+    for name, children in tree:
+        pad = "    " * depth
+        if children is None:
+            text += f"{pad}{name};\n"
+            paths.append(([name], True))
+        else:
+            inner, below = _render_junos(children, depth + 1)
+            text += f"{pad}{name} {{\n{inner}{pad}}}\n"
+            paths.append(([name], False))
+            paths += [([name, *path], leaf) for path, leaf in below]
+    return text, paths
+
+
+if st is not None:
+    _JUNOS_NAMES = st.sampled_from(["system", "ntp", "server 192.0.2.1 prefer", "interfaces", "ge-0/0/0", "unit 0",
+                                    "family inet", "address 192.0.2.1/24", 'description "a b"', "host-name r1"])
+    _JUNOS_TREES = st.recursive(st.lists(st.tuples(_JUNOS_NAMES, st.none()), max_size=3),
+                                lambda inner: st.lists(st.tuples(_JUNOS_NAMES, inner | st.none()), max_size=3),
+                                max_leaves=12)
+
+
+@requires_hypothesis
+class JunosPathProperties(unittest.TestCase):
+    """Brace-balanced text keeps every statement on its path; with no groups, inheriting changes nothing."""
+
+    if st is not None:
+        @given(_JUNOS_TREES, st.sampled_from(["\n", "\r\n"]))
+        def test_every_statement_on_its_path(self, tree, end):
+            text, expected = _render_junos(tree)
+            text = text.replace("\n", end)
+            self.assertEqual(readers.junos_paths(text, inherit=False), [path for path, _ in expected])
+            self.assertEqual(readers.junos_leaf_paths(text, inherit=False), [path for path, leaf in expected if leaf])
+            self.assertEqual(readers.junos_paths(text), readers.junos_paths(text, inherit=False))
+
+        @given(_JUNOS_TREES)
+        def test_a_configuration_without_groups_resolves_to_itself(self, tree):
+            from netstate.inheritance import resolve_iosxr, resolve_junos
+
+            text, _ = _render_junos(tree)
+            resolved = resolve_junos(text)
+            self.assertEqual(resolved.text(), text)
+            self.assertFalse(resolved.inherits)
+            cisco = text.replace("{", "").replace("}", "!").replace(";", "")
+            self.assertEqual(resolve_iosxr(cisco).text(), cisco)
+
+        @given(st.text(alphabet=st.characters(codec=None), max_size=300))
+        def test_any_text_is_read_without_error(self, text):
+            from netstate.inheritance import resolve_iosxr, resolve_junos
+
+            for paths in (readers.junos_paths(text), readers.junos_paths(text, inherit=False)):
+                self.assertTrue(all(isinstance(path, list) and all(isinstance(p, str) for p in path) for path in paths))
+            resolve_junos(text)
+            resolve_iosxr(text)
+            readers._junos_lldp_links_from_text("r1", LLDP_BRIEF.split("\n", 1)[0] + "\n" + text)
+
+
+LLDP_BRIEF = """Local Interface    Parent Interface    Chassis Id          Port info          System Name
+ge-0/0/0           -                   00:11:22:33:44:55   ge-0/0/1           pe-qx-2
+
+garbage line
+xe-0/0/8
+xe-0/0/7           -                   not-a-mac           ge-0/0/9
+xe-0/0/12          -                   not-a-mac           ge-0/0/9           pe-qx-7
+xe-0/0/13          00:11:22:33:44:cc   ge-0/0/3                               pe-qx-6
+xe-0/0/10          -                   00:11:22:33:44:dd                      pe-qx-8
+xe-0/0/14          -                   00:11:22:33:44:ee   ge-0/0/3           .
+xe-0/0/15          -                   00:11:22:33:44:ff   port dddddddddddddd pe-qx-10
+xe-0/0/11          -                   00:11:22:33:44:01   averyveryverylongportdescriptionword pe-qx-9
+ge-0/0/1           ae0                 00:11:22:33:44:66   Gi0/0/0/1          pe-qx-3.example.net
+xe-0/0/2           -                   00:11:22:33:44:77   Port 1 of some unnamed device
+xe-0/0/3           -                   00:11:22:33:44:88   517
+xe-0/0/4           -                   00:11:22:33:44:99   uplink to pe-qx-4
+xe-0/0/5           -                   00:11:22:33:44:aa   port description wide past it  pe-qx-5
+xe-0/0/6           -                   00:11:22:33:44:bb   port description wide past it  r1
+xe-0/0/7           -                   not-a-mac           ge-0/0/9
+xe-0/0/16          -                   00:11:22:33:44:02   00:11:22:33:44:03  pe-qx-11
+"""
+
+
+class JunosLldpBrief(unittest.TestCase):
+    def test_every_row_read_by_its_words(self):
+        links = readers._junos_lldp_links_from_text("r1", LLDP_BRIEF, ["pe-qx-5", "r1"])
+        self.assertEqual([(l.local_interface, l.remote_device, l.remote_interface, l.remote_reported) for l in links], [
+            ("ge-0/0/0", "pe-qx-2", "ge-0/0/1", "pe-qx-2"),
+            # A chassis id that is no MAC still has its port and name read.
+            ("xe-0/0/12", "pe-qx-7", "ge-0/0/9", "pe-qx-7"),
+            # No Parent Interface column: the chassis id is the second word.
+            ("xe-0/0/13", "pe-qx-6", "ge-0/0/3", "pe-qx-6"),
+            # One word under System Name and no Port info: a port, the chassis id the neighbour.
+            ("xe-0/0/10", "00:11:22:33:44:dd", "pe-qx-8", ""),
+            # A Port info that ends one short of the column, and one wider than it: no name.
+            ("xe-0/0/15", "00:11:22:33:44:ff", "port dddddddddddddd pe-qx-10", ""),
+            ("xe-0/0/11", "00:11:22:33:44:01", "averyveryverylongportdescriptionword pe-qx-9", ""),
+            ("ge-0/0/1", "pe-qx-3", "Gi0/0/0/1", "pe-qx-3.example.net"),
+            ("xe-0/0/2", "00:11:22:33:44:77", "Port 1 of some unnamed device", ""),
+            ("xe-0/0/3", "00:11:22:33:44:88", "517", ""),
+            ("xe-0/0/4", "00:11:22:33:44:99", "uplink to pe-qx-4", ""),
+            ("xe-0/0/5", "pe-qx-5", "port description wide past it", "pe-qx-5"),
+            ("xe-0/0/6", "00:11:22:33:44:bb", "port description wide past it r1", ""),
+            # A port id that is a MAC too: the chassis id is the first of the two.
+            ("xe-0/0/16", "pe-qx-11", "00:11:22:33:44:03", "pe-qx-11"),
+        ])
+        self.assertEqual({(l.local_device, l.protocol, l.remote_platform, l.remote_software) for l in links},
+                         {("r1", "lldp", None, None)})
+
+    def test_no_header_no_links(self):
+        self.assertEqual(readers._junos_lldp_links_from_text("r1", LLDP_BRIEF.split("\n", 1)[1]), [])
+        self.assertEqual(readers._junos_lldp_links_from_text("r1", ""), [])
+
+    def test_the_far_port_is_whichever_field_names_an_interface(self):
+        self.assertEqual(readers._far_port("ge-0/0/1", "uplink"), "ge-0/0/1")
+        self.assertEqual(readers._far_port("517", "ge-0/0/1"), "ge-0/0/1")
+        self.assertEqual(readers._far_port(" 517 ", "uplink"), "517")
+        self.assertEqual(readers._far_port("", " uplink "), "uplink")
+        self.assertEqual(readers._far_port(None, None), "")
+        self.assertEqual(readers._far_port(" Gi1 ", None), "Gi1")
+        self.assertEqual(readers._far_port("ge-0/0/1", "ge-0/0/9"), "ge-0/0/1")
 
 
 if __name__ == "__main__":

@@ -3,8 +3,9 @@
 # (tools/mutation_run.py: mutmut, which runs pytest). Exact pins, on top of
 # the runtime lock for your Python:
 #   pip install -c constraints/py3.12.txt -c constraints/dev.txt -e . hypothesis mutmut pytest
-# Without hypothesis the property tests in tests/test_parser_fuzz.py skip;
-# the regression tests beside them run either way. Raise a pin by hand,
+# CI installs hypothesis from here (.github/workflows/tests.yml). Without it
+# the property tests in tests/test_parser_fuzz.py skip; the regression tests
+# beside them run either way. Raise a pin by hand,
 # then run the suite with the property tests in their long profile
 # (NETSTATE_FUZZ=long).
 coverage==7.18.0

@@ -32,12 +32,16 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             constraints/py${{ matrix.python-version }}.txt
+            constraints/dev.txt
 
       - name: Install, at the locked versions
         run: |
           python -m pip install --upgrade pip
           # The exact set the suite was last passed on (tools/lock_dependencies.sh).
           python -m pip install -c constraints/py${{ matrix.python-version }}.txt -e .
+          # hypothesis, dev-only and pinned in constraints/dev.txt, so the
+          # property tests in tests/test_parser_fuzz.py run here instead of skipping.
+          python -m pip install -c constraints/py${{ matrix.python-version }}.txt -c constraints/dev.txt hypothesis
 
       - name: Prove the install
         run: disconet-collector --version

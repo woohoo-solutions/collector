@@ -614,7 +614,9 @@ def _markup_slot(node: Any, parts: list[str]) -> tuple[Any, Any] | None:
             if found is not None:
                 return found
         return None
-    if isinstance(node, list) and parts[0].isdigit() and int(parts[0]) < len(node):
+    # ASCII digits only: str.isdigit() also accepts `²`, which int() refuses
+    # (MARKUP's `\w` lets it into a path), and `١` is no index pyATS writes.
+    if isinstance(node, list) and parts[0].isascii() and parts[0].isdigit() and int(parts[0]) < len(node):
         index = int(parts[0])
         return (node, index) if len(parts) == 1 else _markup_slot(node[index], parts[1:])
     return None

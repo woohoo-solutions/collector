@@ -472,7 +472,7 @@ def is_loopback(name: str | None) -> bool:
 _MANAGEMENT_SHORT_FORMS = ("ma", "mg")
 
 
-def is_physical(name: str | None) -> bool:
+def is_physical(name: str | None, os_name: str | None = None) -> bool:
     """Is this a real port rather than a logical construct?
 
     The infrastructure addressing table is about cabling, so loopbacks,
@@ -489,15 +489,33 @@ def is_physical(name: str | None) -> bool:
     short forms say the same: `Mg` and `Ma` are a management port on every
     platform that prints them, so `Mg0/RP0/CPU0/0` is what
     `MgmtEth0/RP0/CPU0/0` is.
+
+    A short form is judged as the name it stands for: `Tu1` is `Tunnel1`,
+    `Nu0` is `Null0`, `Vl10` is `Vlan10`, and none is a port. Read as
+    spelled, each was taken for one. With ``os_name`` the platform's own
+    expansion decides; without it, a name is a port only where no
+    platform's expansion of it is logical (no short form is a port on one
+    platform and logical on another).
     """
-    text = str(name or "")
+    text = str(name or "").strip()
     if not text:
         return False
-    logical = (
-        "loopback", "tunnel", "null", "vlan", "bvi", "mgmteth", "management", "pw-ether", "sr-te",
-        "virtual-access", "virtual-template", "dialer",
-    )
-    return not text.lower().startswith(logical) and not _starts_with_type(
+    if os_name is not None:
+        spellings = {text, normalise_interface(text, os_name)}
+    else:
+        spellings = {text, normalise_interface(text)} | {normalise_interface(text, p.key) for p in PLATFORMS}
+    return not any(_names_logical(spelling) for spelling in spellings)
+
+
+_PHYSICAL_EXCLUDED_NAMES = (
+    "loopback", "tunnel", "null", "vlan", "bvi", "mgmteth", "management", "pw-ether", "sr-te",
+    "virtual-access", "virtual-template", "dialer",
+)
+
+
+def _names_logical(text: str) -> bool:
+    """Does this spelling name a logical, internal or management interface (see is_physical)?"""
+    return text.lower().startswith(_PHYSICAL_EXCLUDED_NAMES) or _starts_with_type(
         text, _LOGICAL_TYPES + _INTERNAL_TYPES + _MANAGEMENT_SHORT_FORMS
     )
 

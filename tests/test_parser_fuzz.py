@@ -1824,7 +1824,7 @@ INTERFACE_TABLE = {'Gi0/0/0/0': ('GigabitEthernet0/0/0/0',
                    False,
                    False,
                    True),
- 'tt5': ('tt5', 'Tunnel-te5', 'tt5', 'tt5', 'tt5', True, None, ('tt', '5'), False, False, True),
+ 'tt5': ('tt5', 'Tunnel-te5', 'tt5', 'tt5', 'tt5', True, None, ('tt', '5'), False, False, False),
  'tunnel-te5': ('Tunnel-te5',
                 'Tunnel-te5',
                 'Tunnel-te5',
@@ -1941,7 +1941,7 @@ INTERFACE_TABLE = {'Gi0/0/0/0': ('GigabitEthernet0/0/0/0',
                             False,
                             False,
                             True),
- 'Tu1': ('Tunnel1', 'Tunnel1', 'Tu1', 'Tunnel1', 'Tu1', True, None, ('tunnel', '1'), False, True, True),
+ 'Tu1': ('Tunnel1', 'Tunnel1', 'Tu1', 'Tunnel1', 'Tu1', True, None, ('tunnel', '1'), False, True, False),
  'Mg0/RP0/CPU0/0': ('Management0/RP0/CPU0/0',
                     'MgmtEth0/RP0/CPU0/0',
                     'Mg0/RP0/CPU0/0',
@@ -1992,7 +1992,7 @@ INTERFACE_TABLE = {'Gi0/0/0/0': ('GigabitEthernet0/0/0/0',
  '1/1': ('1/1', '1/1', '1/1', '1/1', '1/1', False, None, ('1/1', ''), False, False, True),
  'em0': ('em0', 'em0', 'em0', 'em0', 'em0', True, None, ('em', '0'), False, False, False),
  'fxp0': ('fxp0', 'fxp0', 'fxp0', 'fxp0', 'fxp0', True, None, ('fxp', '0'), False, False, False),
- 'Nu0': ('Null0', 'Null0', 'Nu0', 'Null0', 'Nu0', True, None, ('null', '0'), False, False, True),
+ 'Nu0': ('Null0', 'Null0', 'Nu0', 'Null0', 'Nu0', True, None, ('null', '0'), False, False, False),
  'Null0': ('Null0', 'Null0', 'Null0', 'Null0', 'Nu0', True, None, ('null', '0'), False, False, False),
  'TwoHundredGigE0/0/0/0': ('TwoHundredGigE0/0/0/0',
                            'TwoHundredGigE0/0/0/0',
@@ -2037,6 +2037,29 @@ class InterfaceAndHostnameSpellings(unittest.TestCase):
                                  expected)
         self.assertEqual((N.normalise_interface(None), N.abbreviate_interface(None), N.interface_capacity(None),
                           N.interface_match_key(None), N.is_interface_name(None)), ("", "", None, ("", ""), False))
+
+    def test_a_short_form_of_a_logical_interface_is_no_physical_port(self):
+        """`Tu1` was a physical port while `Tunnel1` was not, `Nu0` while `Null0` was not: is_physical read the spelling.
+
+        Every platform's short form now reads as its full form does, with the
+        platform given or not.
+        """
+        from netstate import naming as N
+        from netstate.platforms import PLATFORMS
+
+        for name in ("Tu1", "Nu0", "Vl10", "Di1", "Vi1", "BV1", "ti1", "tt1", "tu0/0/0/1", "Lo0", "Mg0/RP0/CPU0/0"):
+            with self.subTest(name=name):
+                self.assertFalse(N.is_physical(name))
+        for name in ("Gi1", "Te0/0/0/1", "BE10", "Po1", "Eth1/1", "ge-0/0/0", "ae0"):
+            with self.subTest(name=name):
+                self.assertTrue(N.is_physical(name))
+        for platform in PLATFORMS:
+            for short in platform.abbreviations:
+                for rest in ("1", "0/0/0/1"):
+                    full = N.normalise_interface(short + rest, platform.key)
+                    with self.subTest(os=platform.key, name=short + rest):
+                        self.assertEqual(N.is_physical(short + rest), N.is_physical(full))
+                        self.assertEqual(N.is_physical(short + rest, platform.key), N.is_physical(full, platform.key))
 
     def test_capacity_labels(self):
         from netstate.naming import capacity_label

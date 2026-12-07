@@ -31,11 +31,11 @@ python tools/mutation_run.py netstate/collector.py redact ... --tests tests/test
   mutmut 3.10. Fencing is required: unfenced, mutmut wrote a 69 MB mutant file
   for collector.py and did not finish generating in 20 minutes.
 
-**CI does not run the property tests.** `.github/workflows/tests.yml`
-installs `-e .` only, so hypothesis is absent there and the property classes
-skip; the regression tests run. Changing CI is outside this workstream:
-adding `-c constraints/dev.txt hypothesis` to the install step is a one-line
-change for the session that owns CI.
+**CI runs the property tests.** `.github/workflows/tests.yml` installs
+hypothesis from `constraints/dev.txt` after the package (and keys the pip
+cache on that file too), so the property classes run in the short profile
+on Python 3.11 and 3.12. A local install without hypothesis still skips
+them with a reason.
 
 ## Limits of the method
 
@@ -275,12 +275,16 @@ join of the two image names: the one marker, `aci-n9000`, cannot span it);
 `_junos_serials` 1 and `_junos_ip_mtu_text` 2, 5 (`""` or `None`, read only
 for type or truth); `_whole_mtu` 4 (`str(None)` is no digit either).
 
-### Found, not fixed (outside this brief)
+### Fixed afterwards, at the owner's request: the same pattern in export
 
-- `netstate/export.py:617` (`_markup_slot`) has the same `isdigit()` then
-  `int()` pattern on a markup path segment, so `%{a.²}` would raise. Export
-  is out of this workstream's scope (brief: export/store handling); a
-  one-line fix (`isascii() and isdigit()`) for whoever owns export.
+6. **Export crashed on a non-ASCII digit in a markup index.**
+   `netstate/export.py` `_markup_slot` tested a `%{...}` path segment with
+   `str.isdigit()` and then called `int()`. `MARKUP` captures `[\w.-]+`,
+   and `\w` matches `²`, so a testbed holding `%{testbed.custom.hosts.²}`
+   raised ValueError out of the export; `%{...hosts.١}` was read as index 1.
+   Now only ASCII digits index a list; anything else names no value, and the
+   export gives its existing warning for an unresolved reference. Test:
+   `test_collector_export_testbed.AMarkupIndexIsAsciiDigits`.
 
 ## Module 5: the testbed read as text (`netstate/testbed.py`)
 
@@ -384,9 +388,21 @@ collector itself never calls, so its output was not changed from here; if a
 label is ever parsed back, give it the platform and use the platform's own
 abbreviation.
 
-Also recorded: `is_physical` judges the spelling it is given, so `Tu1` is
-physical while `Tunnel1` is not, and `Nu0` while `Null0` is not. Callers
-that pass names unnormalised get the wrong answer; not changed here.
+### Fixed afterwards, at the owner's request: short forms of logical interfaces
+
+7. **`is_physical` took the short form of a logical interface for a port.**
+   It judged the spelling it was given, so `Tu1` was physical while
+   `Tunnel1` was not, and likewise `Nu0`/`Null0`, `Vl10`/`Vlan10`,
+   `Di1`/`Dialer1`, `Vi1`/`Virtual-Access1`, `BV1`/`BVI1` and IOS-XR's
+   `ti1`/`tunnel-ip1` and `tt1`/`tunnel-te1` (40 short forms across the
+   platforms). A short form is now judged as the name it stands for: with an
+   optional `os_name` by that platform's expansion; without one, a name is a
+   port only where no platform's expansion of it is logical. No short form is
+   a port on one platform and logical on another, so the answer without an
+   OS is never a guess. Test:
+   `InterfaceAndHostnameSpellings.test_a_short_form_of_a_logical_interface_is_no_physical_port`
+   (every platform abbreviation, with and without its OS); the interface
+   table now has `Tu1`, `Nu0` and `tt5` as not physical.
 
 Remaining, all **equivalent**: `normalise_interface` 29, 33 (no platform
 abbreviation expands to a spelling whose case differs from the canonical
@@ -416,7 +432,8 @@ run's budget.
 | platforms.py (readers) | 31.7% | 98.1% | 2 (MTU crash on `²`; bool read as serial) |
 | testbed.py | 24.4% | 93.6% | 0 |
 | collector.py (stanzas, banners, VRFs, neighbours) | 63.4% | 97.9% | 0 |
-| naming.py (interface and hostname spellings) | 9.3% (whole module) | 93.6% (covered functions) | 1 (`natural_key` crash) |
+| naming.py (interface and hostname spellings) | 9.3% (whole module) | 93.6% (covered functions) | 2 (`natural_key` crash; short forms of logical interfaces read as ports) |
+| export.py (`_markup_slot` only) | not measured | not measured | 1 (markup index crash on `²`) |
 
 Every survivor in the covered functions is listed above as equivalent with a
 reason. Not covered at all: the remainder of naming.py (above), and
@@ -426,10 +443,6 @@ the brief put out of scope.
 
 Hand-overs:
 
-- CI: install `-c constraints/dev.txt hypothesis` in `tests.yml` so the
-  property tests run there instead of skipping (owner of CI).
-- `netstate/export.py:617`: the `isdigit()`/`int()` pattern fixed twice here
-  (owner of export).
 - `credential_set_of` and YAML merge keys (module 5), and the six
   abbreviation round-trip exceptions (module 7): design decisions for the
   owner.

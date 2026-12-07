@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from netstate import private, store
@@ -36,7 +36,7 @@ class Umask022(unittest.TestCase):
 class TheSnapshotIsOwnerOnly(Umask022):
     def test_the_snapshot_root_and_its_base_are_0700(self):
         base = self.tmp / "estate" / "snapshots"
-        root = _new_snapshot_root(base, datetime(2026, 11, 11, tzinfo=timezone.utc))
+        root = _new_snapshot_root(base, datetime(2026, 11, 11, tzinfo=UTC))
         self.assertEqual(mode(root), 0o700)
         self.assertEqual(mode(base), 0o700)
         self.assertEqual(mode(base.parent), 0o700)
@@ -44,7 +44,7 @@ class TheSnapshotIsOwnerOnly(Umask022):
 
     def test_a_second_run_in_the_same_second_is_0700_too(self):
         base = self.tmp / "snapshots"
-        stamp = datetime(2026, 11, 11, tzinfo=timezone.utc)
+        stamp = datetime(2026, 11, 11, tzinfo=UTC)
         _new_snapshot_root(base, stamp)
         second = _new_snapshot_root(base, stamp)
         self.assertTrue(second.name.endswith("-2"))
@@ -55,7 +55,7 @@ class TheSnapshotIsOwnerOnly(Umask022):
         base.mkdir(mode=0o755)
         os.chmod(base, 0o755)
         with self.assertLogs("netstate.private", "WARNING") as said:
-            _new_snapshot_root(base, datetime(2026, 11, 11, tzinfo=timezone.utc))
+            _new_snapshot_root(base, datetime(2026, 11, 11, tzinfo=UTC))
         self.assertEqual(mode(base), 0o700)
         self.assertIn("readable by other accounts", said.output[0])
         self.assertIn("chmod -R go=", said.output[0])

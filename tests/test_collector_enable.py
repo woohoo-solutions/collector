@@ -22,7 +22,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from netstate import collector
-from netstate.platforms import platform_for
 from netstate.collector import (
     CommandPolicy,
     _collect_device,
@@ -30,6 +29,7 @@ from netstate.collector import (
     enable_secret,
     wants_double_enable,
 )
+from netstate.platforms import platform_for
 
 POLICY = CommandPolicy({"iosxe": {"parse": ["show version"]}})
 
@@ -1465,7 +1465,7 @@ class TestTheLegacySshRetry(DoubleEnableTestCase):
 
     def test_a_failure_that_is_not_a_negotiation_is_not_retried(self):
         device = self.device(LOGIN_REFUSED, errors=[CONNECT_FAILED])
-        outcome = self.collect(device)
+        self.collect(device)
 
         self.assertEqual(device.commands, ["<connect>"])
         self.assertNotIn("ssh_options", device.connections["cli"])

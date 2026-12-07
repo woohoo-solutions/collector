@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Callable, Iterable
 from functools import lru_cache
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from netstate.platforms import PLATFORMS, abbreviations_for, respellings_for
 

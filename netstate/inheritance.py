@@ -52,6 +52,7 @@ import fnmatch
 import functools
 import re
 from dataclasses import dataclass
+
 from netstate.ledger import ConfigLine, consume
 from netstate.platforms import IOSXR, JUNOS
 
@@ -220,7 +221,7 @@ def _xr_knob(text: str) -> str:
 @dataclass
 class _XrPattern:
     line_no: int
-    regex: "re.Pattern[str]"
+    regex: re.Pattern[str]
     # Each item is one statement under the pattern with the lines under it.
     items: list[list[tuple[int, str]]]
 
@@ -379,7 +380,7 @@ def resolve_iosxr(config: str, device: str = "") -> ResolvedConfig:
 class _Node:
     text: str
     line_no: int
-    children: list["_Node"] | None  # None for a leaf
+    children: list[_Node] | None  # None for a leaf
     origin: str = EXPLICIT
     inactive: bool = False
 
@@ -409,7 +410,7 @@ def _junos_tree(config: str) -> list[_Node]:
         node = _Node(text, number, [] if opens else None, inactive=inactive)
         stack[-1].append(node)
         if opens:
-            stack.append(node.children)  # type: ignore[arg-type]
+            stack.append(node.children)  # type: ignore[arg-type]  # a list whenever `opens` is true
     return root
 
 
@@ -445,7 +446,7 @@ def _matches(group_key: str, key: str) -> bool:
         return False
     return all(
         a == b or (_is_pattern(a) and fnmatch.fnmatchcase(b.strip('"'), a.strip('"')[1:-1]))
-        for a, b in zip(ours, theirs)
+        for a, b in zip(ours, theirs, strict=False)
     )
 
 

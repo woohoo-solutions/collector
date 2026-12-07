@@ -25,19 +25,18 @@ from __future__ import annotations
 import copy
 import gzip
 import io
-from contextlib import redirect_stdout
 import json
 import tarfile
 import unicodedata
 import unittest
+from collections.abc import Callable
+from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from unittest import mock
 
-
-from netstate import cli
+from netstate import cli, export, signing
 from tests.test_collector_export import SNAPSHOT_ID, ExportFixture, contents, listed, regular
-from netstate import export, signing
 
 MANIFEST = f"{SNAPSHOT_ID}/manifest.json"
 DOCUMENT = f"{SNAPSHOT_ID}/export-manifest.json"

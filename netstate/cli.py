@@ -24,8 +24,9 @@ import ipaddress
 import json
 import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence, TextIO
+from typing import Any, TextIO
 
 from netstate import __version__
 
@@ -248,7 +249,13 @@ def collect_table(manifest: dict) -> list[str]:
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
-    from netstate.collector import CollectionError, CommandNotAllowed, CommandPolicy, feature_label, run_collect
+    from netstate.collector import (
+        CollectionError,
+        CommandNotAllowed,
+        CommandPolicy,
+        feature_label,
+        run_collect,
+    )
 
     try:
         policy = CommandPolicy.load(args.commands)

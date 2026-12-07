@@ -26,7 +26,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -172,7 +172,7 @@ class TheManifestRecordsThePyatsReleases(unittest.TestCase):
     def build(self):
         with tempfile.TemporaryDirectory() as tmp:
             return _build_manifest(
-                Path(tmp) / "20261026T091405Z", datetime(2026, 10, 26, 9, 14, 5, tzinfo=timezone.utc),
+                Path(tmp) / "20261026T091405Z", datetime(2026, 10, 26, 9, 14, 5, tzinfo=UTC),
                 "testbed.yaml", CommandPolicy({"iosxe": {"parse": ["show version"]}}), [], [], 90, 120,
             )
 
@@ -218,7 +218,7 @@ def _mock_device_cli() -> str | None:
 
 
 try:
-    import unicon  # noqa: F401
+    import unicon  # noqa: F401 - imported only to learn whether it is installed
     HAVE_UNICON = True
 except ImportError:
     HAVE_UNICON = False

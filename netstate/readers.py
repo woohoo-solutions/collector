@@ -12,8 +12,9 @@ topology and the testbed writer import them from here.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 from netstate.inheritance import effective_lines
 from netstate.ledger import ConfigPath, consume

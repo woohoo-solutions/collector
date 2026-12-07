@@ -19,11 +19,11 @@ over the whole history.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import functools
 import gzip
 import html
 import ipaddress
-import fnmatch
 import json
 import os
 import re
@@ -95,7 +95,7 @@ def _texts(path: Path, name: str):
     yield name, "\n".join(dict.fromkeys(text.splitlines())) if packed else text
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _corpus() -> tuple[tuple[str, str, str], ...]:
     """(tracked name, where, text) of every tracked file, packed ones unpacked."""
     return tuple((name, where, _without_pins(name, text))

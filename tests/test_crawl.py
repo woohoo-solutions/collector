@@ -7,18 +7,31 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 from netstate import collector, crawl
 from netstate.collector import (
-    CDP_COMMAND, CommandPolicy, DeviceResult, CommandResult, _build_manifest, _crawl, crawled_device,
+    CDP_COMMAND,
+    CommandPolicy,
+    CommandResult,
+    DeviceResult,
+    _build_manifest,
+    _crawl,
+    crawled_device,
     slugify,
 )
 from netstate.crawl import (
-    Candidate, CrawlRecord, bridge_capable, cdp_candidates, in_fence, lldp_candidates,
-    os_from_description, parse_fence, plan_wave,
+    Candidate,
+    CrawlRecord,
+    bridge_capable,
+    cdp_candidates,
+    in_fence,
+    lldp_candidates,
+    os_from_description,
+    parse_fence,
+    plan_wave,
 )
 from tests.helpers import cdp_state, lldp_state
 
@@ -282,7 +295,7 @@ class CrawlRun(unittest.TestCase):
             return device
 
         _crawl(
-            testbed, POLICY, self.root, datetime.now(timezone.utc), testbed_path, results, selected,
+            testbed, POLICY, self.root, datetime.now(UTC), testbed_path, results, selected,
             logins, gates, ("switching",), (), 30, 60, False, "loose", False, False,
             record, parse_fence(fence), self.collect_wave, factory,
         )
@@ -421,7 +434,7 @@ class CrawlRun(unittest.TestCase):
         self.assertIn("dev_10_1_0_13", self.selected)
 
         collector._keep_interrupted_run(
-            raised.exception, finished, self.root, datetime.now(timezone.utc), "testbed.yaml", POLICY,
+            raised.exception, finished, self.root, datetime.now(UTC), "testbed.yaml", POLICY,
             self.selected, 30, 60, False, (), (), "loose", False, False, self.record,
         )
         manifest = json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
@@ -430,10 +443,10 @@ class CrawlRun(unittest.TestCase):
     def test_the_manifest_records_the_crawl_and_says_so_when_it_was_off(self):
         record = CrawlRecord(fence=["10.1.0.0/24"], depth=2, limit=50)
         record.visited.append({"name": "dev_10_1_0_11", "address": "10.1.0.11"})
-        manifest = _build_manifest(self.root, datetime.now(timezone.utc), "tb.yaml", POLICY, ["R1"], [], 30, 60, crawl=record)
+        manifest = _build_manifest(self.root, datetime.now(UTC), "tb.yaml", POLICY, ["R1"], [], 30, 60, crawl=record)
         self.assertTrue(manifest["crawl"]["enabled"])
         self.assertEqual(manifest["crawl"]["visited"][0]["address"], "10.1.0.11")
-        off = _build_manifest(self.root, datetime.now(timezone.utc), "tb.yaml", POLICY, ["R1"], [], 30, 60)
+        off = _build_manifest(self.root, datetime.now(UTC), "tb.yaml", POLICY, ["R1"], [], 30, 60)
         self.assertEqual(off["crawl"], {"enabled": False})
 
 

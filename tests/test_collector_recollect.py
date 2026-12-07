@@ -19,7 +19,7 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -198,9 +198,9 @@ class OneDevice(OwnTempDirectoryTestCase):
         self.assertIn(REDACTION_MARKER, raw)
 
     def test_every_command_records_when_it_was_sent_and_the_device_its_first(self):
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         outcome = _collect_device(self.device(), POLICY, self.root, commands=["show version", "show interfaces"])
-        after = datetime.now(timezone.utc)
+        after = datetime.now(UTC)
         moments = [datetime.fromisoformat(c.started_at) for c in outcome.commands]
         self.assertEqual(len(moments), 2)
         for moment in moments:
@@ -215,7 +215,7 @@ class OneDevice(OwnTempDirectoryTestCase):
         device = self.device(fail_once={"show interfaces"})
         with mock.patch.object(collector, "RETRY_PAUSE", 0), \
                 mock.patch.object(collector.time, "sleep"):
-            clock = iter(datetime(2026, 11, 18, 6, 0, s, tzinfo=timezone.utc) for s in range(0, 60))
+            clock = iter(datetime(2026, 11, 18, 6, 0, s, tzinfo=UTC) for s in range(0, 60))
             real = collector.datetime
 
             class Clock(real):

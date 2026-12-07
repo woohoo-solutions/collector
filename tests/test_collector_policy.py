@@ -239,7 +239,7 @@ class MulticastFeatureTests(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        from netstate.collector import CommandPolicy, DEFAULT_COMMANDS_FILE
+        from netstate.collector import DEFAULT_COMMANDS_FILE, CommandPolicy
 
         self.policy = CommandPolicy.load(DEFAULT_COMMANDS_FILE)
 

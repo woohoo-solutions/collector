@@ -24,8 +24,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import glob
-import ipaddress
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -38,27 +38,27 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, Union
+from typing import Any
 
 import yaml
 
-from netstate.inheritance import effective_lines
-from netstate.ledger import ConfigLine, numbered_lines
-
-from netstate import __version__
-from netstate import private
-from netstate import store
-from netstate import platforms
-from netstate import hostkeys
-from netstate import legacyssh
+from netstate import __version__, hostkeys, legacyssh, platforms, private, store
 from netstate.crawl import (
-    DEFAULT_CRAWL_DEPTH, DEFAULT_CRAWL_LIMIT, Candidate, CrawlRecord, candidates_from, parse_fence,
+    DEFAULT_CRAWL_DEPTH,
+    DEFAULT_CRAWL_LIMIT,
+    Candidate,
+    CrawlRecord,
+    candidates_from,
+    parse_fence,
     plan_wave,
 )
+from netstate.inheritance import effective_lines
+from netstate.ledger import ConfigLine, numbered_lines
 from netstate.naming import hostname_key, is_interface_name, normalise_interface
 from netstate.probe import TELNET, TELNET_PORT, probe_address
 from netstate.readers import _hostname_from, device_serials, device_version
@@ -504,7 +504,7 @@ class CommandPolicy:
         return re.sub(r"\s+", " ", command).strip().lower()
 
     @classmethod
-    def load(cls, path: Path | str = DEFAULT_COMMANDS_FILE) -> "CommandPolicy":
+    def load(cls, path: Path | str = DEFAULT_COMMANDS_FILE) -> CommandPolicy:
         """Read, hash and validate the allowlist at ``path``.
 
         The file is read once, and the bytes that are hashed are the bytes
@@ -1615,7 +1615,7 @@ def redact(text: str, *, automated: bool = False) -> tuple[str, int]:
     # snapshot) has changed nothing (bug 4). On raw output, where no value is
     # the marker yet, every rule that fires changes its line, so the count is
     # the one the rules gave.
-    changed = sum(source != redacted for source, redacted in zip(lines, out))
+    changed = sum(source != redacted for source, redacted in zip(lines, out, strict=False))
     return "\n".join(out), changed
 
 
@@ -1669,8 +1669,8 @@ def _instant_key(moment: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(str(moment))
     except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @dataclass
@@ -1969,7 +1969,7 @@ def _collect_command(
         raise CollectionError(f"refusing to write outside the snapshot for a device named {device_name!r}")
     result = CommandResult(command=command)
     stem = slug or slugify(command)
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
 
     raw = answer
     attempts = TIMEOUT_ATTEMPTS if answer is None else 0
@@ -1979,7 +1979,7 @@ def _collect_command(
     for attempt in range(1, attempts + 1):
         try:
             # Each attempt's own moment: a retry after a timeout answered later.
-            result.started_at = datetime.now(timezone.utc).isoformat()
+            result.started_at = datetime.now(UTC).isoformat()
             raw = _execute(device, policy, os_name, command, command_timeout)
             break
         except CommandNotAllowed:
@@ -2010,7 +2010,7 @@ def _collect_command(
             result.status = status
             result.detail = detail
             log.warning("%s: %s %s: %s", device_name, command, status, detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             return result
 
     raw_path = device_dir / "raw" / f"{stem}.txt"
@@ -2025,7 +2025,7 @@ def _collect_command(
         log.info(
             "%s: %s -> raw (%d line(s) redacted)", device_name, command, result.redacted_lines
         )
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         return result
 
     try:
@@ -2061,7 +2061,7 @@ def _collect_command(
         _write_json(state_path, parsed or {})
         result.state_file = str(state_path.relative_to(snapshot_root))
 
-    result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+    result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
     return result
 
 
@@ -2251,13 +2251,13 @@ def _probe_device(
     stems = unique_slugs(commands)
     for command in commands:
         result = CommandResult(command=command)
-        started = datetime.now(timezone.utc)
+        started = datetime.now(UTC)
         try:
             raw = device.execute(command, timeout=probe_timeout)
         except Exception as exc:  # noqa: BLE001 - a failed probe is a result
             result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
             log.warning("%s: %s failed: %s", device_name, command, result.detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
             if is_timeout(exc) and reopen_session is not None and not reopen_session():
                 log.warning("%s: probing stopped, the session could not be reopened", device_name)
@@ -2270,7 +2270,7 @@ def _probe_device(
 
         try:
             parsed = device.parse(command, output=raw)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - an output Genie cannot parse is a result
             parsed = None
             result.status = "unparsed"
             result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
@@ -2287,7 +2287,7 @@ def _probe_device(
             "%s: %s -> %s%s", device_name, command, result.status,
             f" ({rate}% success)" if rate is not None else "",
         )
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         results.append(result)
 
     return results
@@ -2396,13 +2396,13 @@ def _collect_per_vrf(
     results: list[CommandResult] = []
     for index, command in enumerate(commands):
         result = CommandResult(command=command)
-        started = datetime.now(timezone.utc)
+        started = datetime.now(UTC)
         try:
             raw = device.execute(command, timeout=command_timeout)
         except Exception as exc:  # noqa: BLE001 - one VRF's table failing is a result
             result.status, result.detail = describe_failure(exc, command_timeout)
             log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
             if result.status == "failed" and is_timeout(exc) and reopen_session is not None and not reopen_session():
                 results.extend(
@@ -2430,7 +2430,7 @@ def _collect_per_vrf(
             _write_json(state_path, parsed or {})
             result.state_file = str(state_path.relative_to(snapshot_root))
         log.info("%s: %s -> %s", device_name, command, result.status)
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         results.append(result)
     return results
 
@@ -2824,7 +2824,7 @@ IDENTIFY_COMMAND = "show version"
 
 
 def identify_before_enable(
-    device, os_name: str, policy: "CommandPolicy", timeout: int, transcript: str | Path | None = None,
+    device, os_name: str, policy: CommandPolicy, timeout: int, transcript: str | Path | None = None,
     answered: dict[str, str] | None = None,
 ) -> str:
     """The OS a freshly opened, still unprivileged session proves, or "".
@@ -3537,7 +3537,7 @@ def _unicon_log_path(device, known: str | Path | None = None) -> str | None:
         pass
     try:
         candidates.extend(device.connectionmgr.connections.values())
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
         pass
     for connection in candidates:
         # On a bare unicon Connection this is a string; on a pyATS device it is
@@ -3594,7 +3594,7 @@ def _recent_unicon_log(name: str, max_age: float = UNICON_LOG_MAX_AGE) -> str | 
     return str(max(candidates, key=lambda path: path.stat().st_mtime))
 
 
-def _session_steps(device, platform: "platforms.Platform", asked: bool) -> tuple[list[str], bool]:
+def _session_steps(device, platform: platforms.Platform, asked: bool) -> tuple[list[str], bool]:
     """A platform's session setup, and whether its session gets the second enable.
 
     A platform with no enable step never gets one, whatever asked for it. On
@@ -3628,7 +3628,7 @@ def _collect_device(
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    commands: "Recollect | None" = None,
+    commands: Recollect | None = None,
 ) -> DeviceResult:
     """Connect, run the allowlist, disconnect. Never raises for one device.
 
@@ -3770,7 +3770,7 @@ class DialogEcho:
         while not self.stopping.wait(ECHO_INTERVAL):
             self._read()
 
-    def __enter__(self) -> "DialogEcho":
+    def __enter__(self) -> DialogEcho:
         self.thread.start()
         return self
 
@@ -3799,7 +3799,7 @@ def _run_device(
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    commands: "Recollect | None" = None,
+    commands: Recollect | None = None,
 ) -> DeviceResult:
     # Filled in place where the caller hands one in, so what was collected
     # survives an error that escapes from here.
@@ -3955,7 +3955,7 @@ def _run_device(
         try:
             open_session()
             device.default.settings.EXEC_TIMEOUT = command_timeout
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - whatever stopped the reconnect, the device is done
             log.warning("%s: could not reconnect, nothing more is sent: %s", device.name, exc)
             session_lost = True
             return False
@@ -4373,7 +4373,7 @@ def _run_device(
     log.info("%s connected (%s)", device.name, os_name)
     try:
         device.default.settings.EXEC_TIMEOUT = command_timeout
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - the plugin's own timeout then stands
         log.debug("could not set EXEC_TIMEOUT on %s", device.name, exc_info=True)
 
     try:
@@ -4510,7 +4510,7 @@ def _load_testbed(loader, testbed_path: Path | str):
 
 def snapshot_dir(base_dir: Path | str, stamp: datetime | None = None) -> Path:
     """Location of one snapshot: ``<base>/<UTC timestamp>``."""
-    stamp = stamp or datetime.now(timezone.utc)
+    stamp = stamp or datetime.now(UTC)
     return Path(base_dir) / stamp.strftime("%Y%m%dT%H%M%SZ")
 
 
@@ -4852,7 +4852,7 @@ def record_snapshot(
         store.update_estate(connection, snapshot_id, facts=estate_facts(snapshot_root))
         stored = store.has_snapshot(connection, snapshot_id)
         unheld = store.unheld_files(connection, snapshot_root, manifest) if prune_files and stored else []
-    except (sqlite3.Error, OSError) as exc:  # noqa: BLE001
+    except (sqlite3.Error, OSError) as exc:  # noqa: BLE001 - the snapshot is already safe
         log.warning("could not store this run in %s: %s", db_path, exc)
         return None
     finally:
@@ -4894,14 +4894,14 @@ def run_collect(
     crawl_depth: int = DEFAULT_CRAWL_DEPTH,
     crawl_limit: int = DEFAULT_CRAWL_LIMIT,
     crawl_scope: Iterable[str] = (),
-    device_factory: Callable[[Any, "Candidate", Any], Any] | None = None,
+    device_factory: Callable[[Any, Candidate, Any], Any] | None = None,
     estate: str = "",
     retry_of: str = "",
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    confirm_host_key: "hostkeys.Confirm | None" = None,
-    commands: "Recollect | None" = None,
+    confirm_host_key: hostkeys.Confirm | None = None,
+    commands: Recollect | None = None,
     recollect_of: str = "",
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
@@ -5074,7 +5074,7 @@ def run_collect(
         "known_hosts": str(pins),
     }
 
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     snapshot_root = _new_snapshot_root(base_dir, started)
     handler = _attach_run_log(snapshot_root)
 
@@ -5230,7 +5230,7 @@ def run_collect(
             snapshot_root, started, testbed_path, policy, selected, results,
             connect_timeout, command_timeout, verify_reachability, chosen, skipped,
             mode, double_enable, demo, crawl_record, estate, retry_of, not_requested,
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
             requested_commands=requested_commands if commands is not None else None,
             recollect_of=recollect_of,
         )
@@ -5282,14 +5282,14 @@ def run_collect(
 # What a re-collect names: one list for every device, or a list per OS where
 # the same reading has a different command on each (`show interfaces` on IOS,
 # `show interface` on NX-OS, `show interfaces extensive` on Junos).
-Recollect = Union[Iterable[str], Mapping[str, Iterable[str]]]
+Recollect = Iterable[str] | Mapping[str, Iterable[str]]
 
 
 class NotAsked(CommandNotAllowed):
     """A per-OS re-collect named no command for this device's OS: it is not contacted."""
 
 
-def commands_for(commands: "Recollect | None", os_name: str) -> list[str] | None:
+def commands_for(commands: Recollect | None, os_name: str) -> list[str] | None:
     """The commands a re-collect names for ``os_name``; None for an ordinary run.
 
     A mapping that names no list for the OS raises :class:`NotAsked`: the
@@ -5310,7 +5310,7 @@ def commands_for(commands: "Recollect | None", os_name: str) -> list[str] | None
 def run_recollect(
     testbed_path: Path | str,
     devices: Iterable[str],
-    commands: "Recollect",
+    commands: Recollect,
     base_dir: Path | str = "snapshots",
     recollect_of: str = "",
     **options: Any,
@@ -5435,7 +5435,7 @@ def _keep_interrupted_run(
     # the devices in a session, not when the interrupt arrived.
     manifest = _build_manifest(
         snapshot_root, started, testbed_path, policy, requested, finished, *settings,
-        finished_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(UTC),
         requested_commands=requested_commands, recollect_of=recollect_of,
     )
     reason = (
@@ -5525,7 +5525,7 @@ def _standalone(address: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![0-9A-Za-z.:]){re.escape(address)}(?![0-9A-Za-z.:])", re.IGNORECASE)
 
 
-def crawled_device(testbed, candidate: "Candidate", via) -> Any:
+def crawled_device(testbed, candidate: Candidate, via) -> Any:
     """A pyATS device for a crawled address, reached the way the device that named it is.
 
     The proxy is the reporting device's: a switch a router named is behind
@@ -5613,7 +5613,7 @@ def _crawl(
         ))
         known_names |= {hostname_key(name) for name in reading.devices}
         found: list[Candidate] = []
-        for learned, entry in sorted(reading.devices.items()):
+        for learned, _entry in sorted(reading.devices.items()):
             if reading.testbed_name(learned) not in sources:
                 continue
             found.extend(candidates_from(
@@ -5657,7 +5657,7 @@ def _crawl(
             )
         if not names:
             break
-        visits = dict(zip(names, visiting))
+        visits = dict(zip(names, visiting, strict=False))
         arrived: dict[str, dict[str, Any]] = {}
 
         def visited(result: DeviceResult) -> None:
@@ -5800,7 +5800,7 @@ def clean_strings(value: Any) -> Any:
 _DOTS_ONLY = re.compile(r"^\.+$")
 
 
-def learned_hostname(snapshot: "Snapshot", device: str) -> str:
+def learned_hostname(snapshot: Snapshot, device: str) -> str:
     """The name the device calls itself, from its own output, or "".
 
     The running configuration first, then the parsed `show version`, and on
@@ -5814,7 +5814,7 @@ def learned_hostname(snapshot: "Snapshot", device: str) -> str:
     return _hostname_from(snapshot, device, str(snapshot.devices.get(device, {}).get("os") or ""))
 
 
-def learned_names(snapshot: "Snapshot") -> dict[str, str]:
+def learned_names(snapshot: Snapshot) -> dict[str, str]:
     """`placeholder testbed name -> the hostname the device gave`, for the devices that gave one.
 
     A device pointed at by address alone is called `dev_10_0_0_1` until it
@@ -5869,7 +5869,7 @@ class Snapshot:
     _link_state: tuple[Any, str, list[Any]] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def load(cls, root: Path | str, db: Path | str | None = None) -> "Snapshot":
+    def load(cls, root: Path | str, db: Path | str | None = None) -> Snapshot:
         # Resolved, so that `.` or a bare id has the parent the database sits in.
         root = Path(root).resolve()
         manifest_path = root / "manifest.json"
@@ -5900,7 +5900,7 @@ class Snapshot:
     @classmethod
     def from_db(
         cls, db: Path | str, snapshot_id: str, root: Path | str | None = None
-    ) -> "Snapshot":
+    ) -> Snapshot:
         """Read a run out of the estate database, files or no files.
 
         ``root`` still matters even when nothing is read from it: `topology` and
@@ -6631,7 +6631,7 @@ def _build_manifest(
     mode: str = DEFAULT_DISCOVERY_MODE,
     double_enable: bool = False,
     demo: bool = False,
-    crawl: "CrawlRecord | None" = None,
+    crawl: CrawlRecord | None = None,
     estate: str = "",
     retry_of: str = "",
     not_requested: Iterable[str] = (),
@@ -6662,7 +6662,7 @@ def _build_manifest(
         # knows when it ended: the newest file in the directory is no measure
         # of it, since a device still in a session when a run was cut short
         # writes its files after the manifest.
-        "finished_at": finished_at.astimezone(timezone.utc).isoformat() if finished_at is not None else None,
+        "finished_at": finished_at.astimezone(UTC).isoformat() if finished_at is not None else None,
         # The collecting machine's offset from UTC at that moment, so the hour
         # a rate was sampled at is the operator's hour and not a guess made
         # later on another machine.

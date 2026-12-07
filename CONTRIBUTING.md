@@ -30,6 +30,12 @@ pip install -c constraints/py3.12.txt -e .   # on 3.11: constraints/py3.11.txt
 python -m unittest discover -s tests -t .
 ```
 
+CI runs a lint and a type check before the suite, on both Pythons, and a
+finding fails it. To run them: `pip install -c constraints/py3.12.txt -c
+constraints/dev.txt ruff mypy types-PyYAML`, then `ruff check .` and `mypy`.
+The rules are in `pyproject.toml`, with what is not yet gated and why. A
+`# noqa` or a `# type: ignore` names its rule and says why on the same line.
+
 ## Adding a platform or a command
 
 Add the command to `netstate/commands.yaml` under the platform's `parse`,

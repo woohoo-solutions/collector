@@ -65,3 +65,65 @@ include = ["netstate"]
 # Without this the allowlist is missing from a wheel: the policy loads from a
 # checkout and fails on an installed copy.
 netstate = ["commands.yaml"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle errors and warnings, import order, bugbear, pyupgrade.
+select = ["F", "E", "W", "I", "B", "UP"]
+# Three rules are not gated, because clearing them means rewriting code that
+# works rather than a mechanical fix. docs/pilot-hardening/REPORT-packaging.md
+# records the count of each.
+#   E501  lines over 100 columns (the code was written to a longer line)
+#   E741  a variable named l, O or I
+#   B023  a closure that reads its loop's variable
+ignore = ["E501", "E741", "B023"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["netstate"]
+# pyATS, Genie, unicon and asyncssh's optional parts ship no type information.
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+# Test bodies are unannotated; they are type-checked at mypy's default depth
+# (signatures only), the package itself with check_untyped_defs.
+module = "tests.*"
+check_untyped_defs = false
+
+# The modules below are not yet clean. Each is checked for every error code
+# but the ones named for it, and the figure beside a module is how many
+# findings those codes hold today (docs/pilot-hardening/REPORT-packaging.md has
+# the totals). Clearing them means changing code that logs in to devices, so
+# it waits for a change that is tested as one. A module leaves a list when its
+# count reaches nothing; no module is excluded as a whole, the other modules
+# of the package are checked in full, and nothing here makes the check
+# advisory.
+[[tool.mypy.overrides]]
+module = [
+    "netstate.collector",  # 18
+]
+disable_error_code = ["arg-type", "assignment", "attr-defined", "call-overload", "misc", "no-redef", "union-attr"]
+
+[[tool.mypy.overrides]]
+module = [
+    "netstate.export",  # 16
+]
+disable_error_code = ["arg-type", "assignment", "union-attr"]
+
+[[tool.mypy.overrides]]
+module = [
+    "netstate.platforms",  # 12
+]
+disable_error_code = ["union-attr"]
+
+[[tool.mypy.overrides]]
+module = [
+    "netstate.naming",  # 1
+]
+disable_error_code = ["assignment"]

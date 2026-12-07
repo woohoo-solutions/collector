@@ -164,6 +164,24 @@ in syntax the redaction patterns do not know (REPORT-parsers.md).
   `file`, `ldconfig`, `gcc`/`ld` for `ctypes.util.find_library`) and the
   `pyats.conf` paths in the posture document come from.
 
+## The hygiene gate and the new files
+
+`tests/test_hygiene.py` reads every tracked file for public addresses and
+for names of a client's shape, and two things in the new files read as
+either. Both were settled in the gate's own terms, and nothing was taken out
+of its scope:
+
+- A four-part release (`backports-ssl-match-hostname` and `pyvmomi` have
+  one) reads as an address. The gate already blanked the pins of the lock
+  files in `constraints/`; a hash-pinned lock ends a pin with the backslash
+  that continues it onto its hashes, so the same rule now takes that form
+  too. A new test holds that only a pin is blanked and an address anywhere
+  else in a lock file is still found.
+- `PIP_NO_INDEX` and `PIP_NO_CACHE_DIR`, pip's own environment variables
+  in `tools/bundle_common.sh`, have the shape of a site name. They are added
+  by name to the gate's short list of names that are no hostname, beside
+  `os.access`'s modes.
+
 ## Licences
 
 Nine packages in the wheelhouse are copyleft or reciprocal; the list, with
@@ -218,7 +236,8 @@ document's.
 ## Suite
 
 `python -m unittest discover -s tests -t .`, 2026-12-07, at the locked
-versions with hypothesis installed: **1,113 tests, OK (2 skipped)** on Python
-3.12 and on Python 3.11, about a minute each. Before this work the suite had
-1,055; the 58 added are the three new files. The two skips are the ones the
-suite had before. `ruff check .` and `mypy` are clean on both.
+versions with hypothesis installed: **1,114 tests, OK (2 skipped)** on Python
+3.12 and on Python 3.11, a little over a minute each. Before this work the
+suite had 1,055; the 59 added are the three new files and one test of the
+hygiene gate. The two skips are the ones the suite had before. `ruff check .`
+and `mypy` are clean on both.

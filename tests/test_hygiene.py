@@ -103,8 +103,13 @@ def _corpus() -> tuple[tuple[str, str, str], ...]:
 
 
 def _without_pins(name: str, text: str) -> str:
-    """A lock file's versions blanked: a four-part release reads as an address."""
-    return re.sub(r"(?m)==\S+$", "==", text) if name.startswith("constraints/") else text
+    """A lock file's versions blanked: a four-part release reads as an address.
+
+    A pin ends its line, or, in a hash-pinned lock (constraints/bundle-py*.txt),
+    is followed by the backslash that continues it onto its hashes. Nothing
+    else on a line is blanked.
+    """
+    return re.sub(r"(?m)==\S+(?= \\$|$)", "==", text) if name.startswith("constraints/") else text
 
 
 def _line(text: str, pos: int) -> int:
@@ -269,6 +274,24 @@ class TheGuardReadsPackedFilesAndThePrivateList(unittest.TestCase):
         self.assertEqual([n for _, n in _term_hits("BUGS.md", text, rules)], [1])
         self.assertEqual([n for _, n in _term_hits("progress/README.md", text, rules)], [0, 0, 1])
 
+    def test_a_lock_file_s_pins_are_blanked_in_both_forms_and_nothing_else_on_a_line_is(self):
+        """A four-part release is blanked where it is a pin, plain or continued
+        onto its hashes; an address anywhere else in a lock file is still found.
+        Built from parts, so this file carries no address for the guard to find."""
+        release = ".".join(("3", "7", "0", "1"))
+        lock = (
+            f"plain=={release}\n"
+            f"hashed=={release} \\\n    --hash=sha256:00\n"
+            f"# via a host at {PUBLIC_V4}\n"
+            f"odd=={release} and {PUBLIC_V4}\n"
+        )
+        blanked = _without_pins("constraints/bundle-py3.12.txt", lock)
+        self.assertEqual(blanked.count(release), 1)       # the line that is not just a pin
+        self.assertEqual(blanked.count(PUBLIC_V4), 2)
+        self.assertIn("plain==\n", blanked)
+        self.assertIn("hashed== \\\n", blanked)
+        self.assertEqual(_without_pins("docs/notes.md", lock), lock)
+
     def test_a_page_s_chart_data_is_read_with_its_escapes_decoded(self):
         page = self.dir / "page.html"
         page.write_text("<script>const D=" + json.dumps({"t": "AcméNet core"}) + ";</script>", encoding="utf-8")   # é escaped
@@ -398,7 +421,10 @@ CONVENTION_QUALIFIERS = ("U",)
 # length.
 NOT_HOSTNAMES = frozenset({"_".join(("CORE", "LINK", "TO", "R2")),
                            # test_legacyssh's 512-bit host keys, and os.access's modes.
-                           "KEY_512", "OTHER_512", "F_OK", "R_OK", "W_OK", "X_OK"})
+                           "KEY_512", "OTHER_512", "F_OK", "R_OK", "W_OK", "X_OK",
+                           # pip's own environment variables, set by tools/bundle_common.sh
+                           # to keep an install test off the index and the cache.
+                           "PIP_NO_INDEX", "PIP_NO_CACHE_DIR"})
 CIPHER_NAME = re.compile(r"AES_(?:128|192|256)(?:_[A-Z]+)+")
 
 

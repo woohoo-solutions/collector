@@ -62,7 +62,7 @@ MAY_IMPORT_PYATS = {"collector.py", "legacyssh.py"}
 # mean: a web server started (socketio, engineio, aiohttp) or a build run
 # (setuptools, pkg_resources). yamllint is the GPL-3.0 package of the bundle
 # and pathspec is there for it; the document says neither is loaded.
-MUST_NOT_BE_LOADED = ("socketio", "engineio", "aiohttp", "setuptools", "pkg_resources", "yamllint", "pathspec")
+NEVER_LOADED = ("socketio", "engineio", "aiohttp", "setuptools", "pkg_resources", "yamllint", "pathspec")
 
 
 def _imports(path: Path) -> set[str]:
@@ -151,14 +151,14 @@ class AWholeCollectionReachesNothingButItsDevice(unittest.TestCase):
             self.assertNotIn(module, self.export["modules"])
 
     def test_the_run_loaded_none_of_the_packages_the_accepted_advisories_are_in(self):
-        self.assertEqual([name for name in MUST_NOT_BE_LOADED if name in self.collect["modules"]], [])
+        self.assertEqual([name for name in NEVER_LOADED if name in self.collect["modules"]], [])
 
 
 class TheAcceptedAdvisoriesStayUnreachableAndWrittenDown(unittest.TestCase):
     def test_the_package_itself_imports_none_of_the_affected_packages(self):
         offenders = {
-            path.name: sorted(_imports(path) & set(MUST_NOT_BE_LOADED))
-            for path in PACKAGE.glob("*.py") if _imports(path) & set(MUST_NOT_BE_LOADED)
+            path.name: sorted(_imports(path) & set(NEVER_LOADED))
+            for path in PACKAGE.glob("*.py") if _imports(path) & set(NEVER_LOADED)
         }
         self.assertEqual(offenders, {})
 

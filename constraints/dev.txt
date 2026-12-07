@@ -1,0 +1,23 @@
+# Development-only tools, never installed by `pip install .` and not in any
+# extra: the property tests (hypothesis) and the mutation harness
+# (tools/mutation_run.py: mutmut, which runs pytest). Exact pins, on top of
+# the runtime lock for your Python:
+#   pip install -c constraints/py3.12.txt -c constraints/dev.txt -e . hypothesis mutmut pytest
+# CI installs hypothesis from here (.github/workflows/tests.yml). Without it
+# the property tests in tests/test_parser_fuzz.py skip; the regression tests
+# beside them run either way. Raise a pin by hand,
+# then run the suite with the property tests in their long profile
+# (NETSTATE_FUZZ=long).
+coverage==7.18.0
+hypothesis==6.170.29
+iniconfig==2.3.1
+libcst==1.9.0
+linkify-it-py==2.2.0
+mdit-py-plugins==0.7.0
+mutmut==3.10.0
+platformdirs==4.14.9
+pluggy==1.7.0
+pytest==9.2.0
+setproctitle==1.3.8
+sortedcontainers==2.4.0
+textual==8.2.8

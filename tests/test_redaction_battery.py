@@ -2842,6 +2842,21 @@ class AControlCharacterDefeatsNoRule(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], f"snmp-server community {REDACTION_MARKER}")
         self.assertNotIn("More", out)
 
+    def test_a_pager_prompt_after_a_bare_carriage_return_is_read_as_at_a_line_start(self):
+        """A prompt after a line that ended in a lone CR was not at a line's start for the prompt rule.
+
+        redact splits lines on a lone CR as on LF, but the prompt rule's `^`
+        only followed LF, so ` --More-- ` stayed in front of the next line
+        and hid its community from every rule anchored at the line's start.
+        Found by the redaction property tests (tests/test_parser_fuzz.py).
+        """
+        from netstate.collector import clean_text
+
+        erased = " --More-- " + "\b" * 10
+        text = "snmp-server location lab\r" + erased + "snmp-server community S9comm RO\r\n"
+        self.assertEqual(clean_text(text), "snmp-server location lab\rsnmp-server community S9comm RO\r\n")
+        self.assertEqual(redact(text)[0], f"snmp-server location lab\nsnmp-server community {REDACTION_MARKER}")
+
     def test_a_pager_prompt_erased_by_backspaces_takes_no_indentation_with_it(self):
         from netstate.collector import clean_text
 

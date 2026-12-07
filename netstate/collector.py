@@ -1188,9 +1188,12 @@ _URL_USERINFO = re.compile(
 # and it may be a URL whose credentials the pass above has already replaced
 # with the marker (`"scp://<REDACTED BY DISCONET>@10.0.0.1/backups" password
 # "$9$..."`): the marker's spaces are not the end of that word, or the line
-# is cut inside the marker and the host after it is lost.
+# is cut inside the marker and the host after it is lost. The value opens on
+# one whitespace character, not a run of them (`.*` takes the rest of the
+# run): `\s+.*` matched the same lines, and on a long run of blanks tried
+# every split of it, quadratic in the line's length.
 _JUNOS_SECRET_DATA = re.compile(
-    rf"^(?P<keep>\s*(?:{re.escape(REDACTION_MARKER)}|\S)+)(?P<value>\s+.*##\s*SECRET-DATA\s*)$"
+    rf"^(?P<keep>\s*(?:{re.escape(REDACTION_MARKER)}|\S)+)(?P<value>\s.*##\s*SECRET-DATA\s*)$"
 )
 # Junos prints the value it marks in quotes, in one of its `$<n>$` forms
 # (`$9$`, `$1$`, `$5$`, `$6$`), so on most such lines the secret can be found
@@ -1290,8 +1293,10 @@ _JUNOS_BLOCK_OPEN = re.compile(r"^\s*(?:inactive:\s*|protect:\s*)?(?P<name>\S+)(
 # 'snmp' is deprecated`, and the brace still opens the block. Read without the
 # annotation, so the block is tracked and its closing brace pops it, not the
 # `snmp` around it. A comment after the brace, `snmp { /* NOC */`, is read
-# past the same way.
-_JUNOS_ANNOTATION = re.compile(r"\s+(?:##.*|/\*.*\*/\s*)$")
+# past the same way. The blanks before the annotation are read from the
+# start of their run only: a match starting inside a run is one starting at
+# its start, and trying each position in a long run of blanks was quadratic.
+_JUNOS_ANNOTATION = re.compile(r"(?<!\s)\s+(?:##.*|/\*.*\*/\s*)$")
 
 # A trap or inform receiver's line carries the community string with no
 # keyword in front of it: `snmp-server host 192.0.2.9 version 2c public`. What
@@ -5759,8 +5764,12 @@ def _printed(found: re.Match[str]) -> str:
 # read first, each left as a lone ESC: the rule reads past those around the
 # prompt and takes one after it as its erasing, and the lone ESCs go with the
 # other control characters.
+#
+# A line may end in a lone carriage return, which redact splits on as on a
+# newline, so a prompt after one stands at a line's start too: read only
+# after a newline, it hid the community on the line after it.
 _PAGER_PROMPT = re.compile(
-    r"^[ \t\x1b]*(?:<-+[ \t]*more[ \t]*-+>|-+[ \t]*\(?more(?:[ \t]+\d+%)?\)?[ \t]*-+)[ \t\x1b]*(?=[\x08\r\x1b])"
+    r"(?:^|(?<=\r))[ \t\x1b]*(?:<-+[ \t]*more[ \t]*-+>|-+[ \t]*\(?more(?:[ \t]+\d+%)?\)?[ \t]*-+)[ \t\x1b]*(?=[\x08\r\x1b])"
     r"(?:[\x08 \x1b]*\x08)?",
     re.IGNORECASE | re.MULTILINE,
 )

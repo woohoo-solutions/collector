@@ -308,5 +308,24 @@ class TheTestbedIsReadSafely(ExportFixture):
         self.assertTrue(report.ok, report.problems)
 
 
+
+class AMarkupIndexIsAsciiDigits(unittest.TestCase):
+    """A markup path's list index is read only from ASCII digits.
+
+    `str.isdigit()` accepts `²`, which `int()` refuses, so `%{testbed.custom.hosts.²}`
+    (MARKUP's `\\w` matches it) raised out of the export; `١` was read as index 1.
+    Either now names no value, and the export warns as for any unresolved reference.
+    """
+
+    def test_the_index(self):
+        from netstate.export import MARKUP, _markup_slot
+
+        hosts = ["a", "b"]
+        self.assertEqual(_markup_slot({"hosts": hosts}, ["hosts", "1"]), (hosts, 1))
+        for index in ("\u00b2", "\u0661", "2", "-1", "x"):
+            with self.subTest(index=index):
+                self.assertIsNone(_markup_slot({"hosts": hosts}, ["hosts", index]))
+        self.assertEqual(MARKUP.fullmatch("%{testbed.custom.hosts.\u00b2}").group(1), "testbed.custom.hosts.\u00b2")
+
 if __name__ == "__main__":
     unittest.main()

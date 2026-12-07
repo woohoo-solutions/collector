@@ -142,7 +142,8 @@ def _serials_under(data: Any, key: str) -> list[str]:
     """Every value of `key` in a parse, at any depth."""
     out: list[str] = []
     if isinstance(data, Mapping):
-        if key in data and isinstance(data[key], (str, int)):
+        # A bool is an int to isinstance, and `sn: true` is no serial.
+        if key in data and isinstance(data[key], (str, int)) and not isinstance(data[key], bool):
             out.append(str(data[key]))
         for value in data.values():
             out.extend(_serials_under(value, key))
@@ -310,7 +311,10 @@ def _whole_mtu(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     text = str(value if value is not None else "").strip()
-    return int(text) if text.isdigit() and int(text) > 0 else None
+    # ASCII digits only: str.isdigit() also accepts `²`, which int() refuses,
+    # so `MTU: 1500²` in a damaged text raised instead of reading as no MTU,
+    # and digits of another script are no MTU a device printed.
+    return int(text) if text.isascii() and text.isdigit() and int(text) > 0 else None
 
 
 def _mappings(value: Any) -> list[Mapping[str, Any]]:

@@ -83,7 +83,9 @@ _XR_TWO_WORD = frozenset({
     "encapsulation", "flow", "dampening",
 })
 
-_JUNOS_ANNOTATION = re.compile(r"\s*##.*$")
+# From the start of a run of blanks only: from each position in a long run
+# it was quadratic, and a match inside a run is one from its start.
+_JUNOS_ANNOTATION = re.compile(r"(?<!\s)\s*##.*$")
 _JUNOS_WORD = re.compile(r'"[^"]*"|\S+')
 _XR_GROUP = re.compile(r"^group\s+(?P<name>\S+)\s*$")
 _XR_APPLY = re.compile(r"^apply-group\s+(?P<names>\S.*?)\s*$")

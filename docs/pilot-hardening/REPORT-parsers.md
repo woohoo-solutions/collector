@@ -446,6 +446,8 @@ Hand-overs:
 - `credential_set_of` and YAML merge keys (module 5), and the six
   abbreviation round-trip exceptions (module 7): design decisions for the
   owner.
-- The two commits before this work on the branch (the briefs) carry no
-  `Signed-off-by`, so `tools/check_dco.sh origin/main HEAD` fails on them;
-  every commit of this work is signed off.
+- DCO: the two brief commits that opened the branch carried no
+  `Signed-off-by`. At the owner's request the branch was rebased with
+  `--signoff` (messages only; the tree at every commit is unchanged) and
+  force-pushed with a lease, so `tools/check_dco.sh origin/main HEAD` passes
+  for every commit.

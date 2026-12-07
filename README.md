@@ -202,6 +202,27 @@ CDP entries. On a Nexus without VDCs both name the same device, and the
 configuration is still read where `show version` was not parsed. Other
 platforms are unchanged.
 
+## Parser hardening (0.4.2)
+
+The readers were mutation-tested and fuzzed; what that found is fixed, each
+with a test that fails without the fix:
+
+- Redaction: a `--More--` pager prompt after a line that ended in a lone
+  carriage return hid the next line's SNMP community from every rule. It is
+  now redacted.
+- A long run of blanks in a line made redaction and the Junos readers
+  quadratic in its length; they are linear again.
+- A non-ASCII digit (`²`) in an MTU, in a device name being sorted or in a
+  `%{...}` index of the testbed no longer raises; it is read as no value.
+  A parse's `sn: true` is no longer taken as a serial.
+- The short form of a logical interface (`Tu1`, `Nu0`, `Vl10`, `BV1`, ...)
+  is no longer counted as a physical port; `is_physical` takes an optional
+  `os_name`.
+
+Nothing the collector sends to a device changed. The property tests need
+hypothesis, pinned in `constraints/dev.txt`; the details are in
+`docs/pilot-hardening/REPORT-parsers.md`.
+
 ## What the export holds
 
 One `.export.tar.gz` file holds only the collection:

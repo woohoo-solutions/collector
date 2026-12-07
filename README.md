@@ -270,11 +270,21 @@ offering only what old IOS offers (a 512-bit RSA key, Diffie-Hellman group 1,
 verify are built and tested on fixtures and on DiscoNet's synthetic demo
 network; they have not yet run on a collection from a real network.
 
+A lint (ruff) and a type check (mypy) gate every change in CI on both Pythons;
+`pyproject.toml` names the three lint rules and the four modules' error codes
+that are not yet gated, and `docs/pilot-hardening/REPORT-packaging.md` counts
+them. A release can also be built as an offline bundle for a host with no
+network ([docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md)); what the
+Collector connects to, reads, writes and ships is in
+[docs/SECURITY-POSTURE.md](docs/SECURITY-POSTURE.md).
+
 ## Development
 
 ```bash
 pip install -c constraints/py3.12.txt -e .   # on 3.11: constraints/py3.11.txt
 python -m unittest discover -s tests -t .
+pip install -c constraints/py3.12.txt -c constraints/dev.txt ruff mypy types-PyYAML
+ruff check . && mypy                         # CI runs both before the suite
 ```
 
 The tests run offline: no device, no network. `tests/test_hygiene.py` fails

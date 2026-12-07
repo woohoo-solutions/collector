@@ -3,5 +3,8 @@ Copyright 2026 WooHoo OÜ
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-It uses, without bundling them, Cisco pyATS, Genie and Unicon, PyYAML,
-cryptography and asyncssh, each under its own licence.
+It uses Cisco pyATS, Genie and Unicon, PyYAML, cryptography and asyncssh,
+each under its own licence. The source and the wheel published on PyPI do not
+contain them. The offline bundle (docs/INSTALL-OFFLINE.md) does: it carries
+them and what they depend on as separate, unmodified wheels, with the licence
+and source location of each in its THIRD-PARTY-NOTICES.txt.

@@ -4486,12 +4486,60 @@ def _swallowed_address_hint(message: str) -> str:
     )
 
 
+# What stands in a load error where the loader quoted a credential.
+_WITHHELD = "<a credential of the testbed, withheld>"
+
+
+def _without_testbed_secrets(message: str, testbed_path: Path | str) -> str:
+    """A loader's error message with every credential of the testbed taken out.
+
+    pyATS says what it found wrong by quoting it: a password written as a
+    list, a stray value under `credentials:`, an %ENC{...} it could not
+    decode all come back whole in the exception's text. That text is printed
+    on the terminal, where it is copied into a ticket or kept by a job
+    scheduler's log. So the file is read again here, the values an export
+    would replace are found by the export's own rules (netstate.export), and
+    each is replaced in the message. A file that cannot be read back as YAML
+    gives PyYAML's problem and position and none of its text; one whose
+    values cannot be listed gives the kind of error alone.
+    """
+    import yaml
+
+    from netstate import export  # imported late: export imports this module
+
+    try:
+        with Path(testbed_path).open(encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except OSError:
+        # Nothing was read, so nothing of the file can be in the message.
+        return message
+    except (UnicodeDecodeError, yaml.YAMLError) as problem:
+        return f"the file is not readable YAML: {export.yaml_problem(problem)}"
+    try:
+        state = export._Redacting(root=data)
+        export._find_markup(state, data)
+        export._redact_node(state, data)
+    except (RecursionError, CollectionError):
+        return "the loader's message is withheld, because the testbed is too large or too deep to check it for credentials"
+    for literal in sorted({text for text in state.literals if text}, key=len, reverse=True):
+        if len(literal) >= export.SWEEP_MINIMUM:
+            message = message.replace(literal, _WITHHELD)
+        else:
+            # A value this short is replaced only where it stands alone, or
+            # the message would lose every `1` and `a` in it.
+            message = re.sub(rf"(?<![A-Za-z0-9]){re.escape(literal)}(?![A-Za-z0-9])", _WITHHELD, message)
+    return message
+
+
 def _load_testbed(loader, testbed_path: Path | str):
-    """Load a testbed, turning pyATS schema errors into actionable advice."""
+    """Load a testbed, turning pyATS schema errors into actionable advice.
+
+    The message never repeats a credential of the file (_without_testbed_secrets).
+    """
     try:
         return loader(str(testbed_path))
     except Exception as exc:  # noqa: BLE001 - pyATS raises several schema types
-        message = str(exc)
+        message = _without_testbed_secrets(str(exc), testbed_path)
         hint = ""
         if "Unsupported keys" in message:
             offending = re.findall(r"'([^']+)'", message)
@@ -4503,9 +4551,11 @@ def _load_testbed(loader, testbed_path: Path | str):
             )
         elif "translate_host" in message:
             hint = _swallowed_address_hint(message)
+        # `from None`: the loader's own exception holds the text this message
+        # was cleaned of, and a traceback would print it.
         raise CollectionError(
             f"could not load testbed {testbed_path}: {type(exc).__name__}: {message}{hint}"
-        ) from exc
+        ) from None
 
 
 def snapshot_dir(base_dir: Path | str, stamp: datetime | None = None) -> Path:

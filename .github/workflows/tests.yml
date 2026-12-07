@@ -42,9 +42,19 @@ jobs:
           # hypothesis, dev-only and pinned in constraints/dev.txt, so the
           # property tests in tests/test_parser_fuzz.py run here instead of skipping.
           python -m pip install -c constraints/py${{ matrix.python-version }}.txt -c constraints/dev.txt hypothesis
+          # The lint and the type check, dev-only and pinned in the same file.
+          python -m pip install -c constraints/py${{ matrix.python-version }}.txt -c constraints/dev.txt ruff mypy types-PyYAML
 
       - name: Prove the install
         run: disconet-collector --version
+
+      # Both read their rules from pyproject.toml, which also says what is not
+      # yet gated. Neither is advisory: a finding fails the job.
+      - name: Lint
+        run: ruff check .
+
+      - name: Type check
+        run: mypy
 
       - name: Offline test suite
         run: python -m unittest discover -s tests -t .
@@ -65,3 +75,35 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
           python tools/check_wheel.py dist/*.whl
+
+  # The bundle for a host with no network (docs/INSTALL-OFFLINE.md): built from
+  # the hash-pinned locks, then installed with the package index off, here and
+  # on the oldest glibc it is for. Nothing is signed or uploaded, and no secret
+  # is used.
+  offline-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.11
+            3.12
+
+      - name: Build the bundle (wheelhouse, SBOM, notices, pip-audit, checksums)
+        run: tools/build_offline_bundle.sh
+
+      - name: Install from the archive in fresh venvs, index off, and run the command
+        run: tools/test_offline_install.sh dist/offline/*-offline-linux-x86_64.tar.gz
+
+      - name: The same on glibc 2.28 (AlmaLinux 8) in a container with no network
+        run: |
+          docker build --tag el8-pythons - <<'DOCKERFILE'
+          FROM almalinux:8
+          RUN dnf -y install python3.11 python3.11-pip python3.12 python3.12-pip && dnf clean all
+          DOCKERFILE
+          docker run --rm --network none --volume "$PWD:/src:ro" el8-pythons \
+              bash /src/tools/test_offline_install.sh \
+              "/src/$(ls dist/offline/*-offline-linux-x86_64.tar.gz)"

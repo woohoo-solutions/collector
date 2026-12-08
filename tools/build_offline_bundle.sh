@@ -136,6 +136,11 @@ done
     echo "platform:       Linux x86_64, glibc 2.28 or newer"
     echo "pythons:        ${versions[*]}"
     echo "commit:         $(git rev-parse HEAD 2>/dev/null || echo unknown)$(git diff --quiet HEAD 2>/dev/null || echo ' (with uncommitted changes)')"
+    # Wheels of our own that came from another repository, each with the line its
+    # builder left beside it (<wheel>.source: which repository and commit), if any.
+    for local_wheel in "${BUNDLE_LOCAL_WHEELS[@]}"; do
+        echo "own wheel:      $(basename "$local_wheel")$([ ! -f "$local_wheel.source" ] || echo " ($(cat "$local_wheel.source"))")"
+    done
     echo "source date:    $(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
     echo "accepted advisories: ${BUNDLE_AUDIT_IGNORE[*]:-none}"
     [ "$audit" -eq 1 ] || echo "pip-audit:      NOT RUN (--no-audit)"

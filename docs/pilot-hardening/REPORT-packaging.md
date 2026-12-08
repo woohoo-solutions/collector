@@ -36,7 +36,7 @@ All on 2026-12-07, Ubuntu 24.04 (glibc 2.39), Python 3.11 and 3.12.
 |---|---|
 | `tools/build_offline_bundle.sh --out <scratch>` | exit 0. 160 wheels, archive 150 MB, directory 165 MB. Per Python: installed from the wheelhouse alone with the index off, `pip check` clean, four smoke commands, SBOM validated (CycloneDX 1.6; 127 components on 3.11, 129 on 3.12), `pip-audit`: "No known vulnerabilities found, 11 ignored" |
 | `tools/test_offline_install.sh <the archive>` | exit 0, "offline install test passed for Python 3.11 3.12" |
-| the install commands of INSTALL-OFFLINE.md, typed as written (3.12), proxies pointed at a dead port | `disconet-collector 0.4.2`, `No broken requirements found.`, environment 1.2 GB |
+| the install commands of INSTALL-OFFLINE.md, typed as written (3.12), proxies pointed at a dead port | `disconet-collector 0.4.2`, `No broken requirements found.`, environment 0.7 GB (see "Corrections") |
 | `sha256sum --check --strict SHA256SUMS` in the bundle | every file OK |
 | `tools/sign_release.sh --key <throwaway> --allow-other-key <copy>` in a scratch `GNUPGHOME` | signed; `gpg --verify` of the archive and of `SHA256SUMS` good, `.sha256` OK. Without `--allow-other-key` the script refuses a key that is not the one in SECURITY.md. The owner's key was never involved |
 | `ruff check .`, `mypy` (ruff 0.17.6, mypy 2.4.1) on both Pythons | clean |
@@ -74,7 +74,7 @@ as a non-blocking check and never as a whole file or module:
 
 | Not gated | Count today | Why it waits |
 |---|---|---|
-| ruff E501, line over 100 columns | 1,432 | the code was written to a longer line; re-wrapping 1,400 lines by hand is a rewrite, and ruff has no safe fix |
+| ruff E501, line over 100 columns | 1,466 | the code was written to a longer line; re-wrapping over 1,400 lines by hand is a rewrite, and ruff has no safe fix |
 | ruff B023, closure reads its loop variable | 15 (3 in `netstate/collector.py`, 12 in the export tests) | binding the variable changes what the closure sees; each needs its own test |
 | ruff E741, a variable named `l` | 10 (all in `tests/test_parser_fuzz.py`) | renames inside the property tests; mechanical, left for a change that touches that file |
 | mypy, `netstate.collector`: `arg-type`, `assignment`, `attr-defined`, `call-overload`, `misc`, `no-redef`, `union-attr` | 18 | the code that logs in to devices; an `Optional` narrowed by a guard mypy cannot follow, or a name reused for two types |
@@ -232,6 +232,116 @@ document's.
 7. `pyats[full]` brings most of the 127 packages and all six accepted
    advisories. Depending on plain `pyats`, `genie` and `unicon` instead was
    not evaluated here.
+
+## Closeout, 2026-12-08: failure text, and corrections to this report
+
+**A second leak, found by an independent reading and fixed.** The audit
+above followed a run in which nothing fails. What a library says when it
+does fail was not followed, and it quotes what it was reading:
+`describe_failure(ValueError("... 'snmp-server community X RO'"))` returned
+the community as written. That text went into a command's `detail` and a
+device's `error` (both in `manifest.json`, which an export packs), into
+`collect.log` (the "unexpected error" branch of `_collect_device` also wrote
+the whole traceback there) and onto the terminal. `redact` did not help: its
+rules are anchored where a line of device output begins, and a line inside
+quotes or in the middle of a sentence is none.
+
+What changed, in `netstate/collector.py` and `netstate/cli.py`:
+
+- `redact_message`, beside `redact`: for a sentence about device output. It
+  asks `redact` about every place in the text where a device line can begin
+  (after a quote, a colon, a space; after a line break printed as `\r\n`, as
+  unicon prints a buffer) and keeps the cut furthest left; replaces a value
+  printed beside a name ending in `password`, `passwd`, `passphrase`,
+  `secret`, `community`, `psk` or `key`, and the content of `%ENC{...}`;
+  and replaces the credentials of the testbed (`known_secrets`, opened by
+  `run_collect` and by `_collect_device`). `redact` itself is unchanged, so
+  nothing about device output on disk changed.
+- `summarise_error` (so `describe_failure`, a device's `error`, the reason of
+  an interrupted run) redacts first and cuts after. The four places that
+  built a `detail` from `str(exc)` directly use `error_line`, which does the
+  same.
+- `RedactingFilter` on the four loggers of the package: an exception handed
+  to a log call is redacted, and a traceback is formatted with what its
+  exceptions say redacted and its frames kept. It is on the loggers, so
+  `collect.log`, the terminal and a handler of a program that imports the
+  package all get the same record.
+- The command line: the terminal's handler redacts the whole message of a
+  record from another package (pyATS, unicon, Genie), and a defect that
+  escapes the command is printed as a redacted traceback with exit status 1,
+  where Python would have printed the original.
+
+`tests/test_failure_redaction.py`, 27 tests, written first. On the code
+before the fix 20 of them do not pass (113 failed sub-cases, and 3 errors
+for the functions that did not exist yet); the seven that pass there are the
+ones that hold the message useful. They cover twelve kinds of device line
+in seven ways of embedding one, seven shapes of printed value, each
+reporting path (command, device, run log, terminal, interrupted run,
+command line), and a whole `run_collect` against a stand-in device whose
+every error quotes a planted secret, after which no file of the snapshot and
+nothing logged holds one. Twenty diagnostics of OpenSSH, the devices and
+unicon, most of them using `password`, `key` or `authentication` as plain
+words, are held to come through whole.
+
+**What it does not do**, also in SECURITY-POSTURE.md, "Limits":
+
+- No syntax `redact` does not know is known here.
+- A secret repeated with no keyword and no name beside it is found only if
+  it is a credential of the testbed, four characters or longer.
+- It cuts more than it must: an unquoted device line takes the rest of its
+  line, and a sentence using `password`, `secret` or `key` as a plain word
+  loses what follows, unless it is one of nine fixed diagnostic phrases set
+  aside in `_MESSAGE_DIAGNOSTICS`. A value that is itself the tail of one of
+  those phrases (a password spelled `failed` after the word
+  `authentication`) would be kept; the list is short for that reason.
+- A traceback's source lines and file names are printed as they are.
+- Not passed through it: the messages of `export`, `verify` and the signing
+  code (they read the already redacted snapshot or name a file that cannot
+  be read), `CollectionError`s the Collector words itself, and an
+  `ImportError` outside pyATS, which still raises.
+- A program that imports the package and logs through loggers of its own is
+  outside the filter; the strings the package returns to it are redacted.
+- Run against made-up failures and unicon's mock device only. What pyATS,
+  Genie and unicon really raise on a real device's output was not observed.
+
+**Corrections to this report.**
+
+- E501: the table said 1,432. Counted again with `ruff check . --select
+  E501,E741,B023 --statistics` (ruff 0.17.6), on the commit this report was
+  written on and after this change: 1,466, B023 15, E741 10. The table is
+  corrected; this change adds none.
+- The installed environment: the report and INSTALL-OFFLINE.md said 1.2 GB.
+  `du -s` of the two environments the independent verification installed
+  from the bundle, by the commands of INSTALL-OFFLINE.md: 703 MB (Python
+  3.11), 710 MB (3.12). Both documents now say 0.7 GB.
+
+**SBOM, left open.** Four components (cookiecutter, protobuf, pyftpdlib,
+setuptools) have no `licenses` field in either SBOM, though
+`THIRD-PARTY-NOTICES.txt` gives a licence for each. `tools/licence-overrides.toml`
+cannot supply them: it is read by `tools/third_party_notices.py` only.
+`tools/bundle_sbom.py` takes licences from what `cyclonedx-py` reads in each
+installed package's metadata and has no argument for the overrides, and
+`tools/build_offline_bundle.sh` passes it none. Both are generic scripts,
+being replaced by other work at the same time, and were not touched. What is
+needed there: `bundle_sbom.py --overrides`, setting `licenses` from an
+override's `licence` where a component has none, and for protobuf either the
+same fallback the notices use (its Trove classifier) or an override entry
+(`BSD-3-Clause`; the toml has none for it today, the notices read its
+classifier). Until then SECURITY-POSTURE.md says that the notices, not the
+SBOMs, are the complete record of licences, and names the four.
+
+**The copyleft table.** The override for lxml added the same day (its wheel
+links GNU libiconv, LGPL-2.1-or-later; last section of this report) makes
+ten packages under copyleft or reciprocal terms, not the nine of "Licences"
+above. SECURITY-POSTURE.md now lists lxml and says ten, and the test that
+holds the table to the locks counts ten rows.
+
+**Run on 2026-12-08**, both Pythons, at the locked versions: `ruff check .`
+and `mypy` clean; `python -m unittest discover -s tests -t .`: 1,141 tests,
+OK (2 skipped). The bundle was not rebuilt and `tools/test_offline_install.sh`
+was not run again: nothing the bundle is built by was changed here, and the
+generic scripts were in another change's hands. Not run, as before: the
+AlmaLinux container step, and anything on GitHub.
 
 ## Suite
 

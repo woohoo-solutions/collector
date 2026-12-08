@@ -49,7 +49,7 @@ The archive unpacks to one directory:
   `python3.12 -m venv --help` and `python3.12 -m pip --version`.
 - `tar`, `sha256sum` and `gpg` to unpack and verify.
 - About 165 MB of disk for the unpacked bundle (150 MB more for the archive
-  while it is being unpacked) and 1.2 GB per installed environment.
+  while it is being unpacked) and about 0.7 GB per installed environment.
 - To collect: the system's OpenSSH client (`ssh` and `ssh-keyscan`) on the
   `PATH`, and `telnet` only if a device is reached over Telnet. The Collector
   starts them to reach the devices; they are not in the bundle. `export` and

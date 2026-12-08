@@ -281,7 +281,7 @@ class TheDocumentsSayWhatTheBundleHolds(unittest.TestCase):
         section = self.posture.split("### Copyleft and reciprocal licences in the bundle", 1)[1]
         table = section.split("\n\n", 3)[2]
         rows = re.findall(r"^\| \**([a-z0-9-]+)\** \| ([0-9.]+) \| ([^|]+) \|", table, re.MULTILINE)
-        self.assertEqual(len(rows), 9)
+        self.assertEqual(len(rows), 10)
         for python in PYTHONS:
             shipped = pins(ROOT / "constraints" / f"bundle-py{python}.txt")
             for name, version, licence in rows:

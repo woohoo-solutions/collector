@@ -20,13 +20,13 @@ on a host of yours.
 | Outbound network connections | `collect`: to the devices and jump hosts in your testbed, over SSH (Telnet only where the testbed says so or `--allow-telnet` is given), and to nothing else. `export`, `verify`: none. No listening ports |
 | Processes started | The system's `ssh`, `ssh-keyscan` and, for Telnet devices, `telnet`; its own SSH client (the same Python) for a device with a short host key. The libraries under it run a few local lookups (`git version`, `uname`, `lsb_release`, `file`); see "Network" |
 | Runs as | The engineer who runs the command. No root, no service, no daemon, no scheduled job |
-| Device credentials | Read by pyATS from the testbed you write, which should refer to environment variables (`%ENV{...}`); typed into the SSH session. Never written to a snapshot, a log, the database or an export |
-| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` as each answer arrives, before it is written to disk. Pattern-based: the limits are stated in `README.md`, "Redaction, and its limits". The Collector itself speaks no SNMP |
+| Device credentials | Read by pyATS from the testbed you write, which should refer to environment variables (`%ENV{...}`); typed into the SSH session. The Collector's own code writes them to no snapshot, log, database or export; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
+| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` as each answer arrives, before it is written to disk, and by the same patterns in what a library says when it fails on such an answer, before that is reported. Pattern-based: the limits are stated in `README.md`, "Redaction, and its limits", and under "Limits" below. The Collector itself speaks no SNMP |
 | Secrets it holds | None of its own. Optionally one Ed25519 key of yours, to sign exports |
 | Data that leaves the machine | To devices: the login and allowlisted `show` commands. To us: nothing. An export leaves only when your engineer sends it |
 | What it stores | Redacted device output, parsed state, a database of every run; in files and directories only the owner can read |
 | Logs, telemetry, crash reports, update checks | None in the Collector's code. One redacted login transcript per device and one run log, inside the snapshot |
-| Third-party code | 127 packages on Python 3.11, 129 on 3.12; most arrive with Cisco's pyATS. **Nine carry a copyleft or reciprocal licence, one of them GPL-3.0**; see "Dependencies" |
+| Third-party code | 127 packages on Python 3.11, 129 on 3.12; most arrive with Cisco's pyATS. **Ten carry a copyleft or reciprocal licence, one of them GPL-3.0**; see "Dependencies" |
 | Known vulnerabilities in dependencies | **Six advisories in three packages are accepted**, because pyATS pins those packages below the fixed releases and the Collector does not load the affected code; see "Vulnerability audit" |
 
 ## What the Collector is
@@ -182,7 +182,7 @@ depend on the umask:
 | `<snapshot>/<device>/raw/*.txt`, `state/*.json` | 0600 | `show` output with secrets replaced; the same, parsed |
 | `<snapshot>/<device>/connect.log` | 0600 | the SSH login dialog, redacted |
 | `<snapshot>/session.log` (`--session-log` only) | 0600 | every device's dialog joined, redacted |
-| `<snapshot>/manifest.json`, `collect.log` | 0600 | what was collected and how, every failure |
+| `<snapshot>/manifest.json`, `collect.log` | 0600 | what was collected and how, every failure with its text redacted (see "Limits") |
 | `disconet.db` in the snapshots directory, and SQLite's files beside it | 0600 | every run of every device |
 | `known_hosts` beside the testbed | 0600 | the host keys an engineer accepted |
 | `<id>.export.tar.gz` | 0600 | one snapshot packed to send; never a log, `known_hosts` or the database |
@@ -231,6 +231,33 @@ directory is removed at the start of the next `collect`.
 - **`-v` prints the SSH login dialog to the terminal**, with the same
   redaction as the transcript. Do not paste it into a ticket without reading
   it.
+- **What a failure says is redacted by the same patterns, and by no more.**
+  A parser that cannot read a line quotes it, unicon quotes the buffer it
+  was waiting on, and a library prints the arguments it was given. Every
+  such text the Collector reports (a command's `detail` and a device's
+  `error` in the manifest, which an export carries; `collect.log`,
+  including the traceback of an unexpected error; the terminal, including
+  what pyATS, unicon and Genie log there and the traceback of a defect that
+  stops the command) first loses: what the redaction would replace in a
+  device line, where the line stands in quotes, after a colon, in the middle
+  of a sentence or in a buffer printed with its line breaks escaped; a value
+  printed beside a name ending in `password`, `passwd`, `passphrase`,
+  `secret`, `community`, `psk` or `key`; the content of an `%ENC{...}`; and
+  the values of the testbed's credentials, while a collection runs. Held by
+  `tests/test_failure_redaction.py`, whose cases fail on the build before
+  this one, where such text was reported as the library wrote it
+  (`CHANGELOG.md`). What this does not do: it knows no syntax the patterns
+  do not know; a secret a library repeats with no keyword and no name beside
+  it (`sendline(x)`) is found only if it is a credential of the testbed, of
+  four characters or more; a traceback's source lines and file names are
+  printed as they are; the messages of `export` and `verify`, which read the
+  already redacted snapshot, and of a signing key or a file that cannot be
+  read, are the operating system's or the library's own words and are not
+  passed through it; and it has been run against made-up failures and
+  unicon's mock device, not against the failures of a real device. It can
+  also cut more than it needs to: a device line quoted without quotation
+  marks takes the rest of its line with it, and a sentence that uses
+  `password`, `secret` or `key` as plain words can lose what follows them.
 - **A testbed that will not load is reported without its credentials, by
   the rules the export uses.** The message has every value an export would
   replace taken out (`tests/test_secret_paths.py`,
@@ -261,9 +288,12 @@ a made-up login password in the testbed, an enable password in the
 environment, and passwords, a community string and a routing key in the
 configuration the mock device shows, runs `collect -v --session-log` and
 `export`, and fails if any of them is on the terminal, in any file the run
-wrote, or in the archive. What that run does not cover: a real device's
-dialog, a jump host, and secrets in syntax the redaction patterns do not
-know.
+wrote, or in the archive. In that run nothing fails; the case in which a
+library fails and quotes what it was reading is held separately, by
+`tests/test_failure_redaction.py`, with a stand-in device whose every error
+quotes a planted secret, through `run_collect` to the manifest, `collect.log`
+and what is logged. What neither covers: a real device's dialog, a jump
+host, and secrets in syntax the redaction patterns do not know.
 
 No credential is in the repository or the bundle. The repository holds no
 private key, and `tests/test_hygiene.py` fails if a public address or a
@@ -291,7 +321,12 @@ Installed by the offline bundle, with exact versions and file hashes in
 `requirements-py3.12.txt` (129) and in the SBOMs (`sbom-py3.11.cdx.json`,
 `sbom-py3.12.cdx.json`, CycloneDX 1.6). `THIRD-PARTY-NOTICES.txt` gives the
 licence, the source location and the licence text of each; the bundle build
-fails if a package's licence cannot be determined.
+fails if a package's licence cannot be determined. The notices are the
+complete record of licences, the SBOMs are not: four components (cookiecutter,
+protobuf, pyftpdlib, setuptools) have no licence field in the SBOMs, because
+the SBOM takes licences from each package's own metadata, which for these
+four declares none in a form it reads. Their licences are in
+`THIRD-PARTY-NOTICES.txt` (BSD-3-Clause, BSD-3-Clause, MIT, MIT).
 
 The Collector itself declares these (`pyproject.toml`):
 
@@ -321,8 +356,9 @@ after installing or restrict who may enter the directory.
 
 ### Copyleft and reciprocal licences in the bundle
 
-**The wheelhouse contains these nine packages under GPL, LGPL, MPL, EPL or
-Artistic terms.** They are shipped unmodified, as published on PyPI, with
+**The wheelhouse contains these ten packages under GPL, LGPL, MPL, EPL or
+Artistic terms, the last of them for a library inside its wheel.** They are
+shipped unmodified, as published on PyPI, with
 their licence texts and source locations in `THIRD-PARTY-NOTICES.txt`
 ("COPYLEFT AND RECIPROCAL LICENCES"). None is part of the Collector's own
 code, which is Apache-2.0.
@@ -338,8 +374,9 @@ code, which is Apache-2.0.
 | tqdm | 4.70.1 | MPL-2.0 AND MIT | genie | |
 | pathspec | 1.1.1 | MPL-2.0 | yamllint | |
 | bidict | 0.24.1 | MPL-2.0 | python-socketio | |
+| lxml | 6.1.3 | BSD-3-Clause AND MIT AND Zlib AND LGPL-2.1-or-later | ncclient and yang.connector (pyATS's NETCONF connector) | lxml itself is BSD-3-Clause, and that is all its metadata says. Its Linux wheel is linked statically with libxml2, libxslt and libexslt (MIT), zlib (Zlib) and GNU libiconv, which is LGPL-2.1-or-later; the wheel's own `LICENSES.txt` says so and carries no LGPL text, so the notices add it. Not imported by the Collector |
 
-One of the nine is the Collector's own choice: asyncssh. The other eight are
+One of the ten is the Collector's own choice: asyncssh. The other nine are
 runtime requirements of pyATS or of its dependencies.
 
 No copyleft package is in the bundle for development only. The development

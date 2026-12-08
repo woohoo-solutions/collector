@@ -38,3 +38,14 @@ source = "https://github.com/chardet/chardet"
 licence = "Artistic-1.0-Perl OR GPL-2.0-or-later"
 elected = "Artistic-1.0-Perl"
 source = "https://github.com/kmike/text-unidecode"
+
+[lxml]
+# lxml itself is BSD-3-Clause, and that is all its metadata says. Its published
+# Linux wheels are linked statically with libxml2, libxslt and libexslt (MIT),
+# zlib (Zlib) and GNU libiconv (LGPL-2.1-or-later): the wheel's own LICENSES.txt
+# says so under "Binary wheels". The wheel carries no copy of the LGPL, so the
+# text is added here. lxml arrives with pyATS's NETCONF connector (ncclient,
+# yang.connector); the Collector does not import it.
+licence = "BSD-3-Clause AND MIT AND Zlib AND LGPL-2.1-or-later"
+licence_text = "tools/licence-texts/LGPL-2.1.txt"
+note = "lxml is BSD-3-Clause. The wheel, unmodified from PyPI, statically links libxml2, libxslt and libexslt (MIT), zlib (Zlib) and GNU libiconv (LGPL-2.1-or-later). libiconv's source is at https://ftp.gnu.org/pub/gnu/libiconv/; lxml's source archive builds against any libiconv, so the library can be replaced by rebuilding the wheel."

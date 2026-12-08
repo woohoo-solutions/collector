@@ -241,3 +241,7 @@ versions with hypothesis installed: **1,114 tests, OK (2 skipped)** on Python
 suite had 1,055; the 59 added are the three new files and one test of the
 hygiene gate. The two skips are the ones the suite had before. `ruff check .`
 and `mypy` are clean on both.
+
+## Generic bundle scripts brought to the common set, 2026-12-08
+
+On 2026-12-08 the generic bundle scripts under `tools/` (`bundle_common.sh`, `lock_bundle.sh`, `build_offline_bundle.sh`, `test_offline_install.sh`, `sign_release.sh`, `bundle_wheelhouse.py`, `bundle_sbom.py`, `third_party_notices.py`, `bundle-tools.in` and `bundle-tools.txt`) were brought to the common set: each is byte for byte the same file in netlicense, MoP_Generator, OutputDiff, DiscoNet, the collector and netassess. Here that changed `build_offline_bundle.sh` alone: the `own wheel:` lines of `BUILD-INFO.txt`, which print nothing here because `BUNDLE_LOCAL_WHEELS` is empty. The same day `tools/licence-overrides.toml` gained the entry for lxml, whose Linux wheel statically links GNU libiconv (LGPL-2.1-or-later), with the licence text in `tools/licence-texts/LGPL-2.1.txt`.

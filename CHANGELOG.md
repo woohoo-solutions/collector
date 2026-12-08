@@ -7,7 +7,7 @@ at more length under its number; the full history is in git.
 
 The version number is still 0.4.2: nothing has been tagged since. Give the
 first bundle handed to a customer a number of its own, so that it is not
-taken for the 0.4.2 on PyPI, which does not have the fix below.
+taken for the 0.4.2 on PyPI, which does not have the fixes below.
 
 ### Security
 - **A testbed that pyATS refuses to load no longer has its password quoted
@@ -24,6 +24,26 @@ taken for the 0.4.2 on PyPI, which does not have the fix below.
   creates any. **If a `collect` ever failed with "could not load testbed" on a
   file that held a password in clear, treat that password as shown to whoever
   could read that output, and change it.**
+- **What a library says when it fails no longer carries a secret into the
+  manifest, `collect.log` or the terminal.** A parser that cannot read a line
+  quotes the line, unicon quotes the buffer it timed out on, and a library
+  prints the arguments it was handed; where that text held `snmp-server
+  community ...`, a password or a key, the Collector reported it as written:
+  in a command's `detail` and a device's `error` (both in `manifest.json`,
+  which `export` packs), in `collect.log` (with the whole traceback of an
+  unexpected error) and on the terminal. The line rules of the redaction
+  read device output, and did not see a line inside quotes or in the middle
+  of a sentence. Every such text now goes through `redact_message` first: a
+  device line is cut as the redaction cuts it wherever it stands, a value
+  printed beside `password`, `secret`, `community` or `key` is replaced, and
+  so are the testbed's own credentials. The type of the error, the device
+  and what the library was doing are kept; a traceback keeps its frames.
+  The limits are in `docs/SECURITY-POSTURE.md`, "Limits". **A snapshot or an
+  export made by 0.4.2 or earlier in which a command failed or was
+  unparsed may hold a secret in `manifest.json` or `collect.log`: search the
+  `detail` and `error` fields and the log before sending one on (the two
+  `grep` commands of the README, run over `manifest.json` and `collect.log`
+  too), and change what you find.**
 
 ### Added
 - **Offline bundle** for hosts without network access (Linux x86_64, glibc
@@ -40,13 +60,26 @@ taken for the 0.4.2 on PyPI, which does not have the fix below.
   unicon's mock device with a secret planted in the testbed, the environment
   and the device's configuration, and none of them found on the terminal, in
   any file written or in the archive.
+- `tests/test_failure_redaction.py`: every place the Collector reports a
+  failure, held against libraries that quote a planted secret in what they
+  raise and log.
 - A lint (ruff) and a type check (mypy) run in CI before the suite on both
   Pythons. The source was brought to them by mechanical changes only; nothing
   the Collector does changed.
 
+### Changed
+- `docs/SECURITY-POSTURE.md` says what the redaction of failure text does and
+  does not do, counts ten packages under copyleft or reciprocal terms (lxml's
+  Linux wheel links GNU libiconv, LGPL-2.1-or-later, and is now listed), and
+  says that four components have no licence field in the SBOMs and where
+  their licences are. `docs/INSTALL-OFFLINE.md` gives the size of an
+  installed environment as measured, about 0.7 GB, not 1.2 GB.
+
 ### Upgrading
 - Snapshots, the estate database, pinned host keys and exports written by
-  0.4.2 are read as they are. Nothing needs converting or cleaning up.
+  0.4.2 are read as they are, and nothing needs converting. A snapshot of an
+  earlier build is not redacted again by this one: see the second entry under
+  "Security" before sending an old one on.
 
 ## 0.4.2 (2026-12-07)
 

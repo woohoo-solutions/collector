@@ -83,6 +83,17 @@ written with mode 600 (your account only) while the session runs, redacted
 into `connect.log` the moment the session ends, and the clear file is deleted
 on every exit. No log or transcript is ever exported.
 
+**What a failure says** is redacted too. A library that cannot read a line
+says so by quoting it, and unicon quotes the buffer it was waiting on, so the
+text of a failure can hold a line of the configuration. Before it is put in
+the manifest (a command's `detail`, a device's `error`), in `collect.log`
+or on the terminal, that text loses what the rules above would replace in a
+device line, wherever the line stands in the sentence, every value printed
+beside a name such as `password=` or `'community':`, and the testbed's own
+credentials. A traceback keeps its files and line numbers. A device line
+quoted without quotation marks is cut to the end of its line, so the message
+can end early.
+
 **Limits.**
 
 1. Redaction is a set of patterns, line by line. A secret typed where no

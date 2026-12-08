@@ -37,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -519,7 +520,9 @@ class CommandPolicy:
         try:
             loaded = yaml.safe_load(data.decode("utf-8"))
         except (yaml.YAMLError, UnicodeDecodeError) as exc:
-            raise CollectionError(f"command allowlist {path} is not readable YAML: {exc}") from exc
+            raise CollectionError(
+                f"command allowlist {path} is not readable YAML: {redact_message(str(exc))}"
+            ) from exc
         policy = cls(loaded, source=path)
         policy.sha256 = hashlib.sha256(data).hexdigest()
         return policy
@@ -1619,6 +1622,343 @@ def redact(text: str, *, automated: bool = False) -> tuple[str, int]:
     return "\n".join(out), changed
 
 
+# --------------------------------------------------------------------------
+# What a failure says
+# --------------------------------------------------------------------------
+#
+# `redact` reads device output: a line is a line of configuration, and a rule
+# is anchored where the line begins. What a library raises is a sentence about
+# such a line. A parser quotes the line it could not read, unicon quotes the
+# buffer it was waiting on with the line breaks escaped, a loader prints the
+# mapping it was handed; the line rules see none of that, and the text went
+# whole into a command's `detail`, a device's `error`, collect.log and the
+# terminal. `redact_message` reads a sentence: it looks for a device line
+# wherever one can begin, and hands what it finds to `redact`.
+
+# Diagnostics of OpenSSH, the devices and unicon that use a keyword of the
+# redaction as a plain word. `redact` reads "Host key verification failed" as
+# a key and its value. Each is a whole fixed phrase and holds no value, so it
+# is set aside while the rest is read. Nothing shorter is listed: a phrase
+# that a keyword and a one-word value could spell would keep that value.
+_MESSAGE_DIAGNOSTICS = re.compile(
+    r"\b(?:host key verification failed"
+    r"|no matching (?:key exchange method|host key type) found"
+    r"|host key for \S+ has changed"
+    r"|(?:rsa|dsa|ecdsa|ed25519) key fingerprint is"
+    r"|offending (?:rsa|dsa|ecdsa|ed25519) key in"
+    r"|authentication fail(?:ed|ures?)"
+    r"|(?:the|a|for|many|no) password (?:prompt|retries))\b",
+    re.IGNORECASE,
+)
+# A value printed beside its name, as a mapping or a keyword argument prints
+# it: `'password': 'x'`, `password=x`, `community: x`. The name ends in the
+# keyword, so `KeyError: 'x'` and `Timeout value: 60` are no such pair.
+_MESSAGE_PAIR = re.compile(
+    r"""(?P<keep>(?<![A-Za-z0-9])[\w.-]*
+        (?:password|passwd|passphrase|secret|community|psk|key|key-string)
+        ["']?[ \t]*[=:][ \t]*)
+        (?!\\[rnt])
+        (?P<value><REDACTED\ BY\ DISCONET>
+            |"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`
+            |[^\s,;)}\]'"`][^\s,;)}\]]*)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+# A value pyATS was to decode, as a testbed writes it.
+_MESSAGE_ENCODED = re.compile(r"(?P<keep>%ENC\{)[^}\n]*")
+# A line break as a repr prints it: unicon's `Got : '...\r\n...'`. A tab too.
+_ESCAPED_BREAK = re.compile(r"((?:\\[rnt])+)")
+_MESSAGE_QUOTES = "'\"`"
+# What a device line can stand directly after, in a sentence.
+_BEFORE_A_LINE = " \t" + _MESSAGE_QUOTES + "([{:,;=|>#"
+
+# The credentials of the runs under way, as `_secret_spellings` gives them.
+# No rule knows a login password by its shape; the run knows it by its value.
+_KNOWN_SECRETS: list[tuple[str, ...]] = []
+_KNOWN_SECRETS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def known_secrets(secrets: Iterable[str]):
+    """While this is open, `redact_message` takes these values out wherever they stand.
+
+    A collection opens it with the testbed's credentials (`testbed_secrets`),
+    so a failure that repeats the login password loses it whatever sentence
+    it sits in. The registry is the process's, not the thread's: the worker
+    threads of a run report failures too.
+    """
+    entry = tuple(_secret_spellings(secrets))
+    with _KNOWN_SECRETS_LOCK:
+        _KNOWN_SECRETS.append(entry)
+    try:
+        yield
+    finally:
+        with _KNOWN_SECRETS_LOCK:
+            _KNOWN_SECRETS.remove(entry)
+
+
+def _without_known_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """The text with the credentials of the runs under way, and any given here, replaced."""
+    with _KNOWN_SECRETS_LOCK:
+        spellings = {spelling for entry in _KNOWN_SECRETS for spelling in entry}
+    spellings.update(_secret_spellings(secrets))
+    for spelling in sorted(spellings, key=len, reverse=True):
+        text = text.replace(spelling, REDACTION_MARKER)
+    return text
+
+
+class _SetAside:
+    """Parts of a message taken out of the reading and put back after it.
+
+    A part that is settled (a diagnostic that holds no value, a value already
+    replaced) is swapped for a word no rule reads, so a later rule neither
+    cuts it again nor takes its keyword for the start of a secret. A rule
+    that cuts from further left takes the word with the rest, and what it
+    stood for is then gone, as it should be.
+    """
+
+    def __init__(self, text: str) -> None:
+        number = 0
+        while f"zq{number:x}n" in text:
+            number += 1
+        self._stem = f"zq{number:x}n"
+        self._parts: list[str] = []
+
+    def aside(self, part: str) -> str:
+        self._parts.append(part)
+        return f"{self._stem}{len(self._parts) - 1}qz"
+
+    def restore(self, text: str) -> str:
+        # Last first: a part set aside later may hold the word of an earlier one.
+        for index in range(len(self._parts) - 1, -1, -1):
+            text = text.replace(f"{self._stem}{index}qz", self._parts[index])
+        return text
+
+
+def _device_line_cut(region: str) -> str | None:
+    """`region` with the device line in it cut as `redact` cuts it, or None where it reads none.
+
+    A device line can begin at any word of the region, and `redact` is asked
+    about each: a rule anchored at the start of a line fires only where the
+    line really begins, a keyword rule from every word before its keyword.
+    Of all the cuts, the one furthest left holds: read from its first word,
+    `error: snmp-server community my secret word` is a keyword `secret` and
+    its value, and `my` would stay; read from `snmp-server` it is a community.
+    A cut that only repeats a marker already there is none, so a second
+    reading changes nothing.
+    """
+    best: tuple[int, str] | None = None
+    for start in range(len(region)):
+        if region[start].isspace() or region[start] in _MESSAGE_QUOTES:
+            continue
+        if start and region[start - 1] not in _BEFORE_A_LINE:
+            continue
+        rest = region[start:]
+        cut, changed = redact(rest, automated=True)
+        if not changed or REDACTION_MARKER not in cut or rest.startswith(cut):
+            continue
+        same = next(
+            (index for index, (a, b) in enumerate(zip(cut, rest, strict=False)) if a != b),
+            min(len(cut), len(rest)),
+        )
+        if best is None or start + same < best[0]:
+            best = (start + same, region[:start] + cut)
+    return best[1] if best else None
+
+
+# What Python prints before an exception's message: its type, with the module
+# for one that is not built in. A name and a colon, and no value of anything.
+_EXCEPTION_TYPE = re.compile(r"^\s*(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*: ")
+
+
+def _redact_message_piece(piece: str, parts: _SetAside) -> str:
+    """One line of a message, or one stretch between two escaped line breaks.
+
+    Quoted text first: a library that quotes a device line closes the quote
+    after it, and what the sentence says after the quote is kept. The quote
+    is taken to close at its last occurrence in the piece, never an earlier
+    one, so a secret that holds the quote character is not left with a tail.
+    Then the piece as a whole: a line embedded without quotes runs to the end
+    of the piece, and is cut to it.
+    """
+    position = 0
+    while position < len(piece):
+        quote = piece[position]
+        last = piece.rfind(quote) if quote in _MESSAGE_QUOTES else -1
+        if last > position:
+            cut = _device_line_cut(piece[position + 1:last])
+            if cut is not None:
+                settled = parts.aside(cut)
+                piece = piece[:position + 1] + settled + piece[last:]
+                position += 1 + len(settled)
+        position += 1
+    cut = _device_line_cut(piece)
+    return piece if cut is None else cut
+
+
+def _without_printed_values(text: str, parts: _SetAside) -> str:
+    """Every value printed beside its name (_MESSAGE_PAIR) replaced, and the pair set aside.
+
+    A quoted value ends at its closing quote. Where the quote that opens it
+    may as well be closing one opened earlier on the line (`got 'Password: '
+    then ...`, or `it's password: 'x'`: the two cannot be told apart), all
+    of the line up to the last such quote is taken for the value.
+    """
+    out: list[str] = []
+    position = 0
+    while True:
+        found = _MESSAGE_PAIR.search(text, position)
+        if not found:
+            break
+        end = found.end()
+        quote = found.group("value")[0]
+        line_start = text.rfind("\n", 0, found.start()) + 1
+        if quote in _MESSAGE_QUOTES and text.count(quote, line_start, found.start("value")) % 2:
+            line_end = text.find("\n", end)
+            end = max(end, text.rfind(quote, end, len(text) if line_end < 0 else line_end) + 1)
+        settled = parts.aside(f"{found.group('keep')}{REDACTION_MARKER}")
+        out.append(text[position:found.start()] + settled)
+        position = end
+    out.append(text[position:])
+    return "".join(out)
+
+
+def redact_message(text: str, secrets: Iterable[str] = ()) -> str:
+    """What a library said when it failed, with every secret it repeats taken out.
+
+    For text that is about device output rather than being it: an exception's
+    message, a traceback's last line. Three things are replaced by the marker:
+
+    - every credential of the runs under way (:func:`known_secrets`) and of
+      ``secrets``, wherever it stands;
+    - a value printed beside its name: ``'password': 'x'``, ``secret=x``,
+      ``community: x``; and what stands in an ``%ENC{...}``;
+    - whatever :func:`redact` would cut from a device line, where the line
+      stands in quotes, after a colon, in the middle of a sentence, or in a
+      buffer printed with its line breaks escaped.
+
+    A device line that is not quoted is cut to the end of its line, as
+    ``redact`` cuts it, so the words a library put after it are lost with
+    the secret. What comes before stays: the type of the error and what the
+    library was doing. The rules are the patterns of ``redact`` and no wider:
+    a secret in a syntax they do not know is not found here either.
+
+    Read again, its own result stays as it is; in a contrived nesting of
+    quotes a second reading can cut more, and never less.
+    """
+    text = _without_known_secrets(text or "", secrets)
+    parts = _SetAside(text)
+    text = _MESSAGE_DIAGNOSTICS.sub(lambda found: parts.aside(found.group(0)), text)
+    text = _MESSAGE_ENCODED.sub(
+        lambda found: parts.aside(f"{found.group('keep')}{REDACTION_MARKER}"), text,
+    )
+
+    text = _without_printed_values(text, parts)
+    lines = []
+    for line in text.split("\n"):
+        # The type of the error is kept whatever is read after it: it is what
+        # a rule that cuts a line at its first word would otherwise take.
+        named = _EXCEPTION_TYPE.match(line)
+        head, line = (named.group(0), line[named.end():]) if named else ("", line)
+        pieces = _ESCAPED_BREAK.split(line)
+        # Even indexes are text, odd ones the escaped breaks between them.
+        pieces[::2] = [_redact_message_piece(piece, parts) for piece in pieces[::2]]
+        lines.append(head + "".join(pieces))
+    return parts.restore("\n".join(lines))
+
+
+def error_line(exc: BaseException, limit: int = 400) -> str:
+    """The first line of what an exception says, redacted, for a command's `detail`."""
+    said = redact_message(f"{type(exc).__name__}: {exc}").splitlines()
+    return (said[0] if said else "")[:limit]
+
+
+def format_exception_redacted(exc: BaseException) -> str:
+    """A traceback as Python prints it, with what its exceptions say redacted.
+
+    The frames are kept as they are: a file, a line number, a function and
+    the line of source there, which is code and holds no value of a run.
+    Everything else is what an exception said (its message, on however many
+    lines, and its notes), for this one and for each it was raised from, and
+    goes through :func:`redact_message`. A `File` line that names no function
+    is a syntax error quoting the text it was given, and is read as said.
+    """
+    out: list[str] = []
+    said: list[str] = []
+    in_frame = False
+
+    def flush() -> None:
+        if said:
+            out.append(redact_message("\n".join(said)))
+            said.clear()
+
+    for line in "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).splitlines():
+        if _TRACEBACK_FRAME.match(line):
+            flush()
+            in_frame = True
+            out.append(line)
+        elif in_frame and line.startswith("    "):
+            out.append(line)
+        else:
+            in_frame = False
+            said.append(line)
+    flush()
+    return "\n".join(out)
+
+
+_TRACEBACK_FRAME = re.compile(r'^  File ".*", line \d+, in \S')
+
+
+class RedactingFilter(logging.Filter):
+    """No log record of the package carries an exception's words unredacted.
+
+    On the loggers, not on a handler: collect.log, the terminal and whatever
+    handler a program that imports the package has attached all get the same
+    record. An exception among the arguments is replaced by its redacted
+    text; a traceback (`exc_info=True`) is formatted here, redacted
+    (:func:`format_exception_redacted`) and carried as text, so no formatter
+    prints the original. A string argument loses the credentials of the runs
+    under way and is otherwise the collector's own wording, left as written.
+
+    ``whole`` is for a handler that also prints the records of other
+    packages (the terminal's: pyATS, unicon and Genie log through the root
+    logger): a record that is not this package's has its whole message
+    redacted, since none of its wording is known to hold no device line.
+    """
+
+    def __init__(self, whole: bool = False) -> None:
+        super().__init__()
+        self.whole = whole
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.whole and record.name.split(".")[0] != "netstate":
+            try:
+                message = record.getMessage()
+            except Exception:  # noqa: BLE001 - a record its own package formats wrongly
+                message = str(record.msg)
+            record.msg, record.args = redact_message(message), None
+        def safe(value: Any) -> Any:
+            if isinstance(value, BaseException):
+                return redact_message(str(value))
+            if isinstance(value, str):
+                return _without_known_secrets(value)
+            return value
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(safe(value) for value in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {key: safe(value) for key, value in record.args.items()}
+        if isinstance(record.msg, BaseException):
+            record.msg = redact_message(str(record.msg))
+        if record.exc_info:
+            exc = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+            if exc is not None:
+                record.exc_text = format_exception_redacted(exc)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_message(record.exc_text)
+        return True
+
+
 def slugify(command: str) -> str:
     """Filename-safe form of a show command."""
     return re.sub(r"[^a-z0-9]+", "_", command.lower()).strip("_")
@@ -1884,10 +2224,15 @@ def summarise_error(exc: BaseException, limit: int = 160) -> str:
     unicon raises with the entire dialog embedded — the command, the buffer and
     the full list of regex patterns it was waiting on. Rendered verbatim into a
     gap list that is several hundred characters of escaped regex per entry, so
-    the whitespace is collapsed and the tail dropped. The complete text stays
-    in `collect.log`.
+    the whitespace is collapsed and the tail dropped.
+
+    The dialog it embeds is the device's, and so is the line a parser quotes
+    when it cannot read one: the text is redacted first (:func:`redact_message`)
+    and cut after, so no cut can separate a value from the keyword that marks
+    it. This line is what a manifest, an export, collect.log and the terminal
+    get; the exception's own text is written nowhere.
     """
-    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    text = " ".join(redact_message(f"{type(exc).__name__}: {exc}").split())
     return text[:limit].rstrip() + ("…" if len(text) > limit else "")
 
 
@@ -2041,7 +2386,7 @@ def _collect_command(
         # recording; anything else means no usable parser.
         parsed = None
         result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
-        result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+        result.detail = error_line(exc)
         if result.status == "unparsed":
             log.warning(
                 "%s: %s -> unparsed (no Genie parser), raw text kept", device_name, command
@@ -2255,7 +2600,7 @@ def _probe_device(
         try:
             raw = device.execute(command, timeout=probe_timeout)
         except Exception as exc:  # noqa: BLE001 - a failed probe is a result
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
             log.warning("%s: %s failed: %s", device_name, command, result.detail)
             result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
@@ -2273,7 +2618,7 @@ def _probe_device(
         except Exception as exc:  # noqa: BLE001 - an output Genie cannot parse is a result
             parsed = None
             result.status = "unparsed"
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
         else:
             result.status = "parsed" if parsed else "empty"
 
@@ -2419,7 +2764,7 @@ def _collect_per_vrf(
         except Exception as exc:  # noqa: BLE001 - no parser is an expected case
             parsed = None
             result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
         else:
             if parsed:
                 result.status = "parsed"
@@ -3642,21 +3987,30 @@ def _collect_device(
     An interrupt still escapes, after the transcript is dealt with.
     """
     outcome = DeviceResult(name=device.name, credential_set=credential_set)
-    try:
-        _run_device(
-            device, policy, snapshot_root, log_stdout, connect_timeout, command_timeout,
-            verify_reachability, probe_limit, features, prompts, login_gate, double_enable,
-            credential_set, secrets, outcome=outcome,
-            allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet, known_hosts=known_hosts,
-            commands=commands,
-        )
-    except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
-        log.error("%s: collection stopped by an unexpected error", device.name, exc_info=True)
-        outcome.error = f"collection stopped by an unexpected error: {summarise_error(exc)}"
-    finally:
-        # Every exit, an interrupt's included: the clear-text transcript is
-        # redacted into connect.log and removed before anything else happens.
-        outcome.connect_log = store_connect_log(device, snapshot_root, secrets, outcome.connect_log)
+    secrets = tuple(secrets)
+    # Whatever this device's failures repeat of the credentials is taken out
+    # of what is reported (redact_message), for a caller that is not a run too.
+    with known_secrets(secrets):
+        try:
+            _run_device(
+                device, policy, snapshot_root, log_stdout, connect_timeout, command_timeout,
+                verify_reachability, probe_limit, features, prompts, login_gate, double_enable,
+                credential_set, secrets, outcome=outcome,
+                allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
+                known_hosts=known_hosts, commands=commands,
+            )
+        except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
+            # The traceback goes to the log through RedactingFilter, as every
+            # record of this logger does: what the exception says is redacted,
+            # where it happened is kept.
+            log.error("%s: collection stopped by an unexpected error", device.name, exc_info=True)
+            outcome.error = f"collection stopped by an unexpected error: {summarise_error(exc)}"
+        finally:
+            # Every exit, an interrupt's included: the clear-text transcript is
+            # redacted into connect.log and removed before anything else happens.
+            outcome.connect_log = store_connect_log(
+                device, snapshot_root, secrets, outcome.connect_log,
+            )
     return outcome
 
 
@@ -5137,6 +5491,9 @@ def run_collect(
     results: list[DeviceResult] = []
     manifest: dict[str, Any] | None = None
     secrets: set[str] = set()
+    # The testbed's credentials, known to `redact_message` from the moment
+    # they are read until the run is over: see `known_secrets`.
+    known = contextlib.ExitStack()
     # Everything after the run log is attached is inside this, so whatever
     # stops the run, however early, detaches it.
     try:
@@ -5180,6 +5537,7 @@ def run_collect(
         log.info("host keys: strict, pinned in %s", pins)
 
         secrets = testbed_secrets(testbed)
+        known.enter_context(known_secrets(secrets))
         # Before a single login: a transcript a crashed run left in the clear is
         # redacted or removed now, not after another hour of collecting.
         sweep_connect_logs(base_dir, list(getattr(testbed.devices, "keys", list)() or []), secrets)
@@ -5325,6 +5683,7 @@ def run_collect(
             write_session_log(snapshot_root, finished)
         logging.getLogger("netstate").removeHandler(handler)
         handler.close()
+        known.close()
 
     return manifest
 
@@ -6822,3 +7181,12 @@ def summarise_devices(devices: dict[str, Any]) -> dict[str, int]:
         "commands_failed": counts.get("failed", 0),
         "redacted_lines": redacted,
     }
+
+
+# Every logger of the package, by name: a record is filtered by the logger it
+# was made on, not by one above it. tests/test_failure_redaction.py fails if a
+# module gets a logger that is not listed here.
+LOGGERS = ("netstate.collector", "netstate.hostkeys", "netstate.private", "netstate.store")
+_REDACTING_FILTER = RedactingFilter()
+for _name in LOGGERS:
+    logging.getLogger(_name).addFilter(_REDACTING_FILTER)

@@ -446,6 +446,14 @@ def _setup_logging(verbose: bool) -> None:
         level=logging.INFO if verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # The terminal also gets what pyATS, unicon and Genie log, and a library
+    # that warns about device output quotes it: every record printed here
+    # goes through the redaction of failure text first.
+    from netstate.collector import RedactingFilter
+
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(present, RedactingFilter) for present in handler.filters):
+            handler.addFilter(RedactingFilter(whole=True))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -464,6 +472,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         _out(f"pyATS is not installed in this Python ({exc}). Install the collector into a "
              f"virtualenv on Linux (`pip install disconet-collector`); on Windows, use WSL2.")
         return 2
+    except Exception as exc:  # noqa: BLE001 - a defect: reported as Python reports one, redacted
+        # Python would print this traceback itself, with the exception's words
+        # as the library wrote them, and a library that fails on device output
+        # quotes it. The same traceback is printed here with those words
+        # redacted, and the exit status is the one Python gives a traceback.
+        try:
+            from netstate.collector import format_exception_redacted
+        except Exception:  # noqa: BLE001 - nothing to redact with: the defect is in the engine itself
+            raise exc from None
+        _out(format_exception_redacted(exc), sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":  # pragma: no cover

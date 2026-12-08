@@ -85,14 +85,22 @@ offline_install() {
 # The wheelhouse must hold exactly what the requirements files install: a wheel that
 # no requirements-py*.txt names by its SHA-256 would be shipped without being in any
 # SBOM, and a hash without its wheel could not be installed.
+# Each side is compared as a set of whole hashes. An empty side is an empty set and
+# not a pattern that matches everything: a wheelhouse with no wheel in it, or
+# requirements files that pin no hash, are refused like any other difference.
 # Usage: check_wheelhouse_exact BUNDLE_DIR
 check_wheelhouse_exact() {
     local bundle="$1" pinned shipped extra absent
-    pinned="$(cat "$bundle"/requirements-py*.txt | grep -oE 'sha256:[0-9a-f]{64}' | cut -d: -f2 | LC_ALL=C sort -u)"
+    [ -d "$bundle/wheels" ] || die "$bundle has no wheels/ directory"
+    pinned="$(cat "$bundle"/requirements-py*.txt | { grep -oE 'sha256:[0-9a-f]{64}' || true; } \
+        | cut -d: -f2 | LC_ALL=C sort -u)"
+    [ -n "$pinned" ] || die "the requirements files of $bundle pin no hash"
     shipped="$(cd "$bundle/wheels" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' -r sha256sum)"
-    extra="$(echo "$shipped" | grep -vF -f <(echo "$pinned") | sed 's/^[0-9a-f]*  //' || true)"
+    extra="$(awk 'NR == FNR { pinned[$1]; next }
+                  NF && !($1 in pinned) { sub(/^[0-9a-f]+  /, ""); print }' \
+        <(echo "$pinned") <(echo "$shipped"))"
     [ -z "$extra" ] || die "files in wheels/ that no requirements file installs: $(echo $extra)"
-    absent="$(echo "$pinned" | grep -vF -f <(echo "$shipped" | cut -d' ' -f1) || true)"
+    absent="$(LC_ALL=C comm -23 <(echo "$pinned") <(echo "$shipped" | cut -d' ' -f1 | LC_ALL=C sort -u))"
     [ -z "$absent" ] || die "hashes in the requirements files with no wheel in wheels/: $(echo $absent)"
 }
 

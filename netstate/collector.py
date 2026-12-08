@@ -1660,16 +1660,35 @@ _MESSAGE_PAIR = re.compile(
         (?!\\[rnt])
         (?P<value><REDACTED\ BY\ DISCONET>
             |"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`
-            |[^\s,;)}\]'"`][^\s,;)}\]]*)""",
+            |[^\s,;)}\]'"`][^\s,;)}\]]*
+            |["'`][^\n]*)""",
     re.IGNORECASE | re.VERBOSE,
 )
+# A value that only says how the next word is written, as a device prints it
+# before a password or a key: `password: 7 0822455D0A16`, `secret: 5 $1$...`.
+# The word after it is the value.
+_MESSAGE_VALUE_KIND = re.compile(
+    r"(?:\d{1,2}|md5|sha\d*|hmac-[\w-]+|encrypted|cipher|ascii|ascii-text|text|simple"
+    r"|plain|clear|hex|hidden|level)",
+    re.IGNORECASE,
+)
+_MESSAGE_NEXT_WORD = re.compile(r"[ \t]+[^\s,;)}\]]+")
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+# What stands after a quoted value when the quote that closed it really was
+# the end of it.
+_AFTER_A_VALUE = " \t,;:)}]>"
 # A value pyATS was to decode, as a testbed writes it.
 _MESSAGE_ENCODED = re.compile(r"(?P<keep>%ENC\{)[^}\n]*")
-# A line break as a repr prints it: unicon's `Got : '...\r\n...'`. A tab too.
-_ESCAPED_BREAK = re.compile(r"((?:\\[rnt])+)")
+# A line break as a repr prints it: unicon's `Got : '...\r\n...'`. A tab too,
+# and every other character a repr escapes: a backspace the device echoed
+# (`\x08`), a line break by its number (`\x0d\x0a`, `\u000a`), and a terminal
+# sequence with the escape it starts with (`\x1b[K`, `\x1b[2;1H`). A device
+# line begins right after any of them, as it does after a real line break.
+_ESCAPED_BREAK = re.compile(
+    r"((?:\\(?:x1[bB]|u001[bB]|033|e)\[[0-9;?]*[A-Za-z@~]"
+    r"|\\(?:[rntabfv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}))+)"
+)
 _MESSAGE_QUOTES = "'\"`"
-# What a device line can stand directly after, in a sentence.
-_BEFORE_A_LINE = " \t" + _MESSAGE_QUOTES + "([{:,;=|>#"
 
 # The credentials of the runs under way, as `_secret_spellings` gives them.
 # No rule knows a login password by its shape; the run knows it by its value.
@@ -1734,6 +1753,10 @@ class _SetAside:
         return text
 
 
+# How far from its first word a device line's secret is looked for at first.
+_LINE_WINDOW = 600
+
+
 def _device_line_cut(region: str) -> str | None:
     """`region` with the device line in it cut as `redact` cuts it, or None where it reads none.
 
@@ -1750,9 +1773,21 @@ def _device_line_cut(region: str) -> str | None:
     for start in range(len(region)):
         if region[start].isspace() or region[start] in _MESSAGE_QUOTES:
             continue
-        if start and region[start - 1] not in _BEFORE_A_LINE:
+        # Only the middle of a word is no place for a line to begin. A line
+        # stands after whatever a library puts around what it quotes: a
+        # bracket of any kind, a prompt, the sign of a diff, a typographic
+        # quote, a space that is not the plain one.
+        if start and region[start - 1].isalnum():
             continue
         rest = region[start:]
+        if len(rest) > _LINE_WINDOW and not redact(rest[:_LINE_WINDOW], automated=True)[1]:
+            # A rule reads a keyword and the value beside it. Where the first
+            # stretch from this word holds nothing for any rule, the rest is
+            # left to the words further on, each of which is asked in turn:
+            # a mapping printed on one line of 50,000 characters is then read
+            # in seconds, not in the minutes that asking every word about
+            # the whole remainder took.
+            continue
         cut, changed = redact(rest, automated=True)
         if not changed or REDACTION_MARKER not in cut or rest.startswith(cut):
             continue
@@ -1795,13 +1830,35 @@ def _redact_message_piece(piece: str, parts: _SetAside) -> str:
     return piece if cut is None else cut
 
 
+def _closing_bracket(text: str, start: int, limit: int) -> int:
+    """The position after the bracket that closes the one at `start`, or `limit` where none does."""
+    closers: list[str] = []
+    for position in range(start, limit):
+        character = text[position]
+        if character in _BRACKETS:
+            closers.append(_BRACKETS[character])
+        elif closers and character == closers[-1]:
+            closers.pop()
+            if not closers:
+                return position + 1
+    return limit
+
+
 def _without_printed_values(text: str, parts: _SetAside) -> str:
     """Every value printed beside its name (_MESSAGE_PAIR) replaced, and the pair set aside.
 
     A quoted value ends at its closing quote. Where the quote that opens it
     may as well be closing one opened earlier on the line (`got 'Password: '
     then ...`, or `it's password: 'x'`: the two cannot be told apart), all
-    of the line up to the last such quote is taken for the value.
+    of the line up to the last such quote is taken for the value. The same
+    where the closing quote is followed directly by more text (`'it's'`, a
+    value that holds its own quote), and a quote that is never closed (a
+    library that printed the first fifty characters) takes the rest of the
+    line.
+
+    A value that is a tuple, a list or a mapping (`'password': ('7', 'x')`)
+    is taken to its closing bracket, and one that only names an encoding
+    (`password: 7 x`) with the word after it.
     """
     out: list[str] = []
     position = 0
@@ -1812,9 +1869,19 @@ def _without_printed_values(text: str, parts: _SetAside) -> str:
         end = found.end()
         quote = found.group("value")[0]
         line_start = text.rfind("\n", 0, found.start()) + 1
-        if quote in _MESSAGE_QUOTES and text.count(quote, line_start, found.start("value")) % 2:
-            line_end = text.find("\n", end)
-            end = max(end, text.rfind(quote, end, len(text) if line_end < 0 else line_end) + 1)
+        line_end = text.find("\n", end)
+        line_end = len(text) if line_end < 0 else line_end
+        if quote in _MESSAGE_QUOTES and (
+            text.count(quote, line_start, found.start("value")) % 2
+            or (end < line_end and text[end] not in _AFTER_A_VALUE)
+        ):
+            end = max(end, text.rfind(quote, end, line_end) + 1)
+        elif quote in _BRACKETS:
+            end = max(end, _closing_bracket(text, found.start("value"), line_end))
+        elif _MESSAGE_VALUE_KIND.fullmatch(found.group("value")):
+            following = _MESSAGE_NEXT_WORD.match(text, end, line_end)
+            if following:
+                end = following.end()
         settled = parts.aside(f"{found.group('keep')}{REDACTION_MARKER}")
         out.append(text[position:found.start()] + settled)
         position = end

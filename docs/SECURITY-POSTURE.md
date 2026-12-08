@@ -239,17 +239,27 @@ directory is removed at the start of the next `collect`.
   including the traceback of an unexpected error; the terminal, including
   what pyATS, unicon and Genie log there and the traceback of a defect that
   stops the command) first loses: what the redaction would replace in a
-  device line, where the line stands in quotes, after a colon, in the middle
-  of a sentence or in a buffer printed with its line breaks escaped; a value
+  device line, wherever in the text a word can begin: in quotes or brackets
+  of any kind, after a colon, in the middle of a sentence, after the sign of
+  a diff, or in a buffer printed with its line breaks, backspaces and
+  terminal sequences escaped (`\r\n`, `\x08`, `\x1b[K`); a value
   printed beside a name ending in `password`, `passwd`, `passphrase`,
-  `secret`, `community`, `psk` or `key`; the content of an `%ENC{...}`; and
+  `secret`, `community`, `psk` or `key`, with the word after it where the
+  value only names an encoding (`password: 7 ...`), to its closing bracket
+  where it is a list or a mapping, and to the end of the line where its
+  quote is never closed; the content of an `%ENC{...}`; and
   the values of the testbed's credentials, while a collection runs. Held by
   `tests/test_failure_redaction.py`, whose cases fail on the build before
   this one, where such text was reported as the library wrote it
   (`CHANGELOG.md`). What this does not do: it knows no syntax the patterns
   do not know; a secret a library repeats with no keyword and no name beside
   it (`sendline(x)`) is found only if it is a credential of the testbed, of
-  four characters or more; a traceback's source lines and file names are
+  four characters or more; a value printed beside its name is taken as one
+  word unless it is quoted or bracketed, so an unquoted value with a space
+  in it keeps its second word, and one printed on the line after its name,
+  or between tags (`<password>x</password>`), is not found; a name the list
+  above does not end in (`token`, `pwd`, `enable=`) marks nothing; a
+  traceback's source lines and file names are
   printed as they are; the messages of `export` and `verify`, which read the
   already redacted snapshot, and of a signing key or a file that cannot be
   read, are the operating system's or the library's own words and are not

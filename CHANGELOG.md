@@ -34,9 +34,11 @@ taken for the 0.4.2 on PyPI, which does not have the fixes below.
   unexpected error) and on the terminal. The line rules of the redaction
   read device output, and did not see a line inside quotes or in the middle
   of a sentence. Every such text now goes through `redact_message` first: a
-  device line is cut as the redaction cuts it wherever it stands, a value
-  printed beside `password`, `secret`, `community` or `key` is replaced, and
-  so are the testbed's own credentials. The type of the error, the device
+  device line is cut as the redaction cuts it wherever it stands (after an
+  escaped terminal sequence or backspace and inside brackets of any kind
+  too), a value printed beside `password`, `secret`, `community` or `key` is
+  replaced (with the word after an encoding number, and to the end of a list
+  or mapping), and so are the testbed's own credentials. The type of the error, the device
   and what the library was doing are kept; a traceback keeps its frames.
   The limits are in `docs/SECURITY-POSTURE.md`, "Limits". **A snapshot or an
   export made by 0.4.2 or earlier in which a command failed or was

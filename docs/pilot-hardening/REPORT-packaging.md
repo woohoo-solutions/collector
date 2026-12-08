@@ -343,6 +343,31 @@ was not run again: nothing the bundle is built by was changed here, and the
 generic scripts were in another change's hands. Not run, as before: the
 AlmaLinux container step, and anything on GitHub.
 
+**Review of that fix, the same day.** A second reading tried to get the
+same planted values through and did, in three ways, each now closed and
+held by five more tests in `tests/test_failure_redaction.py` (32 in all; on
+the first fix the new ones give 75 failed sub-cases and one error):
+
+- A line was looked for only after a space, a quote, a colon or an opening
+  bracket. A line directly after an escaped terminal sequence or backspace
+  (`\x1b[K`, `\x08`, which is how unicon's buffer prints a device that
+  redraws its line), after `\x0d\x0a`, in `<...>`, in typographic quotes,
+  or after the `+` or `-` of a diff went through whole. A line is now looked
+  for wherever a word can begin, and every escape a repr prints is read as a
+  break.
+- A value printed beside its name was one word: `password: 7 <value>` lost
+  the `7` and kept the value, `'password': ('7', '<value>')` likewise, and a
+  quote never closed, or closed and followed by more of the value, left the
+  value or its tail. These are taken whole now.
+- One line of 6,000 characters took four seconds to read and the time grew
+  with the square of the length: every word was asked about the whole
+  remainder. A word is now asked about its next 600 characters first;
+  50,000 characters take about five seconds.
+
+Still not found, and now said in SECURITY-POSTURE.md: the second word of an
+unquoted value with a space in it, a value on the line after its name or
+between tags, and a name outside the list (`token`, `pwd`, `enable=`).
+
 ## Suite
 
 `python -m unittest discover -s tests -t .`, 2026-12-07, at the locked

@@ -208,6 +208,117 @@ class AFailureDetailNeverQuotesASecret(unittest.TestCase):
             self.assertEqual(once, twice)
 
 
+# What else a library puts directly before a line it quotes: no space, no
+# plain quote. Found in review, each with a community going through whole.
+CLOSE_EMBEDDINGS = {
+    "after a terminal sequence, escaped": "Got : 'show run\\r\\n\\x1b[K{line}\\r\\nR1#'",
+    "after a cursor move, escaped": "Got : '\\x1b[2;1H{line}'",
+    "after echoed backspaces, escaped": "Got : 'show run\\x08\\x08{line}\\r\\nR1#'",
+    "after a line break by its number": "Got : 'show run\\x0d\\x0a{line}\\x0d\\x0aR1#'",
+    "after a unicode escape": "buffer 'a\\u000a{line}'",
+    "in angle brackets": "error on R1 while reading <{line}>",
+    "in typographic quotes": "no pattern matched \u201c{line}\u201d",
+    "in guillemets": "no match:\u00ab{line}\u00bb",
+    "as an added line of a diff": "unexpected change:\n+{line}\n-hostname R1",
+    "as a removed line of a diff": "unexpected change:\n-{line}",
+    "after a list number": "lines not read: [14]{line}",
+    "between slashes": "no line matches /{line}/",
+    "between asterisks": "stopped at *{line}*",
+    "after a no-break space": "stopped at\u00a0{line}",
+    "after an ellipsis": "\u2026{line}",
+    "after a percent sign": "%{line}",
+    "after a comment mark": "!{line}",
+}
+
+# A value printed beside its name in more than one word, or behind a quote
+# that does not end it.
+PRINTED_IN_PARTS = (
+    (f"line 3: password: 7 {KEY}", "line 3: password: "),
+    (f"enable secret: 5 {HASH}", "enable secret: "),
+    (f"key-string: 7 {KEY}", "key-string: "),
+    (f"'password': ('7', '{KEY}') was refused", "'password': "),
+    (f"password = {{'type': 7, 'value': '{KEY}'}}, username=ops", "password = "),
+    (f"'password': ['{PASSWORD}', '{KEY}']", "'password': "),
+    (f"password='{PASSWORD}", "password="),
+    (f'password="{PASSWORD} is not accepted', "password="),
+    (f"password='it''{PASSWORD}'", "password="),
+    (f"password='Pl4n'{PASSWORD}' refused", "password="),
+    (f"password=`Pl4n`{PASSWORD}`", "password="),
+)
+
+
+class ALineIsFoundWhateverStandsBeforeIt(unittest.TestCase):
+    """Review of the first fix: a line was only looked for after a space, a quote or a bracket."""
+
+    def test_every_kind_of_secret_behind_every_other_thing_a_library_writes(self):
+        for how, template in CLOSE_EMBEDDINGS.items():
+            for line in DEVICE_LINES:
+                error = RuntimeError(template.format(line=line))
+                for name, said in (
+                    ("summary", summarise_error(error, 2000)),
+                    ("detail", collector.error_line(error)),
+                    ("traceback", collector.format_exception_redacted(error)),
+                ):
+                    with self.subTest(how=how, line=line.split()[0:2], where=name):
+                        self.assertEqual(holding(said), [], said)
+                        if name != "detail" or "\n" not in template:
+                            self.assertIn(REDACTION_MARKER, said)
+                        self.assertIn("RuntimeError: ", said)
+
+    def test_the_library_s_words_before_such_a_line_are_kept(self):
+        summary = summarise_error(
+            RuntimeError(CLOSE_EMBEDDINGS["in angle brackets"].format(line=COMMUNITY_LINE))
+        )
+        self.assertTrue(
+            summary.startswith("RuntimeError: error on R1 while reading <snmp-server community "),
+            summary,
+        )
+
+    def test_a_value_printed_in_more_than_one_word_or_behind_an_open_quote(self):
+        for text, kept in PRINTED_IN_PARTS:
+            with self.subTest(text=text[:24]):
+                summary = summarise_error(TypeError(text), 2000)
+                self.assertEqual(holding(summary), [], summary)
+                self.assertNotIn("Pl4n", summary)
+                self.assertTrue(summary.startswith(f"TypeError: {kept}{REDACTION_MARKER}"), summary)
+        self.assertIn(
+            "username=ops", summarise_error(TypeError(PRINTED_IN_PARTS[4][0])),
+            "what follows the mapping is kept",
+        )
+        self.assertIn("was refused", summarise_error(TypeError(PRINTED_IN_PARTS[3][0])))
+
+    def test_a_plain_value_still_ends_where_it_did(self):
+        self.assertEqual(
+            summarise_error(TypeError(f"refused: password={PASSWORD} 7 times, username=ops")),
+            f"TypeError: refused: password={REDACTION_MARKER} 7 times, username=ops",
+        )
+        self.assertEqual(
+            summarise_error(TypeError(f"'password': '{PASSWORD}', 'port': 22")),
+            f"TypeError: 'password': {REDACTION_MARKER}, 'port': 22",
+        )
+
+    def test_a_long_message_on_one_line_is_not_read_once_per_word(self):
+        # A parser that prints the structure it was handed: one line, no
+        # break. Asking `redact` about the whole remainder from every word
+        # took minutes at this size; the work is held to a fixed stretch a
+        # word, plus the few whole readings that find something.
+        words = 4000
+        text = "interface up " * (words // 2) + COMMUNITY_LINE
+        read = 0
+        real = collector.redact
+
+        def counting(part, **options):
+            nonlocal read
+            read += len(part)
+            return real(part, **options)
+
+        with mock.patch.object(collector, "redact", counting):
+            said = collector.redact_message(f"SchemaError: {text}")
+        self.assertNotIn(COMMUNITY, said)
+        self.assertTrue(said.startswith("SchemaError: interface up interface up "), said[:60])
+        self.assertLess(read, 2 * words * collector._LINE_WINDOW, "read once per word, whole")
+
+
 class AFailureStillSaysWhatFailed(unittest.TestCase):
     """The message is for the engineer who has to act on it."""
 

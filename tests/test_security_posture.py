@@ -32,6 +32,11 @@ from pathlib import Path
 
 from tests.test_secret_paths import CAN_RUN, NEEDS, WholeRun
 
+# urllib3's import-time check for IPv6 (urllib3/util/connection.py, `_has_ipv6("::1")`):
+# a bind to the IPv6 loopback address on port 0, closed at once, with nothing sent.
+# Matched by its address, which only an IPv6 socket can be bound to.
+URLLIB3_IPV6_PROBE_ADDRESS = "address=('::1', 0)"
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "netstate"
 POSTURE = (ROOT / "docs" / "SECURITY-POSTURE.md").read_text(encoding="utf-8")
@@ -133,6 +138,13 @@ class AWholeCollectionReachesNothingButItsDevice(unittest.TestCase):
             if event in {"socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname",
                          "socket.gethostbyaddr", "socket.sendto", "socket.sendmsg"}
         }
+        # The one exception, as SECURITY-POSTURE.md "Network" says: urllib3,
+        # imported by pyATS through requests, binds a socket to the IPv6 loopback
+        # address on port 0 when it is imported, to learn whether the host has
+        # IPv6, and closes it at once. It never listens and sends nothing; on a
+        # host without IPv6 the socket cannot even be made, and there is no bind.
+        reaching = {(event, detail) for event, detail in reaching
+                    if not (event == "socket.bind" and detail.endswith(URLLIB3_IPV6_PROBE_ADDRESS))}
         self.assertEqual(reaching, set())
 
     def test_the_processes_started_in_a_collection_are_the_local_lookups_the_document_lists(self):

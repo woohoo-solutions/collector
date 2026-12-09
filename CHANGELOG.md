@@ -80,6 +80,11 @@ the 0.4.2 on PyPI does not have.
   accepts a signature by any key in the reader's keyring. It prints the key's
   fingerprint and says to compare it with the Security page of
   woohoo-solutions.com rather than with the copies inside the bundle.
+- `docs/SECURITY-POSTURE.md` no longer says that a collection binds no
+  socket. On a host with IPv6, urllib3 (imported by pyATS through
+  `requests`) binds one socket to `::1` port 0 when it is imported, to test
+  for IPv6, and closes it at once; nothing listens and nothing is sent. The
+  test of a whole collection allows exactly that bind and fails on any other.
 
 ### Upgrading
 - Snapshots, the estate database, pinned host keys and exports written by

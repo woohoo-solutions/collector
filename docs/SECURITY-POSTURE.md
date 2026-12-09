@@ -109,12 +109,22 @@ How this was verified for this document:
   line against unicon's mock device (a local program standing in for a
   router: login, enable, `show` commands, a real Genie parse) in an
   interpreter that records every socket and process event Python reports,
-  and fails if the run connects, binds or resolves anything;
+  and fails if the run connects, resolves anything, or binds anything except
+  the one probe described below;
 - by observation: the same run under `strace -f` on 2026-12-07 (Python 3.12,
   pyATS 26.10) made no `connect`, `bind`, `sendto` or `listen` system call to
   any network address, in the Collector or in any process it started. The
   only socket calls were lookups of the local name service socket
   (`/var/run/nscd/socket`).
+
+One bind is not the Collector's and does not reach the network: urllib3,
+which pyATS imports through `requests`, checks when it is imported whether
+the host supports IPv6 by binding a socket to the IPv6 loopback address `::1`
+on port 0 and closing it at once. It never listens on it, and nothing is sent
+or received. On a host without IPv6 the socket cannot be created and there is
+no bind at all, which is why the observation above did not show it; a host
+with IPv6 that audits socket calls will see this one bind to `::1` per
+`collect`. The test above allows exactly that event and no other.
 
 That observation also shows what the libraries under the Collector start on
 their own while a collection runs. None of it is the Collector's code and

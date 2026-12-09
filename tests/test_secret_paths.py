@@ -269,7 +269,13 @@ import json, sys
 events = []
 def hook(event, args):
     if event.startswith("socket.") or event in ("subprocess.Popen", "os.system", "os.posix_spawn"):
-        detail = str(args[0]) if event == "subprocess.Popen" else ""
+        if event == "subprocess.Popen":
+            detail = str(args[0])
+        elif event in ("socket.bind", "socket.connect", "socket.sendto", "socket.sendmsg"):
+            # The address, and the family as a number, so that a failure says what was reached.
+            detail = f"family={getattr(args[0], 'family', '?')!s} address={args[1]!r}"
+        else:
+            detail = ""
         events.append([event, detail])
 sys.addaudithook(hook)
 from netstate.cli import main

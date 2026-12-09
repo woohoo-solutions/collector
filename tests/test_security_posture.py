@@ -129,7 +129,7 @@ class AWholeCollectionReachesNothingButItsDevice(unittest.TestCase):
 
     def test_collect_connects_binds_and_resolves_nothing(self):
         reaching = {
-            event for event in self.events(self.collect)
+            (event, detail) for event, detail in self.collect["events"]
             if event in {"socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname",
                          "socket.gethostbyaddr", "socket.sendto", "socket.sendmsg"}
         }

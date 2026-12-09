@@ -3,11 +3,10 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
-## Unreleased (the first offline bundle is built from this)
+## 0.4.3 (the first offline bundle)
 
-The version number is still 0.4.2: nothing has been tagged since. Give the
-first bundle handed to a customer a number of its own, so that it is not
-taken for the 0.4.2 on PyPI, which does not have the fixes below.
+The first release with an offline bundle. It carries the fixes below, which
+the 0.4.2 on PyPI does not have.
 
 ### Security
 - **A testbed that pyATS refuses to load no longer has its password quoted
@@ -76,6 +75,11 @@ taken for the 0.4.2 on PyPI, which does not have the fixes below.
   says that four components have no licence field in the SBOMs and where
   their licences are. `docs/INSTALL-OFFLINE.md` gives the size of an
   installed environment as measured, about 0.7 GB, not 1.2 GB.
+- `docs/INSTALL-OFFLINE.md` verifies the bundle with `gpgv` against a
+  keyring that holds only our release key, instead of `gpg --verify`, which
+  accepts a signature by any key in the reader's keyring. It prints the key's
+  fingerprint and says to compare it with the Security page of
+  woohoo-solutions.com rather than with the copies inside the bundle.
 
 ### Upgrading
 - Snapshots, the estate database, pinned host keys and exports written by

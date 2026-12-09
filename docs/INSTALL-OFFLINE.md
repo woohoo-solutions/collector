@@ -19,11 +19,11 @@ it where it is needed; you do not run it yourself.
 
 ## What you received
 
-One archive, its signature and its checksum, for example for version 0.4.2:
+One archive, its signature and its checksum, for example for version 0.4.3:
 
-    disconet_collector-0.4.2-offline-linux-x86_64.tar.gz
-    disconet_collector-0.4.2-offline-linux-x86_64.tar.gz.asc
-    disconet_collector-0.4.2-offline-linux-x86_64.tar.gz.sha256
+    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
+    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.asc
+    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.sha256
 
 The archive unpacks to one directory:
 
@@ -47,7 +47,7 @@ The archive unpacks to one directory:
 - Python 3.11 or 3.12 with its `venv` module and pip (on Debian and Ubuntu:
   the `python3.11-venv` or `python3.12-venv` package). Check with
   `python3.12 -m venv --help` and `python3.12 -m pip --version`.
-- `tar`, `sha256sum` and `gpg` to unpack and verify.
+- `tar`, `sha256sum` and GnuPG's `gpg` and `gpgv` to unpack and verify.
 - About 165 MB of disk for the unpacked bundle (150 MB more for the archive
   while it is being unpacked) and about 0.7 GB per installed environment.
 - To collect: the system's OpenSSH client (`ssh` and `ssh-keyscan`) on the
@@ -65,35 +65,52 @@ this bundle.
 Do this before anything is installed, on the offline host or on the machine
 that carries the files to it.
 
-1. **Get our public key once, by a path you trust.** Its fingerprint is in
-   `SECURITY.md` and on the Security page of woohoo-solutions.com; compare
-   the two, and compare both with what `gpg` shows:
+Our release-signing key has this fingerprint:
 
-       gpg --import <the public key file you downloaded>
-       gpg --fingerprint
+    111B 1886 A5B8 AD1A 5C94  972D C2D0 B57E 5D97 A563
 
-2. **Check the archive's signature and unpack it:**
+Compare it with the Security page of woohoo-solutions.com, not only with this
+document or with `SECURITY.md`: both are inside the bundle you are checking,
+and a substituted bundle would bring its own copies.
 
-       gpg --verify disconet_collector-0.4.2-offline-linux-x86_64.tar.gz.asc \
-                    disconet_collector-0.4.2-offline-linux-x86_64.tar.gz
-       tar -xzf disconet_collector-0.4.2-offline-linux-x86_64.tar.gz
-       cd disconet_collector-0.4.2-offline-linux-x86_64
+1. **Get our public key once, and make a keyring that holds only it.**
+   Download the public key file from the Security page of
+   woohoo-solutions.com, then:
 
-   `gpg` must say `Good signature` and show the fingerprint from step 1. A
-   warning that the key "is not certified with a trusted signature" is
-   expected unless you have signed our key yourself; a `BAD signature` is
-   not: stop and tell us.
+       gpg --show-keys --with-fingerprint <the public key file>
+       gpg --dearmor < <the public key file> > woohoo-release.gpg
+
+   The first command must show one `pub` line with the fingerprint above. The
+   second writes `woohoo-release.gpg`, a keyring with that key and nothing
+   else; your own GnuPG keyring is not touched.
+
+2. **Check the archive's signature against that keyring and unpack it:**
+
+       gpgv --keyring ./woohoo-release.gpg \
+            disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.asc \
+            disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
+       tar -xzf disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
+       cd disconet_collector-0.4.3-offline-linux-x86_64
+
+   `gpgv` must say `Good signature` and exit with status 0. It checks against
+   the one key in `woohoo-release.gpg` and nothing else, so a signature made
+   with any other key ends in `Can't check signature: No public key`, and a
+   changed archive in `BAD signature`. In either case stop and tell us. Keep
+   the `./`: a keyring name without a slash is looked for in GnuPG's own
+   directory instead. (`gpg --verify` is not enough here: it accepts a
+   signature by any key you have ever imported.)
 
 3. **Check every file in the directory:**
 
-       gpg --verify SHA256SUMS.asc SHA256SUMS
+       gpgv --keyring ../woohoo-release.gpg SHA256SUMS.asc SHA256SUMS
        sha256sum --check --strict SHA256SUMS
 
-   Every line must end in `OK`. The two checks together mean that each wheel
-   is the file we built the bundle from.
+   `gpgv` must again say `Good signature`, and every line of `sha256sum` must
+   end in `OK`. The two checks together mean that each wheel is the file we
+   built the bundle from.
 
 If you were given only the `.sha256` file and no signature, `sha256sum
---check disconet_collector-0.4.2-offline-linux-x86_64.tar.gz.sha256` shows
+--check disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.sha256` shows
 that the archive arrived whole, but not who made it. Ask for the signature.
 
 ## Install
@@ -102,10 +119,10 @@ Each version goes into a directory of its own, so that an upgrade never
 overwrites what is running and going back is one command. `/opt/collector`
 is an example; any directory you may write to works, and root is not needed.
 
-    python3.12 -m venv /opt/collector/0.4.2
-    /opt/collector/0.4.2/bin/python -m pip install --no-index --find-links wheels \
+    python3.12 -m venv /opt/collector/0.4.3
+    /opt/collector/0.4.3/bin/python -m pip install --no-index --find-links wheels \
         --require-hashes -r requirements-py3.12.txt
-    ln -sfn 0.4.2 /opt/collector/current
+    ln -sfn 0.4.3 /opt/collector/current
 
 On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
@@ -117,7 +134,7 @@ On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
 Check the result:
 
-    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.4.2
+    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.4.3
     /opt/collector/current/bin/python -m pip check            # No broken requirements found.
 
 To have `disconet-collector` on your `PATH`, link it (`ln -s
@@ -228,7 +245,7 @@ rewritten by rolling back.
 
 Remove the software:
 
-    rm -rf /opt/collector/0.4.2      # one version
+    rm -rf /opt/collector/0.4.3      # one version
     rm -rf /opt/collector            # all versions and the `current` link
 
 and any link to `disconet-collector` you put on your `PATH`. Nothing else was installed: no

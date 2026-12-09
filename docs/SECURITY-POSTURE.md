@@ -2,7 +2,7 @@
 
 For the person who reviews the Collector before it is allowed onto a network:
 what it connects to, what it reads and writes, how it handles credentials,
-what it depends on, and how to report a problem. It describes version 0.4.2
+what it depends on, and how to report a problem. It describes version 0.4.3
 as built into the offline bundle, on Linux. Every statement here was checked
 against the code or by observing a run; where a test holds it in place, the
 test is named, and where something was not observed, that is said.
@@ -486,8 +486,10 @@ Your scanner will report the six above.
 - `SHA256SUMS` and the archive are signed by hand with our GPG key. The key
   is not in any repository or CI system, and the signing script only uses a
   key that is already in the operator's keyring. The fingerprint is in
-  `SECURITY.md`. `INSTALL-OFFLINE.md` gives the commands to verify the
-  signature, the checksums, and the hash of every wheel at install time.
+  `SECURITY.md`, in `INSTALL-OFFLINE.md` and on the Security page of
+  woohoo-solutions.com. `INSTALL-OFFLINE.md` gives the commands to verify the
+  signature with `gpgv` against a keyring that holds only that key, the
+  checksums, and the hash of every wheel at install time.
 - `BUILD-INFO.txt` names the source commit and the versions of the build
   tools.
 - The same source is also published to PyPI as `disconet-collector`, by the

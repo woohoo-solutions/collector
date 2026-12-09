@@ -1,6 +1,6 @@
 """netstate — read-only collection of network device state."""
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 from netstate.collector import (  # noqa: E402,F401 — the public surface
     ALL_FEATURES,

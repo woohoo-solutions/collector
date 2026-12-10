@@ -3,6 +3,19 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
+## Unreleased
+
+### Changed
+- `docs/INSTALL-OFFLINE.md` says to run the install from inside the unpacked
+  bundle directory, and that `/opt/collector` has to be created once by an
+  administrator (`/opt` belongs to root), or replaced by any directory the
+  account may write to. Both were found by installing 0.4.3 as a customer
+  would, on a fresh Ubuntu 24.04.
+- `tools/bundle_wheelhouse.py` moves a wheel it built from an sdist into the
+  bundle with a move instead of a rename, so that the build no longer fails
+  with "Invalid cross-device link" where the temporary directory is on
+  another file system (WSL's Ubuntu 26.04, for one).
+
 ## 0.4.3 (the first offline bundle)
 
 The first release with an offline bundle. It carries the fixes below, which

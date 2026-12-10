@@ -115,9 +115,22 @@ that the archive arrived whole, but not who made it. Ask for the signature.
 
 ## Install
 
+Run these commands from inside the unpacked bundle directory, where "Verify"
+step 2 left you (`cd disconet_collector-0.4.3-offline-linux-x86_64`): pip
+reads `wheels/` and the requirements file from the current directory.
+
 Each version goes into a directory of its own, so that an upgrade never
 overwrites what is running and going back is one command. `/opt/collector`
-is an example; any directory you may write to works, and root is not needed.
+is an example. `/opt` belongs to root on most systems, so an administrator
+creates the directory once and gives it to the account that runs the
+Collector:
+
+    sudo mkdir -p /opt/collector
+    sudo chown "$USER": /opt/collector
+
+Nothing after that needs root. Any other directory that account may write
+to works the same way, for example `~/opt/collector`; use that path
+wherever this document says `/opt/collector`.
 
     python3.12 -m venv /opt/collector/0.4.3
     /opt/collector/0.4.3/bin/python -m pip install --no-index --find-links wheels \

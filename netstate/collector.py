@@ -4929,12 +4929,24 @@ def _without_testbed_secrets(message: str, testbed_path: Path | str) -> str:
     from netstate import export  # imported late: export imports this module
 
     try:
-        with Path(testbed_path).open(encoding="utf-8") as handle:
-            data = yaml.safe_load(handle)
+        text = Path(testbed_path).read_text(encoding="utf-8")
     except OSError:
         # Nothing was read, so nothing of the file can be in the message.
         return message
-    except (UnicodeDecodeError, yaml.YAMLError) as problem:
+    except UnicodeDecodeError as problem:
+        return f"the file is not readable YAML: {export.yaml_problem(problem)}"
+    # pyATS resolves %ENV{NAME} before it checks the file, so what it quotes
+    # can be the environment's value, which the file does not hold. Each
+    # variable the file names is withheld as well; done before the YAML is
+    # parsed, so that a file pyATS read but PyYAML cannot still has them taken
+    # out of a message that is not replaced whole.
+    from_environment = {
+        os.environ[name] for name in set(_ENV_REFERENCE.findall(text)) if os.environ.get(name)
+    }
+    message = _withhold(message, from_environment)
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as problem:
         return f"the file is not readable YAML: {export.yaml_problem(problem)}"
     try:
         state = export._Redacting(root=data)
@@ -4942,7 +4954,18 @@ def _without_testbed_secrets(message: str, testbed_path: Path | str) -> str:
         export._redact_node(state, data)
     except (RecursionError, CollectionError):
         return "the loader's message is withheld, because the testbed is too large or too deep to check it for credentials"
-    for literal in sorted({text for text in state.literals if text}, key=len, reverse=True):
+    return _withhold(message, {value for value in state.literals if value})
+
+
+# A reference pyATS resolves from the environment: %ENV{NAME}.
+_ENV_REFERENCE = re.compile(r"%ENV\{([^{}]+)\}")
+
+
+def _withhold(message: str, secrets: set[str]) -> str:
+    """``message`` with each of ``secrets`` replaced, the longest first."""
+    from netstate import export  # imported late: export imports this module
+
+    for literal in sorted((value for value in secrets if value), key=len, reverse=True):
         if len(literal) >= export.SWEEP_MINIMUM:
             message = message.replace(literal, _WITHHELD)
         else:

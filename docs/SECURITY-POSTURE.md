@@ -2,7 +2,7 @@
 
 For the person who reviews the Collector before it is allowed onto a network:
 what it connects to, what it reads and writes, how it handles credentials,
-what it depends on, and how to report a problem. It describes version 0.4.3
+what it depends on, and how to report a problem. It describes version 0.4.4
 as built into the offline bundle, on Linux. Every statement here was checked
 against the code or by observing a run; where a test holds it in place, the
 test is named, and where something was not observed, that is said.

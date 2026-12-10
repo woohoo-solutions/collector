@@ -3,7 +3,22 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
-## Unreleased
+## 0.4.4
+
+### Security
+- **A password a refused testbed reads from the environment is no longer
+  quoted on the terminal.** 0.4.3 withheld the values written in the file
+  when pyATS refused it, but pyATS resolves `%ENV{NAME}` before it checks the
+  file, and quoted the resolved password, which the file does not hold: a
+  testbed with a structural mistake (a password one level too high, for one)
+  and its password in `DISCONET_PASSWORD` showed that password in "could not
+  load testbed ...". The value of every variable the file names in
+  `%ENV{...}` is now withheld as well. Terminal only, as before: such a run
+  stops before it writes a snapshot, a log or an export. Found by DiscoNet's
+  own guard test (`ATestbedRefusalAndThePasswordInIt`) when it was locked to
+  0.4.3. **If such a refusal was shown on a testbed whose password came from
+  the environment, treat that password as seen by whoever could read the
+  output, and change it.**
 
 ### Changed
 - `docs/INSTALL-OFFLINE.md` says to run the install from inside the unpacked

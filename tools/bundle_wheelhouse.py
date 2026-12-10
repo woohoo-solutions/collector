@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -173,6 +174,17 @@ def write_requirements(path: Path, pins: list[Pin]) -> None:
     path.write_text("".join(pin.requirement() + "\n" for pin in pins), encoding="utf-8")
 
 
+
+def _move_into(wheel: Path, wheels: Path) -> None:
+    """Move a wheel built in the temporary directory into ``wheels``.
+
+    A move, not a rename: the temporary directory can be on another file system
+    (a /tmp in memory, as on WSL and many distributions), where a rename fails
+    with "Invalid cross-device link".
+    """
+    shutil.move(str(wheel), str(wheels / wheel.name))
+
+
 def fetch(pins: list[Pin], python: str, wheels: Path, interpreter: Path, work: Path) -> None:
     """Put a wheel for every pin into ``wheels``; build from the sdist where PyPI has none."""
     everything = work / "all.txt"
@@ -207,7 +219,7 @@ def fetch(pins: list[Pin], python: str, wheels: Path, interpreter: Path, work: P
                 f"would be bound to this build host. Build it in a manylinux_2_{MAX_GLIBC_MINOR} container "
                 "and add the result as a local wheel."
             )
-        produced[0].replace(wheels / produced[0].name)
+        _move_into(produced[0], wheels)
         pin.sdist_wheels.append(produced[0].name)
 
 

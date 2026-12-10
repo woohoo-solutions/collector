@@ -12,13 +12,17 @@ Linux only, like the bundle scripts: it needs bash, GNU find and sha256sum.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import importlib.util
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = next(
     parent for parent in Path(__file__).resolve().parents
@@ -104,6 +108,45 @@ class TheWheelhouseHoldsExactlyWhatIsPinned(unittest.TestCase):
         self.requirements.write_text("first==1.0\nsecond==2.0\n", encoding="utf-8")
         self.refused("pin no hash")
 
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("packaging"),
+    "tools/bundle_wheelhouse.py needs the packaging library, which this environment does not install",
+)
+class AWheelBuiltFromAnSdistIsMovedAcrossFileSystems(unittest.TestCase):
+    """The build puts a wheel it built from an sdist into the bundle with a move.
+
+    Its temporary directory can be on another file system than the bundle (a
+    /tmp in memory, as on WSL's Ubuntu 26.04), where a rename fails with EXDEV
+    ("Invalid cross-device link"). The build stopped there before.
+    """
+
+    def test_the_wheel_arrives_when_a_rename_cannot_cross_file_systems(self):
+        # Loaded from its file: tools/ is not a package in every repository.
+        spec = importlib.util.spec_from_file_location("bundle_wheelhouse", ROOT / "tools" / "bundle_wheelhouse.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: module}):  # its dataclasses look themselves up there
+            spec.loader.exec_module(module)
+
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        built = Path(holder.name) / "built"
+        wheels = Path(holder.name) / "wheels"
+        built.mkdir()
+        wheels.mkdir()
+        wheel = built / "first-1.0-py3-none-any.whl"
+        wheel.write_bytes(b"first")
+
+        def no_cross_device_rename(src, dst, *args, **kwargs):
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(src), None, str(dst))
+
+        with mock.patch("os.rename", no_cross_device_rename):
+            module._move_into(wheel, wheels)
+
+        self.assertEqual((wheels / wheel.name).read_bytes(), b"first")
+        self.assertFalse(wheel.exists())
 
 if __name__ == "__main__":
     unittest.main()

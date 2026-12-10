@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -108,6 +109,11 @@ class TheWheelhouseHoldsExactlyWhatIsPinned(unittest.TestCase):
         self.refused("pin no hash")
 
 
+
+@unittest.skipUnless(
+    importlib.util.find_spec("packaging"),
+    "tools/bundle_wheelhouse.py needs the packaging library, which this environment does not install",
+)
 class AWheelBuiltFromAnSdistIsMovedAcrossFileSystems(unittest.TestCase):
     """The build puts a wheel it built from an sdist into the bundle with a move.
 
@@ -117,7 +123,12 @@ class AWheelBuiltFromAnSdistIsMovedAcrossFileSystems(unittest.TestCase):
     """
 
     def test_the_wheel_arrives_when_a_rename_cannot_cross_file_systems(self):
-        from tools.bundle_wheelhouse import _move_into
+        # Loaded from its file: tools/ is not a package in every repository.
+        spec = importlib.util.spec_from_file_location("bundle_wheelhouse", ROOT / "tools" / "bundle_wheelhouse.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: module}):  # its dataclasses look themselves up there
+            spec.loader.exec_module(module)
 
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
@@ -132,11 +143,10 @@ class AWheelBuiltFromAnSdistIsMovedAcrossFileSystems(unittest.TestCase):
             raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(src), None, str(dst))
 
         with mock.patch("os.rename", no_cross_device_rename):
-            _move_into(wheel, wheels)
+            module._move_into(wheel, wheels)
 
         self.assertEqual((wheels / wheel.name).read_bytes(), b"first")
         self.assertFalse(wheel.exists())
-
 
 if __name__ == "__main__":
     unittest.main()

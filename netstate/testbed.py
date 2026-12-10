@@ -10,8 +10,7 @@ edits; it imports the reader from here, so the two cannot drift apart.
 from __future__ import annotations
 
 import re
-from typing import Iterable
-
+from collections.abc import Iterable
 
 # Environment variable names, matching .env.example so a file written by the
 # wizard and one written by hand read from the same place.

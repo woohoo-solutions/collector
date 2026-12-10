@@ -42,9 +42,10 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any
 
 from netstate import private
 
@@ -401,7 +402,7 @@ def ingest(
 
     snapshot_id = str(manifest.get("snapshot_id") or snapshot_root.name)
     summary = manifest.get("summary") or {}
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     rows = 0
 
     with connection:  # one transaction; commits on success, rolls back on error
@@ -980,7 +981,7 @@ def _fold(
     connection: sqlite3.Connection,
     rows: list[sqlite3.Row],
     preferred: str,
-    names: set[str] = frozenset(),
+    names: set[str] | frozenset[str] = frozenset(),
 ) -> sqlite3.Row:
     """Make one row of several that are the same box, called ``preferred``.
 

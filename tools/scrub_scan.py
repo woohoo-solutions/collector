@@ -49,9 +49,9 @@ import subprocess
 import sys
 import zipfile
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Iterator
 
 # The addresses the hygiene gate allows anywhere in the repository. Kept in
 # step with tests/test_hygiene.py, which tests that the two lists agree.

@@ -34,11 +34,16 @@ from unittest import mock
 from netstate import collector, hostkeys
 from netstate.collector import REDACTION_MARKER
 from tests.test_collector_enable import (
-    CONNECT_FAILED, KEX_OPTION, KEX_REFUSED, SHORT_HOST_KEY, DoubleEnableTestCase, RecordingDevice,
+    CONNECT_FAILED,
+    KEX_OPTION,
+    KEX_REFUSED,
+    SHORT_HOST_KEY,
+    DoubleEnableTestCase,
+    RecordingDevice,
 )
 
 try:  # the recorded-dialog tests drive the real unicon; the rest need none of it
-    import unicon  # noqa: F401
+    import unicon  # noqa: F401 - imported only to learn whether it is installed
     HAVE_UNICON = True
 except Exception:  # noqa: BLE001 - any import failure means "not here"
     HAVE_UNICON = False
@@ -493,7 +498,7 @@ class TestUniconNeverAnswersYes(unittest.TestCase):
         finally:
             try:
                 connection.disconnect()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - a session that never opened has nothing to close
                 pass
         return connected, record.read_text().split() if record.exists() else []
 

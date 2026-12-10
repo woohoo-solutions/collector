@@ -1032,7 +1032,7 @@ class AJunosSecretDataLineKeepsTheWordsBeforeItsValue(unittest.TestCase):
     """
 
     def test_the_statement_stays_and_the_value_goes(self):
-        for raw, before, now in SECRET_DATA_KEPT:
+        for raw, _before, now in SECRET_DATA_KEPT:
             with self.subTest(raw=raw):
                 out, changed = redact(_IN_BLOCK + raw)
                 self.assertEqual(out.splitlines()[-1], now)

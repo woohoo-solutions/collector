@@ -51,16 +51,22 @@ import tarfile
 import tempfile
 import unicodedata
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO
 
 import yaml
 
 from netstate import __version__, signing, store
 from netstate.collector import (
-    CREDENTIAL_KEYS, DEFAULT_COMMANDS_FILE, LOGIN_PROMPTS_KEY, REDACTION_MARKER, CollectionError, redact,
+    CREDENTIAL_KEYS,
+    DEFAULT_COMMANDS_FILE,
+    LOGIN_PROMPTS_KEY,
+    REDACTION_MARKER,
+    CollectionError,
+    redact,
 )
 
 EXPORT_FORMAT = "disconet-snapshot-export"
@@ -339,12 +345,12 @@ def _instant(value: Any) -> datetime | None:
     except ValueError:
         return None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
 
 
 def _utc_text(moment: datetime | None) -> str | None:
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if moment is not None else None
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if moment is not None else None
 
 
 def _list_of_text(value: Any) -> list[str]:
@@ -1344,7 +1350,7 @@ def export_snapshot(
     except OSError as exc:
         raise ExportRefused(f"could not read a file of {snapshot_id}: {exc}") from exc
 
-    moment = exported_at or datetime.now(timezone.utc)
+    moment = exported_at or datetime.now(UTC)
     document = {
         "format": EXPORT_FORMAT,
         "format_version": EXPORT_FORMAT_VERSION,
@@ -1492,7 +1498,7 @@ def _read_members(path: Path) -> tuple[list[_Seen], list[str]]:
     whole: list[str] = []
     with path.open("rb") as raw, gzip.GzipFile(fileobj=raw, mode="rb") as packed:
         stream = _Recorded(packed)
-        with tarfile.open(fileobj=stream, mode="r|") as tar:  # type: ignore[call-overload]
+        with tarfile.open(fileobj=stream, mode="r|") as tar:  # type: ignore[call-overload]  # _Recorded reads like a file; typeshed wants IO[bytes]
             for info in tar:
                 seen.append(_read_entry(tar, info))
             after = _after_the_end(stream, tar.offset)

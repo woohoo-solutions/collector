@@ -23,6 +23,7 @@ import string
 import time
 import unittest
 
+from netstate import readers
 from netstate.collector import (
     REDACTION_MARKER,
     UNICON_DEBUG_STAMP,
@@ -31,11 +32,10 @@ from netstate.collector import (
     redact,
     redact_transcript,
 )
-from netstate import readers
 from tests.fuzzing import requires_hypothesis, st
 
 if st is not None:
-    from hypothesis import given, settings
+    from hypothesis import given
 
 
 # --------------------------------------------------------------------------
@@ -153,7 +153,7 @@ class RedactProperties(unittest.TestCase):
             if not lines:
                 self.assertEqual(out, "")
             self.assertEqual(len(written), len(lines))
-            self.assertEqual(changed, sum(a != b for a, b in zip(lines, written)))
+            self.assertEqual(changed, sum(a != b for a, b in zip(lines, written, strict=False)))
 
         @given(st.binary(max_size=300))
         def test_undecodable_bytes_are_read_as_any_text(self, raw):
@@ -1139,8 +1139,8 @@ class InheritanceGoldens(unittest.TestCase):
 # netstate.platforms: the version, serial, address and MTU readers
 # --------------------------------------------------------------------------
 
-from netstate import platforms as P   # noqa: E402  (grouped with the tests that use it)
-from netstate.platforms import VersionFacts   # noqa: E402
+from netstate import platforms as P  # noqa: E402  (grouped with the tests that use it)
+from netstate.platforms import VersionFacts  # noqa: E402  (grouped with the tests that use it)
 
 
 class PlatformVersionReaders(unittest.TestCase):

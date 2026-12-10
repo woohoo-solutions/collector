@@ -1,0 +1,137 @@
+# Changelog
+
+Notable changes per release, newest first. The README describes each release
+at more length under its number; the full history is in git.
+
+## 0.4.3 (the first offline bundle)
+
+The first release with an offline bundle. It carries the fixes below, which
+the 0.4.2 on PyPI does not have.
+
+### Security
+- **A testbed that pyATS refuses to load no longer has its password quoted
+  back on the terminal.** `collect` reported the refusal in pyATS's own
+  words, and pyATS says what it found wrong by repeating it: a password
+  written as a list (`password: [x]`), a value set beside the credential sets
+  instead of under one, an `%ENC{...}` it could not decode. The value went to
+  the terminal, and from there into whatever keeps a terminal's output (a
+  ticket, a scheduler's log). The message now has every value the export
+  would replace taken out of it, a file that is not valid YAML is reported by
+  the problem and its line only, and the original exception is no longer
+  chained to the refusal. Nothing was written to a snapshot, a log file or an
+  export by this path: a run that cannot load its testbed stops before it
+  creates any. **If a `collect` ever failed with "could not load testbed" on a
+  file that held a password in clear, treat that password as shown to whoever
+  could read that output, and change it.**
+- **What a library says when it fails no longer carries a secret into the
+  manifest, `collect.log` or the terminal.** A parser that cannot read a line
+  quotes the line, unicon quotes the buffer it timed out on, and a library
+  prints the arguments it was handed; where that text held `snmp-server
+  community ...`, a password or a key, the Collector reported it as written:
+  in a command's `detail` and a device's `error` (both in `manifest.json`,
+  which `export` packs), in `collect.log` (with the whole traceback of an
+  unexpected error) and on the terminal. The line rules of the redaction
+  read device output, and did not see a line inside quotes or in the middle
+  of a sentence. Every such text now goes through `redact_message` first: a
+  device line is cut as the redaction cuts it wherever it stands (after an
+  escaped terminal sequence or backspace and inside brackets of any kind
+  too), a value printed beside `password`, `secret`, `community` or `key` is
+  replaced (with the word after an encoding number, and to the end of a list
+  or mapping), and so are the testbed's own credentials. The type of the error, the device
+  and what the library was doing are kept; a traceback keeps its frames.
+  The limits are in `docs/SECURITY-POSTURE.md`, "Limits". **A snapshot or an
+  export made by 0.4.2 or earlier in which a command failed or was
+  unparsed may hold a secret in `manifest.json` or `collect.log`: search the
+  `detail` and `error` fields and the log before sending one on (the two
+  `grep` commands of the README, run over `manifest.json` and `collect.log`
+  too), and change what you find.**
+
+### Added
+- **Offline bundle** for hosts without network access (Linux x86_64, glibc
+  2.28 or newer, Python 3.11 and 3.12): `tools/build_offline_bundle.sh`
+  builds the wheel and a wheelhouse from hash-pinned locks
+  (`constraints/bundle-py3.11.txt`, `bundle-py3.12.txt`, held to the versions
+  the suite runs on), a CycloneDX SBOM per Python, `THIRD-PARTY-NOTICES.txt`,
+  a pip-audit result and `SHA256SUMS`; `tools/sign_release.sh` signs it with
+  the owner's GPG key. CI builds the bundle and installs it with the network
+  off on every change. Publishing to PyPI is unchanged.
+- `docs/INSTALL-OFFLINE.md` (verify, install, upgrade, rollback, uninstall)
+  and `docs/SECURITY-POSTURE.md` (for a customer's security review).
+- `tests/test_secret_paths.py`: one whole `collect` and `export` against
+  unicon's mock device with a secret planted in the testbed, the environment
+  and the device's configuration, and none of them found on the terminal, in
+  any file written or in the archive.
+- `tests/test_failure_redaction.py`: every place the Collector reports a
+  failure, held against libraries that quote a planted secret in what they
+  raise and log.
+- A lint (ruff) and a type check (mypy) run in CI before the suite on both
+  Pythons. The source was brought to them by mechanical changes only; nothing
+  the Collector does changed.
+
+### Changed
+- `docs/SECURITY-POSTURE.md` says what the redaction of failure text does and
+  does not do, counts ten packages under copyleft or reciprocal terms (lxml's
+  Linux wheel links GNU libiconv, LGPL-2.1-or-later, and is now listed), and
+  says that four components have no licence field in the SBOMs and where
+  their licences are. `docs/INSTALL-OFFLINE.md` gives the size of an
+  installed environment as measured, about 0.7 GB, not 1.2 GB.
+- `docs/INSTALL-OFFLINE.md` verifies the bundle with `gpgv` against a
+  keyring that holds only our release key, instead of `gpg --verify`, which
+  accepts a signature by any key in the reader's keyring. It prints the key's
+  fingerprint and says to compare it with the Security page of
+  woohoo-solutions.com rather than with the copies inside the bundle.
+- `docs/SECURITY-POSTURE.md` no longer says that a collection binds no
+  socket. On a host with IPv6, urllib3 (imported by pyATS through
+  `requests`) binds one socket to `::1` port 0 when it is imported, to test
+  for IPv6, and closes it at once; nothing listens and nothing is sent. The
+  test of a whole collection allows exactly that bind and fails on any other.
+
+### Upgrading
+- Snapshots, the estate database, pinned host keys and exports written by
+  0.4.2 are read as they are, and nothing needs converting. A snapshot of an
+  earlier build is not redacted again by this one: see the second entry under
+  "Security" before sending an old one on.
+
+## 0.4.2 (2026-12-07)
+
+Parser hardening: the readers were mutation-tested and fuzzed, and what that
+found is fixed, each with a test that fails without the fix.
+
+- Redaction: a `--More--` pager prompt after a line that ended in a lone
+  carriage return hid the next line's SNMP community from every rule. It is
+  now redacted.
+- A long run of blanks in a line made redaction and the Junos readers
+  quadratic in its length; they are linear again.
+- A non-ASCII digit in an MTU, in a device name being sorted or in a
+  `%{...}` index of the testbed no longer raises. A parse's `sn: true` is no
+  longer taken as a serial.
+- The short form of a logical interface (`Tu1`, `Nu0`, `Vl10`, `BV1`) is no
+  longer counted as a physical port.
+- Nothing the Collector sends to a device changed.
+
+## 0.4.1 (2026-11-23)
+
+- NX-OS devices are named by `show version`'s `Device name:`, so a
+  non-default VDC matches what its neighbours report over CDP.
+
+## 0.4.0 (2026-11-18)
+
+- `netstate.collector.run_recollect`: read only named commands from named
+  devices, each checked against the allowlist first.
+- Every manifest records when each command was sent and when each device
+  was first read, in UTC.
+- Junos allowlist: `show interfaces extensive` added.
+
+## 0.3.0 (2026-11-16)
+
+- NX-OS multicast commands in the allowlist; PIM not being enabled is no
+  longer reported as a gap.
+
+## 0.2.1 (2026-11-16)
+
+- NX-OS statuses the first field run found wrong.
+
+## 0.2.0 (2026-11-13)
+
+- First public release: `disconet-collector collect`, `export` and `verify`
+  without DiscoNet; `disconet-ssh` for devices with a short RSA host key.

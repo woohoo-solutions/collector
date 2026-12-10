@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import socket
 
-
 SSH_PORT = 22
 
 
@@ -41,8 +40,8 @@ def probe_address(
             connection.settimeout(timeout)
             try:
                 banner = connection.recv(128).decode("utf-8", "replace").strip()
-            except (socket.timeout, OSError):
+            except (TimeoutError, OSError):
                 banner = ""
             return True, banner.splitlines()[0] if banner else ""
-    except (socket.timeout, OSError):
+    except (TimeoutError, OSError):
         return False, ""

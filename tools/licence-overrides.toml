@@ -1,0 +1,51 @@
+# Corrections to the licence metadata of third-party packages in the offline
+# bundle, read by tools/third_party_notices.py (the format is described there).
+# An entry for a package that is not in the wheelhouse is an error, so this file
+# cannot drift from what is shipped.
+#
+# Each entry below was checked against the licence file inside the wheel named.
+
+[cookiecutter]
+# 2.7.1 declares no licence in its metadata; its LICENSE file is the BSD 3-clause text.
+licence = "BSD-3-Clause"
+source = "https://github.com/cookiecutter/cookiecutter"
+
+[pyftpdlib]
+# 2.2.0 declares no licence in its metadata; its LICENSE file is the MIT text.
+licence = "MIT"
+source = "https://github.com/giampaolo/pyftpdlib"
+
+[setuptools]
+# 79.0.1 declares no licence in its metadata; its LICENSE file is the MIT text.
+licence = "MIT"
+note = "The wheel also contains copies of other packages under setuptools/_vendor, each with its own licence file; one of them, autocommand 2.2.2, is LGPL-3.0."
+
+[asyncssh]
+# Offered under either licence. The Collector depends on it directly (the SSH
+# client for devices with a short host key). EPL-2.0 is the choice the packaging
+# brief proposes; the owner confirms it by shipping this file.
+elected = "EPL-2.0"
+
+[chardet]
+# Metadata says "LGPL"; the wheel carries the LGPL 2.1 text and the source headers say
+# "version 2.1 of the License, or (at your option) any later version".
+licence = "LGPL-2.1-or-later"
+source = "https://github.com/chardet/chardet"
+
+[text-unidecode]
+# The classifiers list three licences; the LICENSE.txt in the wheel says "either" the
+# GPL (version 2 or later) or the Artistic License, whose text it carries.
+licence = "Artistic-1.0-Perl OR GPL-2.0-or-later"
+elected = "Artistic-1.0-Perl"
+source = "https://github.com/kmike/text-unidecode"
+
+[lxml]
+# lxml itself is BSD-3-Clause, and that is all its metadata says. Its published
+# Linux wheels are linked statically with libxml2, libxslt and libexslt (MIT),
+# zlib (Zlib) and GNU libiconv (LGPL-2.1-or-later): the wheel's own LICENSES.txt
+# says so under "Binary wheels". The wheel carries no copy of the LGPL, so the
+# text is added here. lxml arrives with pyATS's NETCONF connector (ncclient,
+# yang.connector); the Collector does not import it.
+licence = "BSD-3-Clause AND MIT AND Zlib AND LGPL-2.1-or-later"
+licence_text = "tools/licence-texts/LGPL-2.1.txt"
+note = "lxml is BSD-3-Clause. The wheel, unmodified from PyPI, statically links libxml2, libxslt and libexslt (MIT), zlib (Zlib) and GNU libiconv (LGPL-2.1-or-later). libiconv's source is at https://ftp.gnu.org/pub/gnu/libiconv/; lxml's source archive builds against any libiconv, so the library can be replaced by rebuilding the wheel."

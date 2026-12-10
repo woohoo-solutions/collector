@@ -1,0 +1,9 @@
+# Build-host tools for the offline bundle (tools/build_offline_bundle.sh and friends).
+# None of these is shipped to a customer. Exact versions and hashes are in
+# bundle-tools.txt; regenerate it with:  tools/lock_bundle.sh --tools
+build
+cyclonedx-bom
+packaging
+pip
+pip-audit
+uv

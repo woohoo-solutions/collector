@@ -41,8 +41,9 @@ import os
 import shlex
 import sys
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from netstate import hostkeys
 
@@ -90,7 +91,7 @@ def _quiet() -> None:
 def available() -> bool:
     """Is asyncssh importable here? Without it there is no relay to fall back to."""
     try:
-        import asyncssh  # noqa: F401
+        import asyncssh  # noqa: F401 - imported only to learn whether it is installed
     except ImportError:
         return False
     return True
@@ -205,7 +206,7 @@ class _Terminal:
         self.fd = fd
         self.saved: Any = None
 
-    def __enter__(self) -> "_Terminal":
+    def __enter__(self) -> _Terminal:
         if os.isatty(self.fd):
             import termios
             import tty
@@ -346,7 +347,7 @@ async def _relay(username: str, address: str, port: int, known_hosts: Path, time
             raise Refused(holder["client"].refusal or "Host key verification failed.\n") from None
         except asyncssh.PermissionDenied:
             raise Refused(f"{username}@{address}: Permission denied (password).\n") from None
-        except (ConnectionRefusedError, OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, ConnectionRefusedError, OSError) as exc:
             reason = "Connection timed out" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else (
                 "Connection refused" if isinstance(exc, ConnectionRefusedError) else (exc.strerror or str(exc))
             )

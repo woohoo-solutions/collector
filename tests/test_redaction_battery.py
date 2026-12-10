@@ -2164,7 +2164,7 @@ def _lines(name: str) -> list[tuple[int, str, str, str]]:
     source = FRAGMENTS[name].splitlines()
     redacted = redact(FRAGMENTS[name])[0].splitlines()
     pinned = EXPECTED[name].splitlines()
-    return [(n, s, r, p) for n, (s, r, p) in enumerate(zip(source, redacted, pinned), 1)]
+    return [(n, s, r, p) for n, (s, r, p) in enumerate(zip(source, redacted, pinned, strict=False), 1)]
 
 
 class EveryLineOfTheBatteryIsRedactedAsPinned(unittest.TestCase):
@@ -3567,7 +3567,7 @@ class TheLinesKeptWholeAreNotCounted(unittest.TestCase):
             "ssh macs hmac-sha1 hmac-sha2-256 S3CRET\n"
         )
         out, changed = redact(config)
-        lines = list(zip(config.splitlines(), out.splitlines()))
+        lines = list(zip(config.splitlines(), out.splitlines(), strict=False))
         self.assertEqual(changed, sum(source != redacted for source, redacted in lines))
         self.assertEqual(changed, 4)
         self.assertNotIn("S3CRET", out)

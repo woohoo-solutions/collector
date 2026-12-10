@@ -29,12 +29,15 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-
-from netstate import cli
+from netstate import cli, export
 from tests.test_collector_export import (
-    EXPORTED_AT, SNAPSHOT_ID, build_estate, contents, regular, write_archive,
+    EXPORTED_AT,
+    SNAPSHOT_ID,
+    build_estate,
+    contents,
+    regular,
+    write_archive,
 )
-from netstate import export
 
 # The second estate's testbed: a device of the demo's naming at a
 # documentation address, and a marker that says which testbed an archive
@@ -180,7 +183,7 @@ class EveryWarningTheEngineReturnsIsPrinted(CommandLineFixture):
         self.assertEqual(code, 0, said)
         notes = [line.strip() for line in said.splitlines() if line.strip().startswith("Note:")]
         self.assertEqual(len(notes), len(warnings), said)
-        for warning, note in zip(warnings, notes):
+        for warning, note in zip(warnings, notes, strict=False):
             self.assertTrue(note.endswith(warning), (note, warning))
 
 

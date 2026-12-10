@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator
 
 BUCKETS = ("parsed", "modelled", "ignored")
 
@@ -35,8 +35,9 @@ class ConfigLine(str):
     """One line of a configuration, as text, carrying its 1-based line number."""
 
     __slots__ = ("line_no",)
+    line_no: int
 
-    def __new__(cls, text: str, line_no: int = 0) -> "ConfigLine":
+    def __new__(cls, text: str, line_no: int = 0) -> ConfigLine:
         made = super().__new__(cls, text)
         made.line_no = line_no
         return made

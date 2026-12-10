@@ -24,8 +24,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import glob
-import ipaddress
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -37,28 +37,29 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, Union
+from typing import Any
 
 import yaml
 
-from netstate.inheritance import effective_lines
-from netstate.ledger import ConfigLine, numbered_lines
-
-from netstate import __version__
-from netstate import private
-from netstate import store
-from netstate import platforms
-from netstate import hostkeys
-from netstate import legacyssh
+from netstate import __version__, hostkeys, legacyssh, platforms, private, store
 from netstate.crawl import (
-    DEFAULT_CRAWL_DEPTH, DEFAULT_CRAWL_LIMIT, Candidate, CrawlRecord, candidates_from, parse_fence,
+    DEFAULT_CRAWL_DEPTH,
+    DEFAULT_CRAWL_LIMIT,
+    Candidate,
+    CrawlRecord,
+    candidates_from,
+    parse_fence,
     plan_wave,
 )
+from netstate.inheritance import effective_lines
+from netstate.ledger import ConfigLine, numbered_lines
 from netstate.naming import hostname_key, is_interface_name, normalise_interface
 from netstate.probe import TELNET, TELNET_PORT, probe_address
 from netstate.readers import _hostname_from, device_serials, device_version
@@ -504,7 +505,7 @@ class CommandPolicy:
         return re.sub(r"\s+", " ", command).strip().lower()
 
     @classmethod
-    def load(cls, path: Path | str = DEFAULT_COMMANDS_FILE) -> "CommandPolicy":
+    def load(cls, path: Path | str = DEFAULT_COMMANDS_FILE) -> CommandPolicy:
         """Read, hash and validate the allowlist at ``path``.
 
         The file is read once, and the bytes that are hashed are the bytes
@@ -519,7 +520,9 @@ class CommandPolicy:
         try:
             loaded = yaml.safe_load(data.decode("utf-8"))
         except (yaml.YAMLError, UnicodeDecodeError) as exc:
-            raise CollectionError(f"command allowlist {path} is not readable YAML: {exc}") from exc
+            raise CollectionError(
+                f"command allowlist {path} is not readable YAML: {redact_message(str(exc))}"
+            ) from exc
         policy = cls(loaded, source=path)
         policy.sha256 = hashlib.sha256(data).hexdigest()
         return policy
@@ -1615,8 +1618,412 @@ def redact(text: str, *, automated: bool = False) -> tuple[str, int]:
     # snapshot) has changed nothing (bug 4). On raw output, where no value is
     # the marker yet, every rule that fires changes its line, so the count is
     # the one the rules gave.
-    changed = sum(source != redacted for source, redacted in zip(lines, out))
+    changed = sum(source != redacted for source, redacted in zip(lines, out, strict=False))
     return "\n".join(out), changed
+
+
+# --------------------------------------------------------------------------
+# What a failure says
+# --------------------------------------------------------------------------
+#
+# `redact` reads device output: a line is a line of configuration, and a rule
+# is anchored where the line begins. What a library raises is a sentence about
+# such a line. A parser quotes the line it could not read, unicon quotes the
+# buffer it was waiting on with the line breaks escaped, a loader prints the
+# mapping it was handed; the line rules see none of that, and the text went
+# whole into a command's `detail`, a device's `error`, collect.log and the
+# terminal. `redact_message` reads a sentence: it looks for a device line
+# wherever one can begin, and hands what it finds to `redact`.
+
+# Diagnostics of OpenSSH, the devices and unicon that use a keyword of the
+# redaction as a plain word. `redact` reads "Host key verification failed" as
+# a key and its value. Each is a whole fixed phrase and holds no value, so it
+# is set aside while the rest is read. Nothing shorter is listed: a phrase
+# that a keyword and a one-word value could spell would keep that value.
+_MESSAGE_DIAGNOSTICS = re.compile(
+    r"\b(?:host key verification failed"
+    r"|no matching (?:key exchange method|host key type) found"
+    r"|host key for \S+ has changed"
+    r"|(?:rsa|dsa|ecdsa|ed25519) key fingerprint is"
+    r"|offending (?:rsa|dsa|ecdsa|ed25519) key in"
+    r"|authentication fail(?:ed|ures?)"
+    r"|(?:the|a|for|many|no) password (?:prompt|retries))\b",
+    re.IGNORECASE,
+)
+# A value printed beside its name, as a mapping or a keyword argument prints
+# it: `'password': 'x'`, `password=x`, `community: x`. The name ends in the
+# keyword, so `KeyError: 'x'` and `Timeout value: 60` are no such pair.
+_MESSAGE_PAIR = re.compile(
+    r"""(?P<keep>(?<![A-Za-z0-9])[\w.-]*
+        (?:password|passwd|passphrase|secret|community|psk|key|key-string)
+        ["']?[ \t]*[=:][ \t]*)
+        (?!\\[rnt])
+        (?P<value><REDACTED\ BY\ DISCONET>
+            |"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`
+            |[^\s,;)}\]'"`][^\s,;)}\]]*
+            |["'`][^\n]*)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+# A value that only says how the next word is written, as a device prints it
+# before a password or a key: `password: 7 0822455D0A16`, `secret: 5 $1$...`.
+# The word after it is the value.
+_MESSAGE_VALUE_KIND = re.compile(
+    r"(?:\d{1,2}|md5|sha\d*|hmac-[\w-]+|encrypted|cipher|ascii|ascii-text|text|simple"
+    r"|plain|clear|hex|hidden|level)",
+    re.IGNORECASE,
+)
+_MESSAGE_NEXT_WORD = re.compile(r"[ \t]+[^\s,;)}\]]+")
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+# What stands after a quoted value when the quote that closed it really was
+# the end of it.
+_AFTER_A_VALUE = " \t,;:)}]>"
+# A value pyATS was to decode, as a testbed writes it.
+_MESSAGE_ENCODED = re.compile(r"(?P<keep>%ENC\{)[^}\n]*")
+# A line break as a repr prints it: unicon's `Got : '...\r\n...'`. A tab too,
+# and every other character a repr escapes: a backspace the device echoed
+# (`\x08`), a line break by its number (`\x0d\x0a`, `\u000a`), and a terminal
+# sequence with the escape it starts with (`\x1b[K`, `\x1b[2;1H`). A device
+# line begins right after any of them, as it does after a real line break.
+_ESCAPED_BREAK = re.compile(
+    r"((?:\\(?:x1[bB]|u001[bB]|033|e)\[[0-9;?]*[A-Za-z@~]"
+    r"|\\(?:[rntabfv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}))+)"
+)
+_MESSAGE_QUOTES = "'\"`"
+
+# The credentials of the runs under way, as `_secret_spellings` gives them.
+# No rule knows a login password by its shape; the run knows it by its value.
+_KNOWN_SECRETS: list[tuple[str, ...]] = []
+_KNOWN_SECRETS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def known_secrets(secrets: Iterable[str]):
+    """While this is open, `redact_message` takes these values out wherever they stand.
+
+    A collection opens it with the testbed's credentials (`testbed_secrets`),
+    so a failure that repeats the login password loses it whatever sentence
+    it sits in. The registry is the process's, not the thread's: the worker
+    threads of a run report failures too.
+    """
+    entry = tuple(_secret_spellings(secrets))
+    with _KNOWN_SECRETS_LOCK:
+        _KNOWN_SECRETS.append(entry)
+    try:
+        yield
+    finally:
+        with _KNOWN_SECRETS_LOCK:
+            _KNOWN_SECRETS.remove(entry)
+
+
+def _without_known_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """The text with the credentials of the runs under way, and any given here, replaced."""
+    with _KNOWN_SECRETS_LOCK:
+        spellings = {spelling for entry in _KNOWN_SECRETS for spelling in entry}
+    spellings.update(_secret_spellings(secrets))
+    for spelling in sorted(spellings, key=len, reverse=True):
+        text = text.replace(spelling, REDACTION_MARKER)
+    return text
+
+
+class _SetAside:
+    """Parts of a message taken out of the reading and put back after it.
+
+    A part that is settled (a diagnostic that holds no value, a value already
+    replaced) is swapped for a word no rule reads, so a later rule neither
+    cuts it again nor takes its keyword for the start of a secret. A rule
+    that cuts from further left takes the word with the rest, and what it
+    stood for is then gone, as it should be.
+    """
+
+    def __init__(self, text: str) -> None:
+        number = 0
+        while f"zq{number:x}n" in text:
+            number += 1
+        self._stem = f"zq{number:x}n"
+        self._parts: list[str] = []
+
+    def aside(self, part: str) -> str:
+        self._parts.append(part)
+        return f"{self._stem}{len(self._parts) - 1}qz"
+
+    def restore(self, text: str) -> str:
+        # Last first: a part set aside later may hold the word of an earlier one.
+        for index in range(len(self._parts) - 1, -1, -1):
+            text = text.replace(f"{self._stem}{index}qz", self._parts[index])
+        return text
+
+
+# How far from its first word a device line's secret is looked for at first.
+_LINE_WINDOW = 600
+
+
+def _device_line_cut(region: str) -> str | None:
+    """`region` with the device line in it cut as `redact` cuts it, or None where it reads none.
+
+    A device line can begin at any word of the region, and `redact` is asked
+    about each: a rule anchored at the start of a line fires only where the
+    line really begins, a keyword rule from every word before its keyword.
+    Of all the cuts, the one furthest left holds: read from its first word,
+    `error: snmp-server community my secret word` is a keyword `secret` and
+    its value, and `my` would stay; read from `snmp-server` it is a community.
+    A cut that only repeats a marker already there is none, so a second
+    reading changes nothing.
+    """
+    best: tuple[int, str] | None = None
+    for start in range(len(region)):
+        if region[start].isspace() or region[start] in _MESSAGE_QUOTES:
+            continue
+        # Only the middle of a word is no place for a line to begin. A line
+        # stands after whatever a library puts around what it quotes: a
+        # bracket of any kind, a prompt, the sign of a diff, a typographic
+        # quote, a space that is not the plain one.
+        if start and region[start - 1].isalnum():
+            continue
+        rest = region[start:]
+        if len(rest) > _LINE_WINDOW and not redact(rest[:_LINE_WINDOW], automated=True)[1]:
+            # A rule reads a keyword and the value beside it. Where the first
+            # stretch from this word holds nothing for any rule, the rest is
+            # left to the words further on, each of which is asked in turn:
+            # a mapping printed on one line of 50,000 characters is then read
+            # in seconds, not in the minutes that asking every word about
+            # the whole remainder took.
+            continue
+        cut, changed = redact(rest, automated=True)
+        if not changed or REDACTION_MARKER not in cut or rest.startswith(cut):
+            continue
+        same = next(
+            (index for index, (a, b) in enumerate(zip(cut, rest, strict=False)) if a != b),
+            min(len(cut), len(rest)),
+        )
+        if best is None or start + same < best[0]:
+            best = (start + same, region[:start] + cut)
+    return best[1] if best else None
+
+
+# What Python prints before an exception's message: its type, with the module
+# for one that is not built in. A name and a colon, and no value of anything.
+_EXCEPTION_TYPE = re.compile(r"^\s*(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*: ")
+
+
+def _redact_message_piece(piece: str, parts: _SetAside) -> str:
+    """One line of a message, or one stretch between two escaped line breaks.
+
+    Quoted text first: a library that quotes a device line closes the quote
+    after it, and what the sentence says after the quote is kept. The quote
+    is taken to close at its last occurrence in the piece, never an earlier
+    one, so a secret that holds the quote character is not left with a tail.
+    Then the piece as a whole: a line embedded without quotes runs to the end
+    of the piece, and is cut to it.
+    """
+    position = 0
+    while position < len(piece):
+        quote = piece[position]
+        last = piece.rfind(quote) if quote in _MESSAGE_QUOTES else -1
+        if last > position:
+            cut = _device_line_cut(piece[position + 1:last])
+            if cut is not None:
+                settled = parts.aside(cut)
+                piece = piece[:position + 1] + settled + piece[last:]
+                position += 1 + len(settled)
+        position += 1
+    cut = _device_line_cut(piece)
+    return piece if cut is None else cut
+
+
+def _closing_bracket(text: str, start: int, limit: int) -> int:
+    """The position after the bracket that closes the one at `start`, or `limit` where none does."""
+    closers: list[str] = []
+    for position in range(start, limit):
+        character = text[position]
+        if character in _BRACKETS:
+            closers.append(_BRACKETS[character])
+        elif closers and character == closers[-1]:
+            closers.pop()
+            if not closers:
+                return position + 1
+    return limit
+
+
+def _without_printed_values(text: str, parts: _SetAside) -> str:
+    """Every value printed beside its name (_MESSAGE_PAIR) replaced, and the pair set aside.
+
+    A quoted value ends at its closing quote. Where the quote that opens it
+    may as well be closing one opened earlier on the line (`got 'Password: '
+    then ...`, or `it's password: 'x'`: the two cannot be told apart), all
+    of the line up to the last such quote is taken for the value. The same
+    where the closing quote is followed directly by more text (`'it's'`, a
+    value that holds its own quote), and a quote that is never closed (a
+    library that printed the first fifty characters) takes the rest of the
+    line.
+
+    A value that is a tuple, a list or a mapping (`'password': ('7', 'x')`)
+    is taken to its closing bracket, and one that only names an encoding
+    (`password: 7 x`) with the word after it.
+    """
+    out: list[str] = []
+    position = 0
+    while True:
+        found = _MESSAGE_PAIR.search(text, position)
+        if not found:
+            break
+        end = found.end()
+        quote = found.group("value")[0]
+        line_start = text.rfind("\n", 0, found.start()) + 1
+        line_end = text.find("\n", end)
+        line_end = len(text) if line_end < 0 else line_end
+        if quote in _MESSAGE_QUOTES and (
+            text.count(quote, line_start, found.start("value")) % 2
+            or (end < line_end and text[end] not in _AFTER_A_VALUE)
+        ):
+            end = max(end, text.rfind(quote, end, line_end) + 1)
+        elif quote in _BRACKETS:
+            end = max(end, _closing_bracket(text, found.start("value"), line_end))
+        elif _MESSAGE_VALUE_KIND.fullmatch(found.group("value")):
+            following = _MESSAGE_NEXT_WORD.match(text, end, line_end)
+            if following:
+                end = following.end()
+        settled = parts.aside(f"{found.group('keep')}{REDACTION_MARKER}")
+        out.append(text[position:found.start()] + settled)
+        position = end
+    out.append(text[position:])
+    return "".join(out)
+
+
+def redact_message(text: str, secrets: Iterable[str] = ()) -> str:
+    """What a library said when it failed, with every secret it repeats taken out.
+
+    For text that is about device output rather than being it: an exception's
+    message, a traceback's last line. Three things are replaced by the marker:
+
+    - every credential of the runs under way (:func:`known_secrets`) and of
+      ``secrets``, wherever it stands;
+    - a value printed beside its name: ``'password': 'x'``, ``secret=x``,
+      ``community: x``; and what stands in an ``%ENC{...}``;
+    - whatever :func:`redact` would cut from a device line, where the line
+      stands in quotes, after a colon, in the middle of a sentence, or in a
+      buffer printed with its line breaks escaped.
+
+    A device line that is not quoted is cut to the end of its line, as
+    ``redact`` cuts it, so the words a library put after it are lost with
+    the secret. What comes before stays: the type of the error and what the
+    library was doing. The rules are the patterns of ``redact`` and no wider:
+    a secret in a syntax they do not know is not found here either.
+
+    Read again, its own result stays as it is; in a contrived nesting of
+    quotes a second reading can cut more, and never less.
+    """
+    text = _without_known_secrets(text or "", secrets)
+    parts = _SetAside(text)
+    text = _MESSAGE_DIAGNOSTICS.sub(lambda found: parts.aside(found.group(0)), text)
+    text = _MESSAGE_ENCODED.sub(
+        lambda found: parts.aside(f"{found.group('keep')}{REDACTION_MARKER}"), text,
+    )
+
+    text = _without_printed_values(text, parts)
+    lines = []
+    for line in text.split("\n"):
+        # The type of the error is kept whatever is read after it: it is what
+        # a rule that cuts a line at its first word would otherwise take.
+        named = _EXCEPTION_TYPE.match(line)
+        head, line = (named.group(0), line[named.end():]) if named else ("", line)
+        pieces = _ESCAPED_BREAK.split(line)
+        # Even indexes are text, odd ones the escaped breaks between them.
+        pieces[::2] = [_redact_message_piece(piece, parts) for piece in pieces[::2]]
+        lines.append(head + "".join(pieces))
+    return parts.restore("\n".join(lines))
+
+
+def error_line(exc: BaseException, limit: int = 400) -> str:
+    """The first line of what an exception says, redacted, for a command's `detail`."""
+    said = redact_message(f"{type(exc).__name__}: {exc}").splitlines()
+    return (said[0] if said else "")[:limit]
+
+
+def format_exception_redacted(exc: BaseException) -> str:
+    """A traceback as Python prints it, with what its exceptions say redacted.
+
+    The frames are kept as they are: a file, a line number, a function and
+    the line of source there, which is code and holds no value of a run.
+    Everything else is what an exception said (its message, on however many
+    lines, and its notes), for this one and for each it was raised from, and
+    goes through :func:`redact_message`. A `File` line that names no function
+    is a syntax error quoting the text it was given, and is read as said.
+    """
+    out: list[str] = []
+    said: list[str] = []
+    in_frame = False
+
+    def flush() -> None:
+        if said:
+            out.append(redact_message("\n".join(said)))
+            said.clear()
+
+    for line in "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).splitlines():
+        if _TRACEBACK_FRAME.match(line):
+            flush()
+            in_frame = True
+            out.append(line)
+        elif in_frame and line.startswith("    "):
+            out.append(line)
+        else:
+            in_frame = False
+            said.append(line)
+    flush()
+    return "\n".join(out)
+
+
+_TRACEBACK_FRAME = re.compile(r'^  File ".*", line \d+, in \S')
+
+
+class RedactingFilter(logging.Filter):
+    """No log record of the package carries an exception's words unredacted.
+
+    On the loggers, not on a handler: collect.log, the terminal and whatever
+    handler a program that imports the package has attached all get the same
+    record. An exception among the arguments is replaced by its redacted
+    text; a traceback (`exc_info=True`) is formatted here, redacted
+    (:func:`format_exception_redacted`) and carried as text, so no formatter
+    prints the original. A string argument loses the credentials of the runs
+    under way and is otherwise the collector's own wording, left as written.
+
+    ``whole`` is for a handler that also prints the records of other
+    packages (the terminal's: pyATS, unicon and Genie log through the root
+    logger): a record that is not this package's has its whole message
+    redacted, since none of its wording is known to hold no device line.
+    """
+
+    def __init__(self, whole: bool = False) -> None:
+        super().__init__()
+        self.whole = whole
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.whole and record.name.split(".")[0] != "netstate":
+            try:
+                message = record.getMessage()
+            except Exception:  # noqa: BLE001 - a record its own package formats wrongly
+                message = str(record.msg)
+            record.msg, record.args = redact_message(message), None
+        def safe(value: Any) -> Any:
+            if isinstance(value, BaseException):
+                return redact_message(str(value))
+            if isinstance(value, str):
+                return _without_known_secrets(value)
+            return value
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(safe(value) for value in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {key: safe(value) for key, value in record.args.items()}
+        if isinstance(record.msg, BaseException):
+            record.msg = redact_message(str(record.msg))
+        if record.exc_info:
+            exc = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+            if exc is not None:
+                record.exc_text = format_exception_redacted(exc)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_message(record.exc_text)
+        return True
 
 
 def slugify(command: str) -> str:
@@ -1669,8 +2076,8 @@ def _instant_key(moment: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(str(moment))
     except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @dataclass
@@ -1884,10 +2291,15 @@ def summarise_error(exc: BaseException, limit: int = 160) -> str:
     unicon raises with the entire dialog embedded — the command, the buffer and
     the full list of regex patterns it was waiting on. Rendered verbatim into a
     gap list that is several hundred characters of escaped regex per entry, so
-    the whitespace is collapsed and the tail dropped. The complete text stays
-    in `collect.log`.
+    the whitespace is collapsed and the tail dropped.
+
+    The dialog it embeds is the device's, and so is the line a parser quotes
+    when it cannot read one: the text is redacted first (:func:`redact_message`)
+    and cut after, so no cut can separate a value from the keyword that marks
+    it. This line is what a manifest, an export, collect.log and the terminal
+    get; the exception's own text is written nowhere.
     """
-    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    text = " ".join(redact_message(f"{type(exc).__name__}: {exc}").split())
     return text[:limit].rstrip() + ("…" if len(text) > limit else "")
 
 
@@ -1969,7 +2381,7 @@ def _collect_command(
         raise CollectionError(f"refusing to write outside the snapshot for a device named {device_name!r}")
     result = CommandResult(command=command)
     stem = slug or slugify(command)
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
 
     raw = answer
     attempts = TIMEOUT_ATTEMPTS if answer is None else 0
@@ -1979,7 +2391,7 @@ def _collect_command(
     for attempt in range(1, attempts + 1):
         try:
             # Each attempt's own moment: a retry after a timeout answered later.
-            result.started_at = datetime.now(timezone.utc).isoformat()
+            result.started_at = datetime.now(UTC).isoformat()
             raw = _execute(device, policy, os_name, command, command_timeout)
             break
         except CommandNotAllowed:
@@ -2010,7 +2422,7 @@ def _collect_command(
             result.status = status
             result.detail = detail
             log.warning("%s: %s %s: %s", device_name, command, status, detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             return result
 
     raw_path = device_dir / "raw" / f"{stem}.txt"
@@ -2025,7 +2437,7 @@ def _collect_command(
         log.info(
             "%s: %s -> raw (%d line(s) redacted)", device_name, command, result.redacted_lines
         )
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         return result
 
     try:
@@ -2041,7 +2453,7 @@ def _collect_command(
         # recording; anything else means no usable parser.
         parsed = None
         result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
-        result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+        result.detail = error_line(exc)
         if result.status == "unparsed":
             log.warning(
                 "%s: %s -> unparsed (no Genie parser), raw text kept", device_name, command
@@ -2061,7 +2473,7 @@ def _collect_command(
         _write_json(state_path, parsed or {})
         result.state_file = str(state_path.relative_to(snapshot_root))
 
-    result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+    result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
     return result
 
 
@@ -2251,13 +2663,13 @@ def _probe_device(
     stems = unique_slugs(commands)
     for command in commands:
         result = CommandResult(command=command)
-        started = datetime.now(timezone.utc)
+        started = datetime.now(UTC)
         try:
             raw = device.execute(command, timeout=probe_timeout)
         except Exception as exc:  # noqa: BLE001 - a failed probe is a result
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
             log.warning("%s: %s failed: %s", device_name, command, result.detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
             if is_timeout(exc) and reopen_session is not None and not reopen_session():
                 log.warning("%s: probing stopped, the session could not be reopened", device_name)
@@ -2270,10 +2682,10 @@ def _probe_device(
 
         try:
             parsed = device.parse(command, output=raw)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - an output Genie cannot parse is a result
             parsed = None
             result.status = "unparsed"
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
         else:
             result.status = "parsed" if parsed else "empty"
 
@@ -2287,7 +2699,7 @@ def _probe_device(
             "%s: %s -> %s%s", device_name, command, result.status,
             f" ({rate}% success)" if rate is not None else "",
         )
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         results.append(result)
 
     return results
@@ -2396,13 +2808,13 @@ def _collect_per_vrf(
     results: list[CommandResult] = []
     for index, command in enumerate(commands):
         result = CommandResult(command=command)
-        started = datetime.now(timezone.utc)
+        started = datetime.now(UTC)
         try:
             raw = device.execute(command, timeout=command_timeout)
         except Exception as exc:  # noqa: BLE001 - one VRF's table failing is a result
             result.status, result.detail = describe_failure(exc, command_timeout)
             log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
-            result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
             if result.status == "failed" and is_timeout(exc) and reopen_session is not None and not reopen_session():
                 results.extend(
@@ -2419,7 +2831,7 @@ def _collect_per_vrf(
         except Exception as exc:  # noqa: BLE001 - no parser is an expected case
             parsed = None
             result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
-            result.detail = f"{type(exc).__name__}: {exc}".splitlines()[0][:400]
+            result.detail = error_line(exc)
         else:
             if parsed:
                 result.status = "parsed"
@@ -2430,7 +2842,7 @@ def _collect_per_vrf(
             _write_json(state_path, parsed or {})
             result.state_file = str(state_path.relative_to(snapshot_root))
         log.info("%s: %s -> %s", device_name, command, result.status)
-        result.seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
+        result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
         results.append(result)
     return results
 
@@ -2824,7 +3236,7 @@ IDENTIFY_COMMAND = "show version"
 
 
 def identify_before_enable(
-    device, os_name: str, policy: "CommandPolicy", timeout: int, transcript: str | Path | None = None,
+    device, os_name: str, policy: CommandPolicy, timeout: int, transcript: str | Path | None = None,
     answered: dict[str, str] | None = None,
 ) -> str:
     """The OS a freshly opened, still unprivileged session proves, or "".
@@ -3537,7 +3949,7 @@ def _unicon_log_path(device, known: str | Path | None = None) -> str | None:
         pass
     try:
         candidates.extend(device.connectionmgr.connections.values())
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
         pass
     for connection in candidates:
         # On a bare unicon Connection this is a string; on a pyATS device it is
@@ -3594,7 +4006,7 @@ def _recent_unicon_log(name: str, max_age: float = UNICON_LOG_MAX_AGE) -> str | 
     return str(max(candidates, key=lambda path: path.stat().st_mtime))
 
 
-def _session_steps(device, platform: "platforms.Platform", asked: bool) -> tuple[list[str], bool]:
+def _session_steps(device, platform: platforms.Platform, asked: bool) -> tuple[list[str], bool]:
     """A platform's session setup, and whether its session gets the second enable.
 
     A platform with no enable step never gets one, whatever asked for it. On
@@ -3628,7 +4040,7 @@ def _collect_device(
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    commands: "Recollect | None" = None,
+    commands: Recollect | None = None,
 ) -> DeviceResult:
     """Connect, run the allowlist, disconnect. Never raises for one device.
 
@@ -3642,21 +4054,30 @@ def _collect_device(
     An interrupt still escapes, after the transcript is dealt with.
     """
     outcome = DeviceResult(name=device.name, credential_set=credential_set)
-    try:
-        _run_device(
-            device, policy, snapshot_root, log_stdout, connect_timeout, command_timeout,
-            verify_reachability, probe_limit, features, prompts, login_gate, double_enable,
-            credential_set, secrets, outcome=outcome,
-            allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet, known_hosts=known_hosts,
-            commands=commands,
-        )
-    except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
-        log.error("%s: collection stopped by an unexpected error", device.name, exc_info=True)
-        outcome.error = f"collection stopped by an unexpected error: {summarise_error(exc)}"
-    finally:
-        # Every exit, an interrupt's included: the clear-text transcript is
-        # redacted into connect.log and removed before anything else happens.
-        outcome.connect_log = store_connect_log(device, snapshot_root, secrets, outcome.connect_log)
+    secrets = tuple(secrets)
+    # Whatever this device's failures repeat of the credentials is taken out
+    # of what is reported (redact_message), for a caller that is not a run too.
+    with known_secrets(secrets):
+        try:
+            _run_device(
+                device, policy, snapshot_root, log_stdout, connect_timeout, command_timeout,
+                verify_reachability, probe_limit, features, prompts, login_gate, double_enable,
+                credential_set, secrets, outcome=outcome,
+                allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
+                known_hosts=known_hosts, commands=commands,
+            )
+        except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
+            # The traceback goes to the log through RedactingFilter, as every
+            # record of this logger does: what the exception says is redacted,
+            # where it happened is kept.
+            log.error("%s: collection stopped by an unexpected error", device.name, exc_info=True)
+            outcome.error = f"collection stopped by an unexpected error: {summarise_error(exc)}"
+        finally:
+            # Every exit, an interrupt's included: the clear-text transcript is
+            # redacted into connect.log and removed before anything else happens.
+            outcome.connect_log = store_connect_log(
+                device, snapshot_root, secrets, outcome.connect_log,
+            )
     return outcome
 
 
@@ -3770,7 +4191,7 @@ class DialogEcho:
         while not self.stopping.wait(ECHO_INTERVAL):
             self._read()
 
-    def __enter__(self) -> "DialogEcho":
+    def __enter__(self) -> DialogEcho:
         self.thread.start()
         return self
 
@@ -3799,7 +4220,7 @@ def _run_device(
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    commands: "Recollect | None" = None,
+    commands: Recollect | None = None,
 ) -> DeviceResult:
     # Filled in place where the caller hands one in, so what was collected
     # survives an error that escapes from here.
@@ -3955,7 +4376,7 @@ def _run_device(
         try:
             open_session()
             device.default.settings.EXEC_TIMEOUT = command_timeout
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - whatever stopped the reconnect, the device is done
             log.warning("%s: could not reconnect, nothing more is sent: %s", device.name, exc)
             session_lost = True
             return False
@@ -4373,7 +4794,7 @@ def _run_device(
     log.info("%s connected (%s)", device.name, os_name)
     try:
         device.default.settings.EXEC_TIMEOUT = command_timeout
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - the plugin's own timeout then stands
         log.debug("could not set EXEC_TIMEOUT on %s", device.name, exc_info=True)
 
     try:
@@ -4486,12 +4907,60 @@ def _swallowed_address_hint(message: str) -> str:
     )
 
 
+# What stands in a load error where the loader quoted a credential.
+_WITHHELD = "<a credential of the testbed, withheld>"
+
+
+def _without_testbed_secrets(message: str, testbed_path: Path | str) -> str:
+    """A loader's error message with every credential of the testbed taken out.
+
+    pyATS says what it found wrong by quoting it: a password written as a
+    list, a stray value under `credentials:`, an %ENC{...} it could not
+    decode all come back whole in the exception's text. That text is printed
+    on the terminal, where it is copied into a ticket or kept by a job
+    scheduler's log. So the file is read again here, the values an export
+    would replace are found by the export's own rules (netstate.export), and
+    each is replaced in the message. A file that cannot be read back as YAML
+    gives PyYAML's problem and position and none of its text; one whose
+    values cannot be listed gives the kind of error alone.
+    """
+    import yaml
+
+    from netstate import export  # imported late: export imports this module
+
+    try:
+        with Path(testbed_path).open(encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except OSError:
+        # Nothing was read, so nothing of the file can be in the message.
+        return message
+    except (UnicodeDecodeError, yaml.YAMLError) as problem:
+        return f"the file is not readable YAML: {export.yaml_problem(problem)}"
+    try:
+        state = export._Redacting(root=data)
+        export._find_markup(state, data)
+        export._redact_node(state, data)
+    except (RecursionError, CollectionError):
+        return "the loader's message is withheld, because the testbed is too large or too deep to check it for credentials"
+    for literal in sorted({text for text in state.literals if text}, key=len, reverse=True):
+        if len(literal) >= export.SWEEP_MINIMUM:
+            message = message.replace(literal, _WITHHELD)
+        else:
+            # A value this short is replaced only where it stands alone, or
+            # the message would lose every `1` and `a` in it.
+            message = re.sub(rf"(?<![A-Za-z0-9]){re.escape(literal)}(?![A-Za-z0-9])", _WITHHELD, message)
+    return message
+
+
 def _load_testbed(loader, testbed_path: Path | str):
-    """Load a testbed, turning pyATS schema errors into actionable advice."""
+    """Load a testbed, turning pyATS schema errors into actionable advice.
+
+    The message never repeats a credential of the file (_without_testbed_secrets).
+    """
     try:
         return loader(str(testbed_path))
     except Exception as exc:  # noqa: BLE001 - pyATS raises several schema types
-        message = str(exc)
+        message = _without_testbed_secrets(str(exc), testbed_path)
         hint = ""
         if "Unsupported keys" in message:
             offending = re.findall(r"'([^']+)'", message)
@@ -4503,14 +4972,16 @@ def _load_testbed(loader, testbed_path: Path | str):
             )
         elif "translate_host" in message:
             hint = _swallowed_address_hint(message)
+        # `from None`: the loader's own exception holds the text this message
+        # was cleaned of, and a traceback would print it.
         raise CollectionError(
             f"could not load testbed {testbed_path}: {type(exc).__name__}: {message}{hint}"
-        ) from exc
+        ) from None
 
 
 def snapshot_dir(base_dir: Path | str, stamp: datetime | None = None) -> Path:
     """Location of one snapshot: ``<base>/<UTC timestamp>``."""
-    stamp = stamp or datetime.now(timezone.utc)
+    stamp = stamp or datetime.now(UTC)
     return Path(base_dir) / stamp.strftime("%Y%m%dT%H%M%SZ")
 
 
@@ -4852,7 +5323,7 @@ def record_snapshot(
         store.update_estate(connection, snapshot_id, facts=estate_facts(snapshot_root))
         stored = store.has_snapshot(connection, snapshot_id)
         unheld = store.unheld_files(connection, snapshot_root, manifest) if prune_files and stored else []
-    except (sqlite3.Error, OSError) as exc:  # noqa: BLE001
+    except (sqlite3.Error, OSError) as exc:  # noqa: BLE001 - the snapshot is already safe
         log.warning("could not store this run in %s: %s", db_path, exc)
         return None
     finally:
@@ -4894,14 +5365,14 @@ def run_collect(
     crawl_depth: int = DEFAULT_CRAWL_DEPTH,
     crawl_limit: int = DEFAULT_CRAWL_LIMIT,
     crawl_scope: Iterable[str] = (),
-    device_factory: Callable[[Any, "Candidate", Any], Any] | None = None,
+    device_factory: Callable[[Any, Candidate, Any], Any] | None = None,
     estate: str = "",
     retry_of: str = "",
     allow_legacy_ssh: bool = False,
     allow_telnet: bool = False,
     known_hosts: Path | str | None = None,
-    confirm_host_key: "hostkeys.Confirm | None" = None,
-    commands: "Recollect | None" = None,
+    confirm_host_key: hostkeys.Confirm | None = None,
+    commands: Recollect | None = None,
     recollect_of: str = "",
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
@@ -5074,7 +5545,7 @@ def run_collect(
         "known_hosts": str(pins),
     }
 
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     snapshot_root = _new_snapshot_root(base_dir, started)
     handler = _attach_run_log(snapshot_root)
 
@@ -5087,6 +5558,9 @@ def run_collect(
     results: list[DeviceResult] = []
     manifest: dict[str, Any] | None = None
     secrets: set[str] = set()
+    # The testbed's credentials, known to `redact_message` from the moment
+    # they are read until the run is over: see `known_secrets`.
+    known = contextlib.ExitStack()
     # Everything after the run log is attached is inside this, so whatever
     # stops the run, however early, detaches it.
     try:
@@ -5130,6 +5604,7 @@ def run_collect(
         log.info("host keys: strict, pinned in %s", pins)
 
         secrets = testbed_secrets(testbed)
+        known.enter_context(known_secrets(secrets))
         # Before a single login: a transcript a crashed run left in the clear is
         # redacted or removed now, not after another hour of collecting.
         sweep_connect_logs(base_dir, list(getattr(testbed.devices, "keys", list)() or []), secrets)
@@ -5230,7 +5705,7 @@ def run_collect(
             snapshot_root, started, testbed_path, policy, selected, results,
             connect_timeout, command_timeout, verify_reachability, chosen, skipped,
             mode, double_enable, demo, crawl_record, estate, retry_of, not_requested,
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
             requested_commands=requested_commands if commands is not None else None,
             recollect_of=recollect_of,
         )
@@ -5275,6 +5750,7 @@ def run_collect(
             write_session_log(snapshot_root, finished)
         logging.getLogger("netstate").removeHandler(handler)
         handler.close()
+        known.close()
 
     return manifest
 
@@ -5282,14 +5758,14 @@ def run_collect(
 # What a re-collect names: one list for every device, or a list per OS where
 # the same reading has a different command on each (`show interfaces` on IOS,
 # `show interface` on NX-OS, `show interfaces extensive` on Junos).
-Recollect = Union[Iterable[str], Mapping[str, Iterable[str]]]
+Recollect = Iterable[str] | Mapping[str, Iterable[str]]
 
 
 class NotAsked(CommandNotAllowed):
     """A per-OS re-collect named no command for this device's OS: it is not contacted."""
 
 
-def commands_for(commands: "Recollect | None", os_name: str) -> list[str] | None:
+def commands_for(commands: Recollect | None, os_name: str) -> list[str] | None:
     """The commands a re-collect names for ``os_name``; None for an ordinary run.
 
     A mapping that names no list for the OS raises :class:`NotAsked`: the
@@ -5310,7 +5786,7 @@ def commands_for(commands: "Recollect | None", os_name: str) -> list[str] | None
 def run_recollect(
     testbed_path: Path | str,
     devices: Iterable[str],
-    commands: "Recollect",
+    commands: Recollect,
     base_dir: Path | str = "snapshots",
     recollect_of: str = "",
     **options: Any,
@@ -5435,7 +5911,7 @@ def _keep_interrupted_run(
     # the devices in a session, not when the interrupt arrived.
     manifest = _build_manifest(
         snapshot_root, started, testbed_path, policy, requested, finished, *settings,
-        finished_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(UTC),
         requested_commands=requested_commands, recollect_of=recollect_of,
     )
     reason = (
@@ -5525,7 +6001,7 @@ def _standalone(address: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![0-9A-Za-z.:]){re.escape(address)}(?![0-9A-Za-z.:])", re.IGNORECASE)
 
 
-def crawled_device(testbed, candidate: "Candidate", via) -> Any:
+def crawled_device(testbed, candidate: Candidate, via) -> Any:
     """A pyATS device for a crawled address, reached the way the device that named it is.
 
     The proxy is the reporting device's: a switch a router named is behind
@@ -5613,7 +6089,7 @@ def _crawl(
         ))
         known_names |= {hostname_key(name) for name in reading.devices}
         found: list[Candidate] = []
-        for learned, entry in sorted(reading.devices.items()):
+        for learned, _entry in sorted(reading.devices.items()):
             if reading.testbed_name(learned) not in sources:
                 continue
             found.extend(candidates_from(
@@ -5657,7 +6133,7 @@ def _crawl(
             )
         if not names:
             break
-        visits = dict(zip(names, visiting))
+        visits = dict(zip(names, visiting, strict=False))
         arrived: dict[str, dict[str, Any]] = {}
 
         def visited(result: DeviceResult) -> None:
@@ -5800,7 +6276,7 @@ def clean_strings(value: Any) -> Any:
 _DOTS_ONLY = re.compile(r"^\.+$")
 
 
-def learned_hostname(snapshot: "Snapshot", device: str) -> str:
+def learned_hostname(snapshot: Snapshot, device: str) -> str:
     """The name the device calls itself, from its own output, or "".
 
     The running configuration first, then the parsed `show version`, and on
@@ -5814,7 +6290,7 @@ def learned_hostname(snapshot: "Snapshot", device: str) -> str:
     return _hostname_from(snapshot, device, str(snapshot.devices.get(device, {}).get("os") or ""))
 
 
-def learned_names(snapshot: "Snapshot") -> dict[str, str]:
+def learned_names(snapshot: Snapshot) -> dict[str, str]:
     """`placeholder testbed name -> the hostname the device gave`, for the devices that gave one.
 
     A device pointed at by address alone is called `dev_10_0_0_1` until it
@@ -5869,7 +6345,7 @@ class Snapshot:
     _link_state: tuple[Any, str, list[Any]] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def load(cls, root: Path | str, db: Path | str | None = None) -> "Snapshot":
+    def load(cls, root: Path | str, db: Path | str | None = None) -> Snapshot:
         # Resolved, so that `.` or a bare id has the parent the database sits in.
         root = Path(root).resolve()
         manifest_path = root / "manifest.json"
@@ -5900,7 +6376,7 @@ class Snapshot:
     @classmethod
     def from_db(
         cls, db: Path | str, snapshot_id: str, root: Path | str | None = None
-    ) -> "Snapshot":
+    ) -> Snapshot:
         """Read a run out of the estate database, files or no files.
 
         ``root`` still matters even when nothing is read from it: `topology` and
@@ -6631,7 +7107,7 @@ def _build_manifest(
     mode: str = DEFAULT_DISCOVERY_MODE,
     double_enable: bool = False,
     demo: bool = False,
-    crawl: "CrawlRecord | None" = None,
+    crawl: CrawlRecord | None = None,
     estate: str = "",
     retry_of: str = "",
     not_requested: Iterable[str] = (),
@@ -6662,7 +7138,7 @@ def _build_manifest(
         # knows when it ended: the newest file in the directory is no measure
         # of it, since a device still in a session when a run was cut short
         # writes its files after the manifest.
-        "finished_at": finished_at.astimezone(timezone.utc).isoformat() if finished_at is not None else None,
+        "finished_at": finished_at.astimezone(UTC).isoformat() if finished_at is not None else None,
         # The collecting machine's offset from UTC at that moment, so the hour
         # a rate was sampled at is the operator's hour and not a guess made
         # later on another machine.
@@ -6772,3 +7248,12 @@ def summarise_devices(devices: dict[str, Any]) -> dict[str, int]:
         "commands_failed": counts.get("failed", 0),
         "redacted_lines": redacted,
     }
+
+
+# Every logger of the package, by name: a record is filtered by the logger it
+# was made on, not by one above it. tests/test_failure_redaction.py fails if a
+# module gets a logger that is not listed here.
+LOGGERS = ("netstate.collector", "netstate.hostkeys", "netstate.private", "netstate.store")
+_REDACTING_FILTER = RedactingFilter()
+for _name in LOGGERS:
+    logging.getLogger(_name).addFilter(_REDACTING_FILTER)

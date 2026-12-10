@@ -83,6 +83,17 @@ written with mode 600 (your account only) while the session runs, redacted
 into `connect.log` the moment the session ends, and the clear file is deleted
 on every exit. No log or transcript is ever exported.
 
+**What a failure says** is redacted too. A library that cannot read a line
+says so by quoting it, and unicon quotes the buffer it was waiting on, so the
+text of a failure can hold a line of the configuration. Before it is put in
+the manifest (a command's `detail`, a device's `error`), in `collect.log`
+or on the terminal, that text loses what the rules above would replace in a
+device line, wherever the line stands in the sentence, every value printed
+beside a name such as `password=` or `'community':`, and the testbed's own
+credentials. A traceback keeps its files and line numbers. A device line
+quoted without quotation marks is cut to the end of its line, so the message
+can end early.
+
 **Limits.**
 
 1. Redaction is a set of patterns, line by line. A secret typed where no
@@ -270,11 +281,21 @@ offering only what old IOS offers (a 512-bit RSA key, Diffie-Hellman group 1,
 verify are built and tested on fixtures and on DiscoNet's synthetic demo
 network; they have not yet run on a collection from a real network.
 
+A lint (ruff) and a type check (mypy) gate every change in CI on both Pythons;
+`pyproject.toml` names the three lint rules and the four modules' error codes
+that are not yet gated, and `docs/pilot-hardening/REPORT-packaging.md` counts
+them. A release can also be built as an offline bundle for a host with no
+network ([docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md)); what the
+Collector connects to, reads, writes and ships is in
+[docs/SECURITY-POSTURE.md](docs/SECURITY-POSTURE.md).
+
 ## Development
 
 ```bash
 pip install -c constraints/py3.12.txt -e .   # on 3.11: constraints/py3.11.txt
 python -m unittest discover -s tests -t .
+pip install -c constraints/py3.12.txt -c constraints/dev.txt ruff mypy types-PyYAML
+ruff check . && mypy                         # CI runs both before the suite
 ```
 
 The tests run offline: no device, no network. `tests/test_hygiene.py` fails

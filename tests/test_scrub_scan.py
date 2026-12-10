@@ -15,8 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools import scrub_scan
 from tests import test_hygiene
+from tools import scrub_scan
 
 TERM = "Zq" + "vorlund"           # a made-up operator name
 ALSO = "Kel" + "pastra"           # a made-up town

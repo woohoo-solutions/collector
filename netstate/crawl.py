@@ -31,8 +31,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from netstate.naming import hostname_key, is_chassis_id, normalise_hostname
 from netstate.platforms import detect

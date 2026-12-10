@@ -179,7 +179,9 @@ class AFailedProbeIsNotAFailedCommand(unittest.TestCase):
     """BUG-110: a ping that could not complete is a finding, so the run is not partial for it."""
 
     def test_probes_are_counted_apart_from_the_show_commands(self):
-        entry = lambda command, status: {"command": command, "status": status, "redacted_lines": 0}
+        def entry(command, status):
+            return {"command": command, "status": status, "redacted_lines": 0}
+
         summary = summarise_devices({"R1": {"connected": True, "commands": [
             entry("show version", "parsed"),
             entry("ping 10.0.12.2", "parsed"),

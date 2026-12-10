@@ -23,7 +23,6 @@ import base64
 import copy
 import hashlib
 import io
-from contextlib import redirect_stdout
 import json
 import os
 import shutil
@@ -33,21 +32,21 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 from unittest import mock
 
 import yaml
 
-from netstate import cli
-from netstate import collector, export, signing, store
+from netstate import cli, collector, export, signing, store
 from netstate.collector import REDACTION_MARKER
 
 REPO = Path(__file__).resolve().parents[1]
 
 SNAPSHOT_ID = "20261026T101500Z"
-EXPORTED_AT = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
+EXPORTED_AT = datetime(2026, 10, 27, 12, 0, tzinfo=UTC)
 ALLOWLIST_SHA256 = hashlib.sha256(collector.DEFAULT_COMMANDS_FILE.read_bytes()).hexdigest()
 
 # Every literal secret the fixture holds, in the testbed and in the decoys.
@@ -266,7 +265,7 @@ def expected_members() -> set[str]:
 def read_archive(path: Path) -> list[tuple[tarfile.TarInfo, bytes | None]]:
     with tarfile.open(path, "r:gz") as tar:
         return [
-            (info, tar.extractfile(info).read() if info.isreg() else None)  # type: ignore[union-attr]
+            (info, tar.extractfile(info).read() if info.isreg() else None)  # type: ignore[union-attr]  # extractfile is not None for a regular file
             for info in tar.getmembers()
         ]
 
@@ -364,7 +363,7 @@ class TheRoundTripHoldsExactlyTheCollection(ExportFixture):
         for info, data in members:
             self.assertTrue(info.isreg(), info.name)
             self.assertEqual((info.mode, info.uid, info.gid, info.uname, info.gname), (0o644, 0, 0, "", ""))
-            self.assertEqual(info.mtime, int(datetime(2026, 10, 26, 10, 15, tzinfo=timezone.utc).timestamp()))
+            self.assertEqual(info.mtime, int(datetime(2026, 10, 26, 10, 15, tzinfo=UTC).timestamp()))
             for secret in SECRETS:
                 self.assertNotIn(secret.encode(), data, f"{secret} in {info.name}")
             self.assertNotIn(DECOY.encode(), data, info.name)
@@ -1072,7 +1071,7 @@ class AMergeIsDescribedByItsRuns(ExportFixture):
         ])
         self.assertEqual(document["allowlist"], {"sha256": ALLOWLIST_SHA256, "recorded": "at collection"})
         # Every member carries the time the collection began: the older run's.
-        start = int(datetime(2026, 10, 25, 8, 0, tzinfo=timezone.utc).timestamp())
+        start = int(datetime(2026, 10, 25, 8, 0, tzinfo=UTC).timestamp())
         self.assertEqual({info.mtime for info, _ in read_archive(result.path)}, {start})
         report = export.verify_archive(result.path)
         self.assertTrue(report.ok, report.problems)

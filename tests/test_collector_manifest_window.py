@@ -21,13 +21,18 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from netstate import collector
-from netstate.collector import DEFAULT_COMMANDS_FILE, CollectionError, CommandPolicy, _build_manifest
+from netstate.collector import (
+    DEFAULT_COMMANDS_FILE,
+    CollectionError,
+    CommandPolicy,
+    _build_manifest,
+)
 from tests.test_collector_enable import OwnTempDirectoryTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,7 +133,7 @@ class TheAllowlistIsHashedFromTheBytesItWasParsedFrom(AllowlistTestCase):
 
 
 class TheManifestRecordsTheWindowAndTheHash(AllowlistTestCase):
-    STARTED = datetime(2026, 10, 26, 9, 14, 5, tzinfo=timezone.utc)
+    STARTED = datetime(2026, 10, 26, 9, 14, 5, tzinfo=UTC)
 
     def build(self, policy: CommandPolicy, **kwargs):
         return _build_manifest(
@@ -198,7 +203,7 @@ class RunCollectTestCase(OwnTempDirectoryTestCase):
     def answered(self, name: str) -> collector.DeviceResult:
         result = collector.DeviceResult(name=name, os="iosxe", connected=True)
         result.commands.append(collector.CommandResult(command="show version", status="parsed"))
-        self.done[name] = datetime.now(timezone.utc)
+        self.done[name] = datetime.now(UTC)
         return result
 
     def collect(self, side_effect, **kwargs):

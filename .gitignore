@@ -12,3 +12,15 @@ snapshots/
 *.export.tar.gz.age
 *.export.tar.gz.gpg
 known_hosts
+
+# Offline bundle output (tools/build_offline_bundle.sh): wheelhouse, SBOM, checksums,
+# archives and signatures are build results and are never committed.
+wheelhouse/
+wheels/
+*.whl
+*.cdx.json
+SHA256SUMS
+SHA256SUMS.asc
+*.tar.gz
+*.tar.gz.asc
+*.tar.gz.sha256

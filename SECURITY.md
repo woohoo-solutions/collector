@@ -35,7 +35,10 @@ Anything that breaks the read-only rules in the README:
 - anything in an export archive besides what the README lists, or a tampered
   archive that `disconet-collector verify` passes;
 - anything the Collector sends anywhere other than to the devices in the
-  testbed.
+  testbed;
+- an offline bundle that does not match its `SHA256SUMS`, or that verifies
+  under a key other than the one above;
+- anything `docs/SECURITY-POSTURE.md` states that the software does not do.
 
 ## Supported versions
 

@@ -21,12 +21,11 @@ from pathlib import Path
 from unittest import mock
 
 from netstate import collector, hostkeys, legacyssh
-
 from tests.test_collector_enable import (
     CONNECT_FAILED,
+    SHORT_HOST_KEY,
     DoubleEnableTestCase,
     RecordingDevice,
-    SHORT_HOST_KEY,
 )
 
 # A 512-bit RSA host key, as `ssh-keyscan` would print it if it could.

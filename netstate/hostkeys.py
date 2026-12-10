@@ -37,10 +37,11 @@ import logging
 import os
 import shlex
 import subprocess
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -325,7 +326,7 @@ def pin(
     """
     if not keys:
         return
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    stamp = datetime.now(UTC).isoformat(timespec="seconds")
     how = (
         "after the fingerprint was confirmed" if one_by_one
         else "under 'yes to all': the fingerprint was shown, not confirmed by itself"

@@ -20,9 +20,9 @@ from unittest import mock
 
 import yaml
 
-from tests.test_collector_export import SNAPSHOT_ID, ExportFixture, contents, listed, rebuild
 from netstate import export
 from netstate.collector import REDACTION_MARKER
+from tests.test_collector_export import SNAPSHOT_ID, ExportFixture, contents, listed, rebuild
 
 LITERAL = "Wq9-Probe-Lit-55"
 DEVICE = "devices:\n  rbt-ald-pe1:\n    os: iosxr\n    platform: ASR-9901\n"

@@ -34,6 +34,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from netstate import collector
 
@@ -149,6 +150,20 @@ class ALoadErrorNeverQuotesACredential(_WithATestbed):
         error = self.quoting(HEAD + '      password: "%ENV{LAB_PASSWORD}"\n' + DEVICE, "%ENV{LAB_PASSWORD}")
         self.assertIn("%ENV{LAB_PASSWORD}", error)
 
+    def test_a_password_the_file_reads_from_the_environment_is_replaced(self):
+        # pyATS resolves %ENV{...} before it checks the file, so the value it
+        # quotes is the environment's, which the file itself does not hold.
+        with mock.patch.dict(os.environ, {"LAB_PASSWORD": "PlantedEnvPw11"}):
+            error = self.quoting(HEAD + '      password: "%ENV{LAB_PASSWORD}"\n' + DEVICE, "PlantedEnvPw11")
+        self.assertNotIn("PlantedEnvPw11", error)
+        self.assertIn(collector._WITHHELD, error)
+
+    def test_a_reference_to_a_variable_that_is_not_set_withholds_nothing_else(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LAB_UNSET_PASSWORD", None)
+            error = self.quoting(HEAD + '      password: "%ENV{LAB_UNSET_PASSWORD}"\n' + DEVICE, "ops at 192.0.2.11")
+        self.assertIn("ops at 192.0.2.11", error)
+
     def test_a_file_that_is_not_yaml_gives_the_position_and_none_of_its_text(self):
         path = self.write(HEAD + "      password: PlantedTb9: x: y\n" + DEVICE)
 
@@ -194,6 +209,15 @@ class PyatsItselfRefusingATestbedLeaksNothing(_WithATestbed):
         self.assertNotIn("PlantedTbOk4", error)
         # The place pyATS names is still there to act on.
         self.assertIn("secret_extra", error)
+
+    def test_a_password_from_the_environment_where_the_file_puts_it_at_the_wrong_level(self):
+        # The credential set's password one level too high: pyATS resolves the
+        # reference, refuses the structure and quotes the resolved value.
+        text = HEAD + '    password: "%ENV{LAB_PASSWORD}"\n' + DEVICE
+        with mock.patch.dict(os.environ, {"LAB_PASSWORD": "PlantedEnvPw12"}):
+            error = self.refused(text)
+        self.assertNotIn("PlantedEnvPw12", error)
+        self.assertIn(collector._WITHHELD, error)
 
     def test_an_encoded_password_pyats_cannot_decode(self):
         error = self.refused(HEAD + '      password: "%ENC{PlantedTbEnc7}"\n' + DEVICE)

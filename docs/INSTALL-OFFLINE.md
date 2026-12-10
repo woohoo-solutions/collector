@@ -19,11 +19,11 @@ it where it is needed; you do not run it yourself.
 
 ## What you received
 
-One archive, its signature and its checksum, for example for version 0.4.3:
+One archive, its signature and its checksum, for example for version 0.4.4:
 
-    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
-    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.asc
-    disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.sha256
+    disconet_collector-0.4.4-offline-linux-x86_64.tar.gz
+    disconet_collector-0.4.4-offline-linux-x86_64.tar.gz.asc
+    disconet_collector-0.4.4-offline-linux-x86_64.tar.gz.sha256
 
 The archive unpacks to one directory:
 
@@ -87,10 +87,10 @@ and a substituted bundle would bring its own copies.
 2. **Check the archive's signature against that keyring and unpack it:**
 
        gpgv --keyring ./woohoo-release.gpg \
-            disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.asc \
-            disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
-       tar -xzf disconet_collector-0.4.3-offline-linux-x86_64.tar.gz
-       cd disconet_collector-0.4.3-offline-linux-x86_64
+            disconet_collector-0.4.4-offline-linux-x86_64.tar.gz.asc \
+            disconet_collector-0.4.4-offline-linux-x86_64.tar.gz
+       tar -xzf disconet_collector-0.4.4-offline-linux-x86_64.tar.gz
+       cd disconet_collector-0.4.4-offline-linux-x86_64
 
    `gpgv` must say `Good signature` and exit with status 0. It checks against
    the one key in `woohoo-release.gpg` and nothing else, so a signature made
@@ -110,13 +110,13 @@ and a substituted bundle would bring its own copies.
    built the bundle from.
 
 If you were given only the `.sha256` file and no signature, `sha256sum
---check disconet_collector-0.4.3-offline-linux-x86_64.tar.gz.sha256` shows
+--check disconet_collector-0.4.4-offline-linux-x86_64.tar.gz.sha256` shows
 that the archive arrived whole, but not who made it. Ask for the signature.
 
 ## Install
 
 Run these commands from inside the unpacked bundle directory, where "Verify"
-step 2 left you (`cd disconet_collector-0.4.3-offline-linux-x86_64`): pip
+step 2 left you (`cd disconet_collector-0.4.4-offline-linux-x86_64`): pip
 reads `wheels/` and the requirements file from the current directory.
 
 Each version goes into a directory of its own, so that an upgrade never
@@ -132,10 +132,10 @@ Nothing after that needs root. Any other directory that account may write
 to works the same way, for example `~/opt/collector`; use that path
 wherever this document says `/opt/collector`.
 
-    python3.12 -m venv /opt/collector/0.4.3
-    /opt/collector/0.4.3/bin/python -m pip install --no-index --find-links wheels \
+    python3.12 -m venv /opt/collector/0.4.4
+    /opt/collector/0.4.4/bin/python -m pip install --no-index --find-links wheels \
         --require-hashes -r requirements-py3.12.txt
-    ln -sfn 0.4.3 /opt/collector/current
+    ln -sfn 0.4.4 /opt/collector/current
 
 On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
@@ -147,7 +147,7 @@ On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
 Check the result:
 
-    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.4.3
+    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.4.4
     /opt/collector/current/bin/python -m pip check            # No broken requirements found.
 
 To have `disconet-collector` on your `PATH`, link it (`ln -s
@@ -244,7 +244,7 @@ collected them, or expect `verify` to say that the two differ.
 
 Point `current` back at the previous version:
 
-    ln -sfn 0.4.2 /opt/collector/current
+    ln -sfn 0.4.3 /opt/collector/current
     /opt/collector/current/bin/disconet-collector --version
 
 That restores the software. Your data is left as it is. Snapshots are text
@@ -258,7 +258,7 @@ rewritten by rolling back.
 
 Remove the software:
 
-    rm -rf /opt/collector/0.4.3      # one version
+    rm -rf /opt/collector/0.4.4      # one version
     rm -rf /opt/collector            # all versions and the `current` link
 
 and any link to `disconet-collector` you put on your `PATH`. Nothing else was installed: no

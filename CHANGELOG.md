@@ -22,10 +22,13 @@ at more length under its number; the full history is in git.
   Genie's parser, and parsed from the second answer. It is now parsed from
   the captured text by Genie's `ShowBgpInstanceSummary` for `l2vpn evpn`,
   the parser the original hands its second answer to: the same state shape.
-- An empty answer was handed to the parser, and a Genie parser takes an empty
-  string for no output and sends the command itself. An empty answer is now
-  recorded `empty`, with an empty state and the detail "parser returned no
-  data", without a parse.
+- **In 0.4.4 and earlier, a command that answered empty was sent again by
+  the parser, outside the allowlist check.** A Genie parser takes an empty
+  string for no output and sends the command itself; about 30 allowlisted
+  parsers on IOS-XE, IOS, IOS-XR and Junos do. It was the same allowlisted
+  `show` command, so nothing new was read, but the gate was bypassed. An
+  empty answer is now recorded `empty`, with an empty state and the detail
+  "parser returned no data", without a parse.
 
 ### Fixed
 - IOS `show ip ospf interface brief` was read by Genie's full-form parser,

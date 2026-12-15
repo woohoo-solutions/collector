@@ -91,7 +91,10 @@ send a command of its own while parsing is refused, nothing reaches the
 device, and the manifest records the command `unparsed` with the detail
 `refused: parser tried to send '<command>'` (0.4.5; before it, such a
 parser's command went out without passing the allowlist, see `README.md`,
-"No parse-time commands"). `tests/test_parse_guard.py` checks this on
+"No parse-time commands"). In 0.4.4 and earlier, a command that answered
+empty was sent again by the parser, outside the allowlist check: it was the
+same allowlisted `show` command, so nothing new was read, but the gate was
+bypassed. From 0.4.5 an empty answer is recorded `empty` without a parse. `tests/test_parse_guard.py` checks this on
 unicon's mock IOS-XR device and for every allowlisted parse command against
 the installed Genie. Host keys are pinned in one
 `known_hosts` file beside the testbed, and a new key is accepted only by an

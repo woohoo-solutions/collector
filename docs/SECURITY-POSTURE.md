@@ -2,7 +2,7 @@
 
 For the person who reviews the Collector before it is allowed onto a network:
 what it connects to, what it reads and writes, how it handles credentials,
-what it depends on, and how to report a problem. It describes version 0.4.4
+what it depends on, and how to report a problem. It describes version 0.4.5
 as built into the offline bundle, on Linux. Every statement here was checked
 against the code or by observing a run; where a test holds it in place, the
 test is named, and where something was not observed, that is said.
@@ -23,7 +23,7 @@ on a host of yours.
 | Device credentials | Read by pyATS from the testbed you write, which should refer to environment variables (`%ENV{...}`); typed into the SSH session. The Collector's own code writes them to no snapshot, log, database or export; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
 | SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` as each answer arrives, before it is written to disk, and by the same patterns in what a library says when it fails on such an answer, before that is reported. Pattern-based: the limits are stated in `README.md`, "Redaction, and its limits", and under "Limits" below. The Collector itself speaks no SNMP |
 | Secrets it holds | None of its own. Optionally one Ed25519 key of yours, to sign exports |
-| Data that leaves the machine | To devices: the login and allowlisted `show` commands. To us: nothing. An export leaves only when your engineer sends it |
+| Data that leaves the machine | To devices: the login and allowlisted `show` commands; a command a parser tries to send while parsing is refused (0.4.5). To us: nothing. An export leaves only when your engineer sends it |
 | What it stores | Redacted device output, parsed state, a database of every run; in files and directories only the owner can read |
 | Logs, telemetry, crash reports, update checks | None in the Collector's code. One redacted login transcript per device and one run log, inside the snapshot |
 | Third-party code | 127 packages on Python 3.11, 129 on 3.12; most arrive with Cisco's pyATS. **Ten carry a copyleft or reciprocal licence, one of them GPL-3.0**; see "Dependencies" |
@@ -84,7 +84,16 @@ names if any, with the system's OpenSSH client, which unicon starts in a
 terminal of its own and the Collector drives. What is sent, and what never
 is, is in `README.md`, "The read-only rules": the login, a fixed terminal
 setup, and commands from an allowlist of `show` commands that is checked when
-it loads and again before each command is sent. Host keys are pinned in one
+it loads and again before each command is sent. Each answer is parsed from
+the text already captured, with every route from the parser to the session
+replaced by a stub that refuses and records: a Genie parser that tries to
+send a command of its own while parsing is refused, nothing reaches the
+device, and the manifest records the command `unparsed` with the detail
+`refused: parser tried to send '<command>'` (0.4.5; before it, such a
+parser's command went out without passing the allowlist, see `README.md`,
+"No parse-time commands"). `tests/test_parse_guard.py` checks this on
+unicon's mock IOS-XR device and for every allowlisted parse command against
+the installed Genie. Host keys are pinned in one
 `known_hosts` file beside the testbed, and a new key is accepted only by an
 engineer at the terminal.
 

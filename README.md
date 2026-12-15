@@ -26,6 +26,12 @@ Junos).
    immediately before it is sent. The manifest records the SHA-256 of the
    allowlist the run used, and `verify` compares it with the file you were
    given.
+   **No parser sends anything.** Each command is sent once and its captured
+   text is parsed with every route from the parser to the session closed
+   (0.4.5). A Genie parser that tries to send a command of its own while
+   parsing is refused: nothing reaches the device, the raw text is kept, no
+   state is written, and the manifest records the command as `unparsed` with
+   the detail `refused: parser tried to send '<command>'`.
 2. **Besides the allowlist**, each session sends its terminal setup, fixed per
    platform in the code: `terminal length 0` and `terminal width 0` (NX-OS:
    `width 511`), `set cli screen-length 0` and `screen-width 0` on Junos, and
@@ -233,6 +239,43 @@ with a test that fails without the fix:
 Nothing the collector sends to a device changed. The property tests need
 hypothesis, pinned in `constraints/dev.txt`; the details are in
 `docs/pilot-hardening/REPORT-parsers.md`.
+
+## No parse-time commands (0.4.5)
+
+Up to 0.4.4 the Collector parsed each captured answer with Genie while the
+session was still open, and some Genie 26.10 parsers send commands of their
+own while parsing, even when handed the output. Those commands did not pass
+through the allowlist. Three were found among the allowlisted commands:
+
+- IOS-XR `show bgp l2vpn evpn summary`: Genie's parser sends the command
+  again and parses the second answer, so the device was asked twice and the
+  state could describe another sample than the raw file. It is now parsed
+  from the captured text by Genie's own parent parser, which reads the same
+  table; the state has the same shape.
+- IOS `show ip ospf interface brief`: Genie has no IOS parser for the brief
+  form and took `brief` for an interface name, which read the brief table as
+  nothing (`empty`) and, on full output, would have read the running
+  configuration. It is now read by Genie's IOS-XE brief parser: IOS prints
+  the same table.
+- Any command whose answer was empty: a Genie parser handed an empty string
+  takes it for no output and sends the command itself. An empty answer is
+  now recorded `empty` without asking a parser.
+
+From 0.4.5 every parse runs with the device's routes to its session
+(`execute`, `sendline`, `send`, `transmit`, `expect`, `configure`, `get`,
+`handle`, `bash_console`), its connection manager's, its connections' and
+their spawns' replaced by a stub that records the command and refuses it. The
+real routes are put back as the parse returns or fails. A refused parse is
+`unparsed`, with the raw text kept and the refused command named in the
+detail. unicon's check that a session is alive, a write of zero bytes, still
+passes; nothing longer does.
+
+`tests/test_parse_guard.py` holds this in place: on a fake, on unicon's mock
+IOS-XR device with every byte to its terminal recorded, and for every parse
+command in `commands.yaml` on every OS against the installed Genie, once by
+running each parser under the guard and once by reading each parser's source
+for a route to the device its output does not close. A Genie release that
+adds one fails that test until it is read.
 
 ## What the export holds
 

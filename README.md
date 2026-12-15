@@ -190,7 +190,7 @@ what the devices proved:
 ```bash
 disconet-collector init --subnet 192.0.2.0/24 --addresses hosts.txt   # writes testbed.yaml
 disconet-collector collect --testbed testbed.yaml
-disconet-collector finalize --testbed testbed.yaml                    # keeps testbed.yaml.bak
+disconet-collector finalize --testbed testbed.yaml                    # keeps a backup beside it
 ```
 
 **`init`** asks every address on TCP/22, then on TCP/23 where 22 was silent,
@@ -199,20 +199,24 @@ with the port that answered. `--subnet` is repeatable; `--addresses` is a
 file with one address per line and, optionally, a name, an `os` and a
 protocol (`192.0.2.11 edge-1 iosxr`), or a CSV or `.xlsx` with such columns.
 An address from the file is probed like any other, and written even when it
-is silent, marked as such. `os` is read from the SSH banner where the banner
+is silent, marked as such. A line that names no device `init` can use (a
+hostname alone, which is not resolved; an address or prefix out of range; an
+IPv6 address) is printed with its line number, and the exit status is 1. `os` is read from the SSH banner where the banner
 names one; otherwise `--default-os` is written and marked as a guess, which
-`finalize` corrects. IPv4 only: an IPv6 subnet is refused, and an IPv6 row
-in a file is left out with a warning.
+`finalize` corrects. IPv4 only: an IPv6 `--subnet` is refused.
 
 - **No size limit.** `init` prints how many addresses it will probe and
   probes them. A large range takes long and looks like a scan of two ports
   to whatever watches your network; that is yours to judge and announce.
 - **What did not answer is reported by kind**: refused (a host is there,
-  neither port is open), timed out, and no route.
+  neither port is open), timed out, and no route. A probe that failed on
+  your own machine for another reason is reported as that, with the
+  system's words, never as "no route".
 - **Behind a jump host**: `--jump-host ADDRESS --jump-user USER` runs the
   sweep from it (a Linux host with `bash`) and writes it into the testbed
   as the proxy. Its password is read from `DISCONET_JUMP_PASSWORD`, or
-  asked for at a terminal. If the jump host cannot be logged in to or
+  asked for at a terminal. The jump host's own address is never probed or
+  written as a device; given by name, the name is resolved once for that. If the jump host cannot be logged in to or
   cannot run the probe, `init` stops and says so; it sweeps from your
   machine only when you pass `--sweep-from local`.
 - **`--check`** then logs in to each device once, one at a time, sends
@@ -220,23 +224,29 @@ in a file is left out with a warning.
   password refusals in a row, so a wrong password does not lock the
   account. The logins are read from `DISCONET_USERNAME`,
   `DISCONET_PASSWORD` and `DISCONET_ENABLE_PASSWORD`; one that is not set
-  is asked for at a terminal, held for that run and written nowhere.
+  is asked for at a terminal before the sweep starts, held for that run and
+  written nowhere.
 - **Prompts**: with `--subnet` or `--addresses` given, `init` asks nothing.
   Without either, at a terminal it asks for the range, and offers the rest
   behind one question whose default is no; without a terminal it names the
   missing flag and exits 2. It does not replace an existing file without
-  `--force` (the old file is kept as `<file>.bak`).
+  `--force`. The old file is kept as `<file>.bak`; a backup that is already
+  there is never overwritten (the next is `.bak.1`, then `.bak.2`), and the
+  name used is printed.
 
-**`finalize`** reads the newest run under `snapshots/` (or `--snapshot DIR`)
-and writes back what it proved: the hostname and platform each device gave,
+**`finalize`** reads the newest run of the whole testbed under `snapshots/`
+and every run after it, so a later `collect --devices A,B` does not hide
+what the whole run proved (or only the run `--snapshot DIR` names). It
+prints each run it read and writes back what they proved: the hostname and platform each device gave,
 `os` where the login proved another, the protocol and the `ssh_options` the
 login needed, `double_enable` where the run used `--double-enable`. A device
 that was not reached is commented out with the reason, never deleted.
 `--dry-run` shows the changes and writes nothing.
 
-`init` exits 0 when the testbed was written and everything listed answered,
-1 when it was written but a listed address was silent or a login failed, and
-2 when nothing was written.
+`init` exits 0 when the testbed was written, every line of the list was read
+and everything listed answered; 1 when it was written but a line was not
+read, a listed address was silent or a login failed; and 2 when nothing was
+written.
 
 ## Re-reading a few commands (0.4.0)
 

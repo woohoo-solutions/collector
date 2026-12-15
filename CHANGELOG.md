@@ -12,14 +12,17 @@ at more length under its number; the full history is in git.
   columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
   silent, and written as `protocol: ssh` or `protocol: telnet` with the port
   that answered; an address from a file is probed like a swept one, and
-  written, marked, even when it is silent. `os` comes from the SSH banner
+  written, marked, even when it is silent. A line of the file that names no
+  usable device (a hostname, an address or prefix out of range, IPv6) is
+  printed with its line number and makes the exit status 1. `os` comes from the SSH banner
   where it names one, otherwise `--default-os`, marked as a guess. The code
   is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
   three changes: **no limit** on the size or number of ranges (the count is
   printed, then probed), what did not answer is reported as **refused,
   timed out or no route**, and a jump host that cannot run the sweep
   (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
-  becoming a sweep from this machine. IPv4 only, and said where IPv6 is
+  becoming a sweep from this machine. The jump host's own address is never
+  swept or written as a device, also when it is given by name. IPv4 only, and said where IPv6 is
   given.
 - **`init --check`** logs in to each device once, in turn, sends nothing,
   and writes the `os` the prompt proved. It stops after **two password
@@ -29,7 +32,10 @@ at more length under its number; the full history is in git.
   back what it proved: hostname, platform, corrected `os`, the protocol and
   `ssh_options` the login needed, `double_enable` where the run used
   `--double-enable`; a device not reached is commented out with the reason.
-  The previous file is kept as `<testbed>.bak`. Also a function,
+  Without `--snapshot` it reads the newest run of the whole testbed and
+  every run after it, and prints each. The previous file is kept as
+  `<testbed>.bak`, and a backup already there is never overwritten (`.bak.1`,
+  `.bak.2`, ...; `init --force` the same). Also a function,
   `netstate.testbedgen.finalize_run`.
 - `netstate.credentials`: at a terminal, asks (passwords without echo) for
   the `DISCONET_*` variables a testbed refers to and the environment lacks,

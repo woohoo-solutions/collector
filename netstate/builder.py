@@ -32,6 +32,7 @@ from typing import Any
 from netstate import credentials, inventory, testbedgen
 from netstate.collector import RedactingFilter
 from netstate.inventory import (
+    ERROR,
     NOT_PROBED,
     REFUSED,
     TIMED_OUT,
@@ -41,8 +42,20 @@ from netstate.inventory import (
     Survey,
 )
 from netstate.platforms import DEFAULT_OS, platform_keys
-from netstate.probe import DEFAULT_SWEEP_TIMEOUT, SSH_PORT, TELNET_PORT
-from netstate.testbed import ENV_JUMP_PASSWORD, ENV_JUMP_USERNAME
+from netstate.probe import (
+    DEFAULT_SWEEP_TIMEOUT,
+    SSH_PORT,
+    TELNET_PORT,
+    ProbeError,
+    resolve_ipv4,
+)
+from netstate.testbed import (
+    ENV_ENABLE,
+    ENV_JUMP_PASSWORD,
+    ENV_JUMP_USERNAME,
+    ENV_PASSWORD,
+    ENV_USERNAME,
+)
 from netstate.testbedgen import EstatePlan, JumpHost, TestbedError
 
 log = logging.getLogger(__name__)
@@ -108,13 +121,16 @@ class InitResult:
     survey: Survey | None = None
     logins: Any = None  # a logincheck.LoginReport when --check ran
     backup: Path | None = None
+    # The lines of the address file that named no device this could use, as
+    # (where, line, text, why). Each is a device the file meant to give.
+    unread: list[tuple[str, int, str, str]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
-        """Written, every listed address answered, and every login tried succeeded."""
+        """Written, every line of the list read, every listed address answered, every login tried succeeded."""
         if self.path is None or self.survey is None:
             return False
-        if self.survey.listed_silent:
+        if self.survey.listed_silent or self.unread or self.survey.count(ERROR):
             return False
         logins = self.logins
         return logins is None or not (logins.failed or logins.stopped or logins.not_run)
@@ -125,31 +141,52 @@ def _shown(addresses: list[str], total: int) -> str:
     return listed + (f", and {total - min(len(addresses), SHOWN)} more" if total > SHOWN else "")
 
 
-def _sources(request: InitRequest) -> tuple[list[Host], list[ipaddress.IPv4Network]]:
-    """The listed devices and the subnets to sweep, from the flags and the file."""
+def _sources(
+    request: InitRequest,
+) -> tuple[list[Host], list[ipaddress.IPv4Network], list[tuple[str, int, str, str]]]:
+    """The listed devices, the subnets to sweep and the lines not read, from the flags and the file."""
     hosts: list[Host] = []
-    named: list[str] = list(request.subnets)
+    unread: list[tuple[str, int, str, str]] = []
+    named: list[Any] = list(request.subnets)
     if request.addresses_file:
         read = inventory.read_address_file(request.addresses_file)
         hosts = read.hosts
-        named.extend(str(network) for network in read.networks)
+        unread = read.unread
+        # As parsed: they are not written out and read again.
+        named.extend(read.networks)
     networks = inventory.parse_subnets(named) if named else []
     if not hosts and not networks:
         raise InitRefused(
             "nothing to build from: give --subnet CIDR (repeatable) or --addresses FILE"
         )
-    return hosts, networks
+    return hosts, networks, unread
 
 
-def _jump(request: InitRequest) -> JumpHost | None:
+def _jump(request: InitRequest) -> tuple[JumpHost | None, set[str], str]:
+    """The jump host, its own addresses (never swept, never a device), and a note where they are unknown.
+
+    Given by name, the name is resolved once: the jump host usually sits in
+    the management range, answers on TCP/22 like any device, and would be
+    written as a device reached through itself — with `--check` then sending
+    it the devices' login.
+    """
     if not request.jump_address:
-        return None
+        return None, set(), ""
+    given = request.jump_address.strip()
+    jump = JumpHost(address=given, port=int(request.jump_port), username=request.jump_user.strip())
     try:
-        address = str(ipaddress.ip_address(request.jump_address.strip()))
+        address = ipaddress.ip_address(given)
     except ValueError:
-        # A name the resolver knows is as good as an address to ssh.
-        address = request.jump_address.strip()
-    return JumpHost(address=address, port=int(request.jump_port), username=request.jump_user.strip())
+        resolved = resolve_ipv4(given)
+        if not resolved:
+            return jump, set(), (
+                f"the jump host's name {given} does not resolve from this machine, so its own "
+                f"address cannot be left out of the sweep: if it lies in a range given here, remove "
+                f"its block from the testbed by hand, or give the jump host by address"
+            )
+        return jump, set(resolved), ""
+    jump.address = str(address)
+    return jump, {str(address)}, ""
 
 
 def survey_lines(found: Survey, total_listed: int) -> list[str]:
@@ -167,6 +204,7 @@ def survey_lines(found: Survey, total_listed: int) -> list[str]:
         (TIMED_OUT, "Timed out:", "no answer at all: nothing there, or a filter in between"),
         (UNREACHABLE, "No route: ", "this machine has no route to them"),
         (NOT_PROBED, "Not asked:", f"the probe did not run on {found.where}; see the warnings above"),
+        (ERROR, "Failed:   ", "the probe itself failed on this machine; not an answer from the address"),
     ):
         count = found.count(state)
         if not count:
@@ -175,7 +213,12 @@ def survey_lines(found: Survey, total_listed: int) -> list[str]:
         # A live host that refuses both ports is worth naming; so is anything
         # that was never asked. The addresses that timed out are, in a swept
         # range, most of the range, and are named only where a list gave them.
-        if state in (REFUSED, NOT_PROBED) or (state == UNREACHABLE and count <= SHOWN):
+        if state == ERROR:
+            for address, said in list(found.errors.items())[:SHOWN]:
+                lines.append(f"             {address}: {said}")
+            if count > SHOWN:
+                lines.append(f"             and {count - SHOWN} more")
+        elif state in (REFUSED, NOT_PROBED) or (state == UNREACHABLE and count <= SHOWN):
             lines.append(f"             {_shown(found.addresses(state), count)}")
     if found.listed_silent:
         lines.append(
@@ -219,15 +262,35 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
         )
     if output.exists() and not request.replace:
         raise InitRefused(
-            f"{output} is already there. Pass --force to replace it (the file is kept as "
-            f"{output}.bak), or --output to write somewhere else"
+            f"{output} is already there. Pass --force to replace it (a backup of it is kept "
+            f"beside it), or --output to write somewhere else"
         )
+    if request.timeout <= 0:
+        raise InitRefused("--probe-timeout must be above 0 seconds")
+    if request.workers < 1:
+        raise InitRefused("--sweep-workers must be at least 1")
     try:
-        hosts, networks = _sources(request)
+        hosts, networks, unread = _sources(request)
     except (InventoryError, OSError) as exc:
         raise InitRefused(str(exc)) from exc
-    jump = _jump(request)
-    exclude = {jump.address} if jump else set()
+    result.unread = unread
+    if unread:
+        say(f"Not read: {len(unread)} line(s) of the address file name no device this can use. "
+            f"Correct them and run this again to have those devices:")
+        for where, number, text, why in unread[:SHOWN]:
+            say(f"  {where}, line {number}: {text!r} — {why}")
+        if len(unread) > SHOWN:
+            say(f"  and {len(unread) - SHOWN} more")
+    jump, exclude, unresolved = _jump(request)
+    if unresolved:
+        say(f"Note: {unresolved}.")
+    left_out = sorted(
+        address for address in exclude
+        if address in {host.address for host in hosts}
+        or any(inventory._is_swept(address, net) for net in networks)
+    )
+    if left_out:
+        say(f"Not probed and not written as a device: {', '.join(left_out)}, the jump host itself.")
 
     total = inventory.survey_total(networks, hosts, exclude)
     parts = []
@@ -241,6 +304,22 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
     origin = f"the jump host {jump.address}" if via_jump and jump else "this machine"
     say(f"Probing {total} address(es) on TCP/{SSH_PORT}, then TCP/{TELNET_PORT} where {SSH_PORT} is "
         f"silent, from {origin}: {' and '.join(parts)}.")
+
+    check_refused = ""
+    if request.check:
+        # Before the sweep, not after it: a sweep can take long, and nobody
+        # should come back to it to find a password prompt waiting.
+        try:
+            asked = credentials.ensure(
+                [ENV_USERNAME, ENV_PASSWORD, ENV_ENABLE],
+                interactive=terminal.interactive, ask=terminal.ask, ask_secret=terminal.ask_secret,
+            )
+        except credentials.CredentialsError as exc:
+            check_refused = str(exc)
+            say(f"  The login check (--check) will not run: {exc}. The testbed is still built.")
+        else:
+            if asked:
+                say(f"  Held for this run only, written nowhere: {', '.join(asked)}")
 
     session = None
     prober: Any = inventory.LocalProber(timeout=request.timeout, workers=request.workers)
@@ -289,6 +368,8 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
         found = inventory.survey(
             networks, hosts, prober=prober, progress=terminal.progress, exclude=exclude
         )
+    except ProbeError as exc:
+        raise InitRefused(f"the sweep stopped and no testbed was written: {exc}") from exc
     finally:
         if session is not None:
             _disconnect(session)
@@ -315,12 +396,14 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
     with testbedgen.one_backup_each():
         existed = output.is_file()
         try:
-            testbedgen.write(plan, output)
-        except (TestbedError, OSError) as exc:
+            if existed:
+                # The name it was actually kept under: an earlier backup is
+                # never written over, so it is not always <output>.bak.
+                result.backup = testbedgen.keep_backup(output, output.read_text(encoding="utf-8"))
+            testbedgen.write(plan, output, backup=False)
+        except (TestbedError, OSError, UnicodeError) as exc:
             raise InitRefused(f"the testbed could not be written: {exc}") from exc
         result.path = output
-        if existed:
-            result.backup = output.with_suffix(output.suffix + ".bak")
         guessed = sum(1 for host in plan.hosts if not host.os)
         say("")
         say(f"  Testbed:   {output} ({len(plan.hosts)} device(s)"
@@ -333,7 +416,7 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
                 f"{plan.default_os}, marked as a guess"
                 + ("" if request.check else "; `disconet-collector finalize` corrects it after a collection"))
         if request.check:
-            _check(request, terminal, plan, found, output, result)
+            _check(request, terminal, plan, found, output, result, check_refused)
     return result
 
 
@@ -346,14 +429,33 @@ def _disconnect(session: Any) -> None:
 
 def _check(
     request: InitRequest, terminal: Terminal, plan: EstatePlan, found: Survey,
-    output: Path, result: InitResult,
+    output: Path, result: InitResult, refused: str = "",
 ) -> None:
-    """`--check`: one login per device, in turn, and the testbed written again with what it proved."""
+    """`--check`: one login per device, in turn, and the testbed written again with what it proved.
+
+    The logins were asked for before the sweep (``refused`` is why they could
+    not be). Nothing is asked here unless the testbed refers to a variable
+    that could not be known then, and nothing at all where no device is to
+    be tried.
+    """
     from netstate import logincheck
     from netstate.collector import CollectionError
 
     say = terminal.say
     say("")
+    if refused:
+        say(f"  Login check not run: {refused}. The testbed is written.")
+        result.logins = logincheck.LoginReport(not_run=refused)
+        return
+    names = testbedgen.unique_names(plan.hosts, reserved=(plan.jump.name,) if plan.jump else ())
+    silent = [names[address] for address in found.listed_silent if address in names]
+    tried = len(plan.hosts) - len(silent)
+    if request.check_limit > 0:
+        tried = min(tried, request.check_limit)
+    if tried <= 0:
+        say("  Login check not run: no device answered the probe, so there is none to log in to.")
+        result.logins = logincheck.LoginReport(not_run="no device answered the probe")
+        return
     try:
         asked = credentials.ensure_for_testbed(
             output, interactive=terminal.interactive, ask=terminal.ask, ask_secret=terminal.ask_secret
@@ -364,11 +466,6 @@ def _check(
         return
     if asked:
         say(f"  Held for this run only, written nowhere: {', '.join(asked)}")
-    names = testbedgen.unique_names(plan.hosts, reserved=(plan.jump.name,) if plan.jump else ())
-    silent = [names[address] for address in found.listed_silent if address in names]
-    tried = len(plan.hosts) - len(silent)
-    if request.check_limit > 0:
-        tried = min(tried, request.check_limit)
     say(f"Login check: {tried} device(s), one at a time. Nothing is sent after the login."
         + (f" {len(silent)} that did not answer the probe are not tried." if silent else ""))
 

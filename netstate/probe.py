@@ -7,6 +7,7 @@ before a login.
 
 from __future__ import annotations
 
+import errno
 import socket
 
 SSH_PORT = 22
@@ -56,6 +57,19 @@ OPEN = "open"
 REFUSED = "refused"
 TIMED_OUT = "timed out"
 UNREACHABLE = "unreachable"
+# The connect failed for a reason that is this machine's and not the
+# address's: the second value returned is then what the system said.
+ERROR = "error"
+
+# What "no route" is, and nothing else is.
+_NO_ROUTE = frozenset({errno.ENETUNREACH, errno.EHOSTUNREACH})
+# This process has no file descriptor left to open a socket with. Every
+# probe after it would fail the same way, so it is not one address's answer.
+_OUT_OF_SOCKETS = frozenset({errno.EMFILE, errno.ENFILE})
+
+
+class ProbeError(RuntimeError):
+    """The sweep cannot go on from this machine, whatever address is asked."""
 
 
 def probe_outcome(
@@ -66,6 +80,12 @@ def probe_outcome(
     :func:`probe_address` answers yes or no. `init` builds a testbed from a
     sweep and reports what did not answer, and has to say which kind of no
     each one was. Sends nothing, like it.
+
+    Only "network unreachable" and "host unreachable" are UNREACHABLE. Any
+    other failure of the connect is ERROR, with the system's words in the
+    banner's place, so that it is never reported as a missing route; running
+    out of file descriptors raises :class:`ProbeError`, since it is true of
+    every address after it.
     """
     try:
         with socket.create_connection((address, port), timeout=timeout) as connection:
@@ -79,5 +99,25 @@ def probe_outcome(
         return REFUSED, ""
     except TimeoutError:
         return TIMED_OUT, ""
-    except OSError:
-        return UNREACHABLE, ""
+    except OSError as exc:
+        if exc.errno in _NO_ROUTE:
+            return UNREACHABLE, ""
+        if exc.errno in _OUT_OF_SOCKETS:
+            raise ProbeError(
+                f"this machine ran out of file descriptors while probing ({exc.strerror or exc}); "
+                f"run it again with fewer --sweep-workers"
+            ) from exc
+        return ERROR, str(exc.strerror or exc)
+
+
+def resolve_ipv4(name: str) -> list[str]:
+    """The IPv4 addresses a host name resolves to from this machine; none if it does not.
+
+    A lookup, not a connection: `init` asks it of a jump host given by name,
+    to leave that host's own address out of the sweep.
+    """
+    try:
+        found = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    return sorted({str(entry[4][0]) for entry in found})

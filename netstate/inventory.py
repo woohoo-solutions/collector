@@ -51,6 +51,7 @@ from netstate.collector import RedactingFilter
 from netstate.platforms import hint_from_banner, platform_for
 from netstate.probe import (
     DEFAULT_SWEEP_TIMEOUT,
+    ERROR,
     OPEN,
     REFUSED,
     SSH_PORT,
@@ -713,6 +714,11 @@ class AddressFile:
     path: str
     hosts: list[Host] = field(default_factory=list)
     networks: list[ipaddress.IPv4Network] = field(default_factory=list)
+    # The lines that name no device this can use, as (where, line, text, why):
+    # a hostname, an address no host can have, a prefix no subnet can have,
+    # an IPv6 address. Each is something the file meant to give, so each is
+    # kept to be said; none is dropped quietly.
+    unread: list[tuple[str, int, str, str]] = field(default_factory=list)
 
     @property
     def sweep_total(self) -> int:
@@ -738,19 +744,35 @@ def read_address_file(path: Path | str) -> AddressFile:
     :func:`_hosts_in`), so a sheet of ranges with their gateways is still one.
     """
     rows = _file_rows(path)
+    # A sheet has a header and may have a title above it; a plain list has
+    # neither, and its first line is as much a device as its last.
+    headed = Path(path).suffix.lower() in (".csv", ".tsv", ".xlsx")
     tables: dict[str, list[list[str]]] = {}
     for row, source, _ in rows:
         tables.setdefault(source, []).append(row)
     headers = {source: _header(table) for source, table in tables.items()}
     devices: list[tuple[list[str], str, int]] = []
     networks: list[str] = []
+    unread: list[tuple[str, int, str, str]] = []
+    begun: set[str] = set()
     for row, source, line in rows:
+        cells = _cells(row)
         network = _row_to_network(row)
-        if network is not None and not _hosts_in(_cells(row), headers[source]):
+        if network is not None and not _hosts_in(cells, headers[source]):
             networks.append(str(network))
+            begun.add(source)
             continue
+        if not _addresses_in(cells):
+            written = " ".join(cell for cell in cells if cell)
+            if any(_is_ipv6(cell) for cell in cells if cell):
+                unread.append((source, line, written, f"an IPv6 address; {IPV4_ONLY}"))
+                begun.add(source)
+            elif written and (source in begun or not headed):
+                unread.append((source, line, written, _why_unread(cells)))
+        else:
+            begun.add(source)
         devices.append((row, source, line))
-    found = AddressFile(path=str(path), hosts=dedupe(_rows_to_hosts(devices)))
+    found = AddressFile(path=str(path), hosts=dedupe(_rows_to_hosts(devices)), unread=unread)
     if networks:
         found.networks = parse_subnets(networks)
     if not found.hosts and not found.networks:
@@ -760,6 +782,18 @@ def read_address_file(path: Path | str) -> AddressFile:
         )
     log.info("%s read from %s", found.describe(), path)
     return found
+
+
+def _why_unread(cells: Sequence[str]) -> str:
+    """Why a line with something on it names no device: said in the line's own terms."""
+    for cell in cells:
+        if not cell:
+            continue
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", cell):
+            return "not an IPv4 address (an octet above 255)"
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}/\d+", cell):
+            return "not an IPv4 address or subnet (the prefix length or an octet is out of range)"
+    return "no IPv4 address on it; a hostname is not resolved, so give the device's address"
 
 
 def read_hosts(path: Path | str) -> list[Host]:
@@ -803,7 +837,9 @@ def parse_subnet(text: str) -> ipaddress.IPv4Network:
     return network
 
 
-def parse_subnets(text: str | Iterable[str]) -> list[ipaddress.IPv4Network]:
+def parse_subnets(
+    text: str | ipaddress.IPv4Network | Iterable[str | ipaddress.IPv4Network],
+) -> list[ipaddress.IPv4Network]:
     """Every subnet the engineer named, whatever their number and size.
 
     Accepts one string with commas or spaces between subnets, or several
@@ -812,25 +848,28 @@ def parse_subnets(text: str | Iterable[str]) -> list[ipaddress.IPv4Network]:
     Nothing is refused for its size: how many addresses will be asked is for
     the caller to say before it starts (:func:`sweep_count`).
     """
-    parts: list[str] = []
-    for item in ([text] if isinstance(text, str) else text):
-        parts.extend(piece for piece in re.split(r"[,\s]+", str(item or "")) if piece)
-    if not parts:
+    networks: set[ipaddress.IPv4Network] = set()
+    for item in ([text] if isinstance(text, (str, ipaddress.IPv4Network)) else text):
+        if isinstance(item, ipaddress.IPv4Network):
+            networks.add(item)
+            continue
+        networks.update(
+            parse_subnet(piece) for piece in re.split(r"[,\s]+", str(item or "")) if piece
+        )
+    if not networks:
         raise InventoryError("no subnet given. Write it as 192.0.2.0/24.")
-    networks = [parse_subnet(part) for part in parts]
     # A subnet inside another is dropped, not merged: merging two adjacent
     # /22s into a /21 would sweep the network and broadcast addresses between
-    # them, which are not hosts in either.
-    return sorted(
-        {
-            network
-            for network in networks
-            if not any(
-                network != other and network.subnet_of(other) for other in networks
-            )
-        },
-        key=lambda n: (int(n.network_address), n.prefixlen),
-    )
+    # them, which are not hosts in either. In address order, with the wider
+    # of two that start together first, a subnet is inside another exactly
+    # when it ends no later than the last one kept: one pass, where comparing
+    # every pair took a third of a minute for three thousand subnets.
+    kept: list[ipaddress.IPv4Network] = []
+    for network in sorted(networks, key=lambda n: (int(n.network_address), n.prefixlen)):
+        if kept and int(network.broadcast_address) <= int(kept[-1].broadcast_address):
+            continue
+        kept.append(network)
+    return kept
 
 
 def iter_sweep_addresses(network: ipaddress.IPv4Network) -> Iterator[str]:
@@ -861,7 +900,7 @@ def _networks(
         items: list[Any] = [network]
     else:
         items = list(network)
-    return parse_subnets([str(item) for item in items])
+    return parse_subnets(items)
 
 
 # What an SSH banner is worth. Cisco's own SSH implementations version
@@ -1203,7 +1242,7 @@ SILENT_KEPT = 10000
 # was never asked comes first: the address may have a listener on it, and
 # calling it silent on the word of the other port would be a guess. After
 # that a refusal on either port, which is a live host and the fact worth having.
-_SILENT_ORDER = (NOT_PROBED, REFUSED, UNREACHABLE, TIMED_OUT)
+_SILENT_ORDER = (NOT_PROBED, ERROR, REFUSED, UNREACHABLE, TIMED_OUT)
 
 
 @dataclass
@@ -1226,6 +1265,8 @@ class Survey:
     listed_silent: dict[str, str] = field(default_factory=dict)
     # A list that says one protocol where the device answered on the other.
     disagreements: list[str] = field(default_factory=list)
+    # What this machine said where the probe itself failed, by address.
+    errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def answered(self) -> int:
@@ -1310,6 +1351,8 @@ def survey(
                 protocol, port = "", SSH_PORT
             else:
                 state = silent(address, [s for s in (ssh_state, telnet_state) if s])
+                if state == ERROR and len(result.errors) < SILENT_KEPT:
+                    result.errors[address] = banner if ssh_state == ERROR else on_telnet[address][1]
                 if host is not None:
                     host.reachable = None if state == NOT_PROBED else False
                     host.port = 0

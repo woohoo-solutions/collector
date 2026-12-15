@@ -412,6 +412,214 @@ class TheSweepRunsFromTheJumpHostOrSaysItCannot(InADirectory):
         self.assertTrue(jump.sent[0].startswith("for a in 192.0.2.1 192.0.2.2; do (timeout 2 bash -c"))
 
 
+class OnlyNoRouteIsCalledNoRoute(InADirectory):
+    """A failed connect is "unreachable" for two error numbers and no other."""
+
+    def outcome(self, error: OSError):
+        from netstate import probe
+
+        with mock.patch.object(probe.socket, "create_connection", side_effect=error):
+            return probe.probe_outcome("192.0.2.1", 22, 0.1)
+
+    def test_the_error_numbers(self):
+        import errno
+
+        from netstate import probe
+
+        self.assertEqual(self.outcome(OSError(errno.ENETUNREACH, "Network is unreachable")), (probe.UNREACHABLE, ""))
+        self.assertEqual(self.outcome(OSError(errno.EHOSTUNREACH, "No route to host")), (probe.UNREACHABLE, ""))
+        self.assertEqual(self.outcome(ConnectionRefusedError(errno.ECONNREFUSED, "refused")), (probe.REFUSED, ""))
+        self.assertEqual(self.outcome(TimeoutError()), (probe.TIMED_OUT, ""))
+        self.assertEqual(self.outcome(OSError(errno.EACCES, "Permission denied")), (probe.ERROR, "Permission denied"))
+        with self.assertRaises(probe.ProbeError) as caught:
+            self.outcome(OSError(errno.EMFILE, "Too many open files"))
+        self.assertIn("Too many open files", str(caught.exception))
+        self.assertIn("--sweep-workers", str(caught.exception))
+
+    def test_running_out_of_sockets_stops_init_with_its_own_message_and_no_file(self):
+        from netstate import probe
+
+        def exhausted(address, port=22, timeout=0):
+            raise probe.ProbeError("this machine ran out of file descriptors while probing "
+                                   "(Too many open files); run it again with fewer --sweep-workers")
+
+        with mock.patch.object(inventory, "probe_outcome", exhausted), self.assertRaises(InitRefused) as caught:
+            run_init(self.request(subnets=["192.0.2.0/30"]), self.terminal())
+        self.assertIn("the sweep stopped and no testbed was written", str(caught.exception))
+        self.assertIn("fewer --sweep-workers", str(caught.exception))
+        self.assertFalse(self.output.exists())
+
+    def test_a_probe_that_failed_here_is_reported_as_that_and_not_as_no_route(self):
+        table = {("192.0.2.1", 22): OPEN, ("192.0.2.2", 22): (inventory.ERROR, "Permission denied"),
+                 ("192.0.2.2", 23): (inventory.ERROR, "Permission denied")}
+        with mock.patch.object(inventory, "probe_outcome", answers(table)):
+            result = run_init(self.request(subnets=["192.0.2.0/30"]), self.terminal())
+        printed = self.printed()
+        self.assertIn("Failed:    1 (the probe itself failed on this machine", printed)
+        self.assertIn("192.0.2.2: Permission denied", printed)
+        self.assertNotIn("No route", printed)
+        self.assertFalse(result.complete)
+
+
+class TheJumpHostIsNeverADevice(InADirectory):
+    def build(self, jump_address: str, resolves_to, **kwargs):
+        table = {("192.0.2.1", 22): OPEN, ("192.0.2.2", 22): OPEN}
+        looked_up: list[str] = []
+
+        def resolve(name):
+            looked_up.append(name)
+            return list(resolves_to)
+
+        with mock.patch.object(inventory, "probe_outcome", answers(table)) as probe, \
+                mock.patch.object(builder, "resolve_ipv4", resolve):
+            result = run_init(
+                self.request(subnets=["192.0.2.0/30"], jump_address=jump_address,
+                             sweep_from=builder.SWEEP_FROM_LOCAL, **kwargs),
+                self.terminal(),
+            )
+        return result, probe.asked, looked_up
+
+    def test_a_jump_host_given_by_name_is_resolved_once_and_left_out(self):
+        # By name it was swept, answered on 22 like any device, and was
+        # written as a device reached through itself.
+        _result, asked, looked_up = self.build("jump.example.net", ["192.0.2.1"])
+        self.assertEqual(looked_up, ["jump.example.net"])
+        self.assertNotIn(("192.0.2.1", 22), asked)
+        devices = self.devices()
+        self.assertEqual(sorted(devices), ["dev_192_0_2_2", "jump-host"])
+        self.assertEqual(devices["jump-host"]["connections"]["cli"]["ip"], "jump.example.net")
+        self.assertIn("Not probed and not written as a device: 192.0.2.1, the jump host itself", self.printed())
+        self.assertIn("Probing 1 address(es)", self.printed())
+
+    def test_a_listed_address_that_is_the_jump_host_is_left_out_too(self):
+        hosts = self.write("hosts.txt", "192.0.2.1 jumpbox\n192.0.2.2 edge-2\n")
+        table = {("192.0.2.1", 22): OPEN, ("192.0.2.2", 22): OPEN}
+        with mock.patch.object(inventory, "probe_outcome", answers(table)):
+            run_init(self.request(addresses_file=hosts, jump_address="192.0.2.1",
+                                  sweep_from=builder.SWEEP_FROM_LOCAL), self.terminal())
+        self.assertEqual(sorted(self.devices()), ["edge-2", "jump-host"])
+
+    def test_a_name_that_does_not_resolve_is_said(self):
+        _result, asked, _looked_up = self.build("jump.example.net", [])
+        self.assertIn("the jump host's name jump.example.net does not resolve from this machine", self.printed())
+        self.assertIn("cannot be left out of the sweep", self.printed())
+        self.assertIn(("192.0.2.1", 22), asked)
+
+    def test_with_check_no_login_is_sent_to_the_jump_host_as_a_device(self):
+        import sys
+        import types
+
+        from netstate import collector as engine
+
+        connects: list[str] = []
+
+        def loader(path):
+            names = list(yaml.safe_load(Path(path).read_text())["devices"])
+
+            def device(name):
+                return SimpleNamespace(
+                    name=name, connections={"cli": {"ip": name}}, custom={},
+                    connect=lambda **kwargs: connects.append(name), disconnect=lambda: None,
+                )
+            return SimpleNamespace(devices={name: device(name) for name in names})
+
+        genie = types.ModuleType("genie")
+        genie_testbed = types.ModuleType("genie.testbed")
+        genie_testbed.load = loader
+        environment = {"DISCONET_USERNAME": "ops", "DISCONET_PASSWORD": "x", "DISCONET_ENABLE_PASSWORD": "x",
+                       "DISCONET_JUMP_USERNAME": "j", "DISCONET_JUMP_PASSWORD": "x"}
+        with mock.patch.dict(sys.modules, {"genie": genie, "genie.testbed": genie_testbed}), \
+                mock.patch.dict(os.environ, environment), \
+                mock.patch.object(engine, "login_dialog", new=lambda prompts: None):
+            self.build("jump.example.net", ["192.0.2.1"], check=True)
+        self.assertEqual(connects, ["dev_192_0_2_2"])
+
+
+class TheLoginsAreAskedForBeforeTheSweep(InADirectory):
+    def build(self, table, environment, interactive=True, **kwargs):
+        order: list[str] = []
+        probe = answers(table)
+
+        def probing(address, port=22, timeout=0):
+            order.append("probe")
+            return probe(address, port, timeout)
+
+        def ask(prompt):
+            order.append(f"ask {prompt.split()[0].rstrip(':')}")
+            return "typed"
+
+        check = mock.Mock(side_effect=AssertionError("a login was tried"))
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(inventory, "probe_outcome", probing), \
+                mock.patch.object(logincheck, "check_logins", check):
+            for name in ("DISCONET_USERNAME", "DISCONET_PASSWORD", "DISCONET_ENABLE_PASSWORD"):
+                if name not in environment:
+                    os.environ.pop(name, None)
+            result = run_init(self.request(check=True, **kwargs),
+                              self.terminal(interactive=interactive, ask=ask, ask_secret=ask))
+        return result, order
+
+    def test_the_prompts_come_before_the_first_probe(self):
+        hosts = self.write("hosts.txt", "192.0.2.9\n")
+        _result, order = self.build({}, {"DISCONET_USERNAME": "ops"}, addresses_file=hosts)
+        self.assertEqual(order[:2], ["ask DISCONET_PASSWORD", "ask DISCONET_ENABLE_PASSWORD"])
+        self.assertTrue(all(step == "probe" for step in order[2:]))
+
+    def test_with_no_device_to_try_nothing_more_is_asked_and_that_is_said(self):
+        hosts = self.write("hosts.txt", "192.0.2.9\n")
+        environment = {"DISCONET_USERNAME": "ops", "DISCONET_PASSWORD": "x", "DISCONET_ENABLE_PASSWORD": "x"}
+        result, order = self.build({}, environment, addresses_file=hosts)
+        self.assertFalse(any(step.startswith("ask") for step in order))
+        self.assertIn("Login check not run: no device answered the probe", self.printed())
+        self.assertEqual(result.logins.not_run, "no device answered the probe")
+        self.assertTrue(self.output.is_file())
+
+    def test_without_a_terminal_the_missing_logins_are_named_before_the_sweep_and_the_testbed_is_still_built(self):
+        _result, order = self.build({("192.0.2.1", 22): OPEN}, {}, interactive=False, subnets=["192.0.2.0/30"])
+        self.assertFalse(any(step.startswith("ask") for step in order))
+        said = self.printed()
+        self.assertLess(said.index("The login check (--check) will not run"), said.index("Answered:"))
+        self.assertIn("DISCONET_USERNAME, DISCONET_PASSWORD, DISCONET_ENABLE_PASSWORD are not set", said)
+        self.assertTrue(self.output.is_file())
+
+
+class ManySubnetsAreFoldedInOnePass(unittest.TestCase):
+    def test_three_thousand_subnets_are_parsed_at_once(self):
+        import time
+
+        named = [f"240.{a}.{b}.0/28" for a in range(12) for b in range(250)]
+        started = time.monotonic()
+        found = inventory.parse_subnets(named)
+        self.assertEqual(len(found), 3000)
+        # Comparing every pair took about twenty seconds; one pass takes a
+        # few hundredths. The bound is loose so a slow machine still passes.
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_what_is_inside_another_is_still_folded_whatever_the_order(self):
+        found = inventory.parse_subnets(
+            "192.0.2.128/25 198.51.100.0/24 192.0.2.0/24 198.51.100.64/26 192.0.2.0/24 203.0.113.8/30 203.0.113.0/28"
+        )
+        self.assertEqual([str(n) for n in found], ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/28"])
+        self.assertEqual(inventory.parse_subnets(found), found)   # networks pass through as they are
+
+    def test_init_does_not_parse_the_subnets_again_and_again(self):
+        calls: list[int] = []
+        real = inventory.parse_subnet
+
+        def counting(text):
+            calls.append(1)
+            return real(text)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(inventory, "parse_subnet", counting), \
+                mock.patch.object(inventory, "probe_outcome", answers({("192.0.2.1", 22): OPEN})):
+            listed = Path(directory) / "ranges.txt"
+            listed.write_text("192.0.2.0/30\n198.51.100.0/30\n", encoding="utf-8")
+            run_init(InitRequest(addresses_file=str(listed), output=str(Path(directory) / "t.yaml")),
+                     Terminal(say=lambda text: None))
+        self.assertEqual(len(calls), 2)   # each subnet's text, once
+
+
 class TheCommandLineAsksOnlyForWhatIsMissing(InADirectory):
     def run_cli(self, argv, tty=False, typed=(), table=None):
         typed = list(typed)
@@ -490,12 +698,74 @@ class TheCommandLineAsksOnlyForWhatIsMissing(InADirectory):
         status, printed, asked = self.run_cli(argv)
         self.assertEqual((status, asked), (2, []))
         self.assertIn("is already there. Pass --force", printed)
-        status, _printed, asked = self.run_cli(argv, tty=True, typed=[""])
-        self.assertEqual(status, 2)   # Enter is no
+        # With the inputs given as flags a terminal changes nothing: the
+        # same one-line refusal, and no question.
+        status, printed, asked = self.run_cli(argv, tty=True)
+        self.assertEqual((status, asked), (2, []))
+        self.assertIn("is already there. Pass --force", printed)
         self.assertEqual(self.output.read_text(), "# by hand\n")
         status, _printed, asked = self.run_cli([*argv, "--force"], tty=True)
         self.assertEqual((status, asked), (0, []))
         self.assertEqual(Path(f"{self.output}.bak").read_text(), "# by hand\n")
+
+    def test_the_replace_question_is_asked_only_where_questions_already_are(self):
+        self.output.write_text("# by hand\n", encoding="utf-8")
+        with contextlib.chdir(self.directory):
+            status, _printed, asked = self.run_cli(["init"], tty=True, typed=["192.0.2.0/30", "", ""])
+            self.assertEqual(status, 2)   # Enter is no
+            self.assertIn("is already there. Replace it", asked[-1])
+            self.assertEqual(self.output.read_text(), "# by hand\n")
+            status, _printed, _asked = self.run_cli(["init"], tty=True, typed=["192.0.2.0/30", "", "y"])
+        self.assertEqual(status, 0)
+        self.assertEqual(Path(f"{self.output}.bak").read_text(), "# by hand\n")
+
+    def test_a_second_force_keeps_the_operator_s_file_and_names_the_backup_it_wrote(self):
+        self.output.write_text("# by hand\n", encoding="utf-8")
+        argv = ["init", "--subnet", "192.0.2.0/30", "--output", str(self.output), "--force"]
+        _status, printed, _asked = self.run_cli(argv)
+        self.assertIn(f"is kept as {self.output}.bak)", printed)
+        first = self.output.read_text()
+        _status, printed, _asked = self.run_cli(argv, table={("192.0.2.2", 22): OPEN})
+        self.assertEqual(Path(f"{self.output}.bak").read_text(), "# by hand\n")
+        self.assertEqual(Path(f"{self.output}.bak.1").read_text(), first)
+        self.assertIn(f"is kept as {self.output}.bak.1)", printed)
+
+    def test_a_line_that_names_no_device_is_said_with_its_number_and_the_exit_is_not_zero(self):
+        hosts = self.write(
+            "hosts.txt",
+            "192.0.2.1 edge-1\n"        # 1
+            "core-9\n"                  # 2: a hostname alone
+            "192.0.2.300 bad-octet\n"   # 3
+            "# a comment\n"             # 4
+            "192.0.2.0/33\n"            # 5
+            "2001:db8::7 v6\n",         # 6
+        )
+        status, printed, _asked = self.run_cli(["init", "--addresses", hosts, "--output", str(self.output)])
+        self.assertEqual(status, 1)
+        self.assertIn("Not read: 4 line(s)", printed)
+        self.assertIn(f"{hosts}, line 2: 'core-9'", printed)
+        self.assertIn("a hostname is not resolved", printed)
+        self.assertIn(f"{hosts}, line 3: '192.0.2.300 bad-octet' — not an IPv4 address (an octet above 255)", printed)
+        self.assertIn(f"{hosts}, line 5: '192.0.2.0/33'", printed)
+        self.assertIn("the prefix length or an octet is out of range", printed)
+        self.assertIn(f"{hosts}, line 6: '2001:db8::7 v6' — an IPv6 address", printed)
+        self.assertEqual(list(self.devices()), ["edge-1"])
+
+    def test_a_sheet_s_header_and_title_are_not_unread_lines_but_a_row_below_them_is(self):
+        sheet = self.write("hosts.csv", "Management list\nHostname,Mgmt IP\nedge-1,192.0.2.1\ncore-9,tbd\n")
+        found = inventory.read_address_file(sheet)
+        self.assertEqual([(line, text) for _where, line, text, _why in found.unread], [(4, "core-9 tbd")])
+
+    def test_a_timeout_or_worker_count_that_cannot_be_is_an_argument_error(self):
+        for bad in (["--probe-timeout", "0"], ["--probe-timeout", "-1"], ["--probe-timeout", "soon"],
+                    ["--sweep-workers", "0"], ["--sweep-workers", "-4"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                cli.main(["init", "--subnet", "192.0.2.0/30", "--output", str(self.output), *bad])
+            self.assertEqual(stopped.exception.code, 2, bad)
+            self.assertIn(bad[0], err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+        self.assertFalse(self.output.exists())
 
     def test_a_silent_listed_address_makes_the_exit_status_one(self):
         hosts = self.write("hosts.txt", "192.0.2.1\n192.0.2.9\n")

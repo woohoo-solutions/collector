@@ -1554,13 +1554,28 @@ class OneCommandKeepsOneBackup(unittest.TestCase):
         self.assertNotEqual(path.read_text(encoding="utf-8"), first)
         self.assertEqual(report.backup.read_text(encoding="utf-8"), "# by hand\n")
 
-    def test_outside_a_command_each_write_keeps_the_file_it_replaced(self):
+    def test_outside_a_command_each_write_keeps_the_file_it_replaced_and_no_backup_is_written_over(self):
+        # DiscoNet had one .bak: the second write replaced the only copy of
+        # the operator's own file with the first write's output.
         path = Path(tempfile.mkdtemp()) / "testbed.yaml"
         path.write_text("# by hand\n", encoding="utf-8")
         write(simple_plan(), path)
         first = path.read_text(encoding="utf-8")
         write(simple_plan(name="lab2"), path)
-        self.assertEqual(path.with_suffix(".yaml.bak").read_text(encoding="utf-8"), first)
+        second = path.read_text(encoding="utf-8")
+        write(simple_plan(name="lab3"), path)
+        self.assertEqual(path.with_suffix(".yaml.bak").read_text(encoding="utf-8"), "# by hand\n")
+        self.assertEqual(Path(f"{path}.bak.1").read_text(encoding="utf-8"), first)
+        self.assertEqual(Path(f"{path}.bak.2").read_text(encoding="utf-8"), second)
+
+    def test_a_backup_that_already_holds_the_file_is_the_backup(self):
+        path = Path(tempfile.mkdtemp()) / "testbed.yaml"
+        path.write_text("# by hand\n", encoding="utf-8")
+        self.assertEqual(testbedgen.keep_backup(path, "# by hand\n").name, "testbed.yaml.bak")
+        self.assertEqual(testbedgen.keep_backup(path, "# by hand\n").name, "testbed.yaml.bak")
+        self.assertEqual(testbedgen.keep_backup(path, "# changed\n").name, "testbed.yaml.bak.1")
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()),
+                         ["testbed.yaml", "testbed.yaml.bak", "testbed.yaml.bak.1"])
 
 
 class ADeviceLineWithAnAnchorIsADevice(unittest.TestCase):

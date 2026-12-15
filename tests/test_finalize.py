@@ -123,7 +123,7 @@ class FromARunOnDisk(unittest.TestCase):
         newer = self.run_on_disk("20260812T090000Z", TUESDAY)
         status, printed = self.finalize("--base-dir", str(self.base))
         self.assertEqual(status, 0)
-        self.assertIn(f"Finalizing {self.testbed} from {newer}", printed)
+        self.assertIn(f"Finalizing {self.testbed}\n  Run 1 of 1: {newer}", printed)
         self.assertIn("pe-north-1", self.devices())
 
     def test_a_dry_run_says_what_would_change_and_writes_nothing(self):
@@ -157,6 +157,132 @@ class FromARunOnDisk(unittest.TestCase):
         status, printed = self.finalize("--snapshot", str(root), "--testbed", str(self.directory / "gone.yaml"))
         self.assertEqual(status, 2)
         self.assertIn("is not there", printed)
+
+    def test_a_later_run_of_a_few_devices_does_not_hide_what_the_whole_run_proved(self):
+        # `collect --devices dev_192_0_2_14` after the whole run: read alone,
+        # it left the rename, the os and the ssh options of the rest unapplied.
+        whole = self.run_on_disk("20260811T180000Z", MONDAY)
+        later = write_snapshot(
+            self.base / "20260812T090000Z",
+            {"dev_192_0_2_14": {"show version": "parsed", "show running-config": "raw"}},
+            TUESDAY, testbed=str(self.testbed),
+            devices_not_requested=["dev_192_0_2_11", "dev_192_0_2_12", "dev_192_0_2_13"],
+        )
+        manifest = json.loads((later / "manifest.json").read_text())
+        manifest["devices"]["dev_192_0_2_14"].update(os="iosxe")
+        (later / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        status, printed = self.finalize("--base-dir", str(self.base))
+        self.assertEqual(status, 0)
+        self.assertIn(f"Run 1 of 2: {whole}", printed)
+        self.assertIn(f"Run 2 of 2: {later}", printed)
+        devices = self.devices()
+        self.assertEqual(devices["pe-north-1"]["os"], "iosxr")                  # from the whole run
+        self.assertEqual(devices["dev_192_0_2_12"]["connections"]["cli"]["ssh_options"], LEGACY)
+        self.assertIn("dev_192_0_2_14", devices)                                # the later run reached it
+        self.assertNotIn("NOT REACHED", self.testbed.read_text())
+        self.assertEqual([path.name for path in testbedgen.runs_to_finalize(self.base)],
+                         ["20260811T180000Z", "20260812T090000Z"])
+
+    def test_a_named_snapshot_is_the_only_run_read_and_a_partial_recollect_is_never_picked(self):
+        whole = self.run_on_disk("20260811T180000Z", MONDAY)
+        write_snapshot(self.base / "20260812T090000Z", {"dev_192_0_2_11": {"show version": "parsed"}},
+                       TUESDAY, testbed=str(self.testbed), partial=True)
+        self.assertEqual(testbedgen.runs_to_finalize(self.base), [whole])
+        _status, printed = self.finalize("--snapshot", str(whole))
+        self.assertIn(f"Run 1 of 1: {whole}", printed)
+
+    def test_a_second_finalize_never_writes_over_the_first_backup(self):
+        self.run_on_disk("20260811T180000Z", MONDAY)
+        _status, printed = self.finalize("--base-dir", str(self.base))
+        after_first = self.testbed.read_text(encoding="utf-8")
+        self.assertIn(f"kept as {self.testbed}.bak", printed)
+        self.run_on_disk("20260812T090000Z", TUESDAY, double_enable=True)   # proves something new
+        _status, printed = self.finalize("--base-dir", str(self.base))
+        self.assertEqual(Path(f"{self.testbed}.bak").read_text(encoding="utf-8"), self.before)
+        self.assertEqual(Path(f"{self.testbed}.bak.1").read_text(encoding="utf-8"), after_first)
+        self.assertIn(f"kept as {self.testbed}.bak.1", printed)
+
+    def test_a_run_that_only_confirms_a_guess_says_it_wrote_the_file(self):
+        # The file was rewritten and backed up, and the command said
+        # "nothing was written".
+        plan = EstatePlan(name="lab", hosts=[Host("192.0.2.21")], default_os="iosxr")
+        testbedgen.write(plan, self.testbed, backup=False)
+        before = self.testbed.read_text(encoding="utf-8")
+        self.assertIn("# guessed —", before)
+        write_snapshot(self.base / "20260811T180000Z", {"dev_192_0_2_21": {"show version": "parsed"}},
+                       MONDAY, testbed=str(self.testbed))
+        status, printed = self.finalize("--base-dir", str(self.base))
+        self.assertEqual(status, 0)
+        self.assertNotIn("# guessed —", self.testbed.read_text(encoding="utf-8"))
+        self.assertIn("os         dev_192_0_2_21: the guess was right; its marker is removed", printed)
+        self.assertIn(f"written to {self.testbed}", printed)
+        self.assertIn(f"kept as {self.testbed}.bak", printed)
+        self.assertNotIn("nothing was written", printed)
+        self.assertEqual(Path(f"{self.testbed}.bak").read_text(encoding="utf-8"), before)
+        # And once it is confirmed, a second finalize does write nothing, and says that.
+        _status, printed = self.finalize("--base-dir", str(self.base))
+        self.assertIn("nothing was written", printed)
+        self.assertFalse(Path(f"{self.testbed}.bak.1").exists())
+
+    def test_a_directory_that_is_no_run_is_refused_in_this_command_s_words(self):
+        empty = self.directory / "not-a-run"
+        empty.mkdir()
+        status, printed = self.finalize("--snapshot", str(empty), "--testbed", str(self.testbed))
+        self.assertEqual(status, 2)
+        self.assertIn("is not a collect run (it has no manifest.json)", printed)
+        self.assertIn("`disconet-collector collect`", printed)
+        self.assertNotIn("DiscoNet", printed)
+        self.assertNotIn("`disconet collect`", printed)
+
+    def test_the_engine_s_own_refusal_is_reworded_too(self):
+        from unittest import mock
+
+        from netstate import collector
+
+        root = self.run_on_disk()
+        refusal = collector.CollectionError(
+            f"{root} is not a DiscoNet snapshot (no manifest.json). Point --snapshot at a directory "
+            f"created by `disconet collect`. `disconet db list --db PATH` shows the runs a database holds."
+        )
+        with mock.patch.object(collector.Snapshot, "load", side_effect=refusal):
+            status, printed = self.finalize("--snapshot", str(root), "--testbed", str(self.testbed))
+        self.assertEqual(status, 2)
+        self.assertIn("`disconet-collector collect`", printed)
+        self.assertNotIn("DiscoNet", printed)
+        self.assertNotIn("`disconet ", printed)
+
+    def test_the_note_that_a_listed_device_was_silent_goes_once_it_has_answered(self):
+        plan = EstatePlan(name="lab", hosts=[
+            Host("192.0.2.31", os="iosxe",
+                 note="listed; did not answer on TCP/22 or TCP/23 from this machine when this file was written (timed out)"),
+            Host("192.0.2.32", os="iosxe"),
+        ])
+        testbedgen.write(plan, self.testbed, backup=False)
+        text = self.testbed.read_text(encoding="utf-8")
+        # Inside its own block, straight under the name: after the last key
+        # it was read as the heading of the device below.
+        lines = text.splitlines()
+        self.assertTrue(lines[lines.index("  dev_192_0_2_31:") + 1].startswith("    # listed; did not answer"))
+        _preamble, blocks, _trailer = testbedgen._split_blocks(text)
+        by_name = {name: block for name, block, _disabled in blocks}
+        self.assertTrue(any("listed; did not answer" in line for line in by_name["dev_192_0_2_31"]))
+        self.assertFalse(any("listed; did not answer" in line for line in by_name["dev_192_0_2_32"]))
+        write_snapshot(self.base / "20260811T180000Z",
+                       {"dev_192_0_2_31": {"show version": "parsed"}, "dev_192_0_2_32": {"show version": "parsed"}},
+                       MONDAY, testbed=str(self.testbed))
+        manifest = json.loads((self.base / "20260811T180000Z" / "manifest.json").read_text())
+        for entry in manifest["devices"].values():
+            entry["os"] = "iosxe"
+        (self.base / "20260811T180000Z" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.finalize("--base-dir", str(self.base))
+        self.assertNotIn("listed; did not answer", self.testbed.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(self.devices()), ["dev_192_0_2_31", "dev_192_0_2_32"])
+
+    def test_a_name_yaml_would_read_as_a_number_is_quoted(self):
+        for name in ("2026", "true", "1e3", "~"):
+            text = testbedgen.render(EstatePlan(name=name, hosts=[Host("192.0.2.41", os="iosxe")]))
+            self.assertEqual(yaml.safe_load(text)["testbed"]["name"], name, name)
+        self.assertIn("  name: lab\n", testbedgen.render(EstatePlan(name="lab", hosts=[Host("192.0.2.41")])))
 
     def test_it_is_a_function_for_whatever_runs_the_collection(self):
         root = self.run_on_disk()

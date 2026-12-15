@@ -194,6 +194,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {value!r}")
+    return seconds
+
+
+def _at_least_one(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number, 1 or more, not {value!r}")
+    return number
+
+
 def _add_testbed_commands(sub: Any) -> None:
     """`init` and `finalize`: the testbed written for you, and corrected from a run."""
     from netstate.builder import DEFAULT_OUTPUT, SWEEP_FROM_JUMP, SWEEP_FROM_LOCAL
@@ -220,7 +240,8 @@ def _add_testbed_commands(sub: Any) -> None:
     init.add_argument("--output", default=None, metavar="PATH",
                       help=f"the testbed to write (default: {DEFAULT_OUTPUT})")
     init.add_argument("--force", action="store_true",
-                      help="replace --output if it is there; the old file is kept as <output>.bak")
+                      help="replace --output if it is there; the old file is kept beside it as "
+                           "<output>.bak, or .bak.1, .bak.2 where a backup is already there")
     init.add_argument("--name", default="", metavar="NAME",
                       help="the testbed's name (default: the output file's name)")
     init.add_argument("--jump-host", default="", metavar="ADDRESS",
@@ -233,9 +254,9 @@ def _add_testbed_commands(sub: Any) -> None:
     init.add_argument("--sweep-from", choices=[SWEEP_FROM_JUMP, SWEEP_FROM_LOCAL], default=SWEEP_FROM_JUMP,
                       help="with --jump-host, where the probes are sent from (default: jump). A jump "
                            "host that cannot run the sweep stops the command; it never becomes local by itself")
-    init.add_argument("--sweep-workers", type=int, default=DEFAULT_SWEEP_WORKERS, metavar="N",
+    init.add_argument("--sweep-workers", type=_at_least_one, default=DEFAULT_SWEEP_WORKERS, metavar="N",
                       help=f"addresses probed at once from this machine (default: {DEFAULT_SWEEP_WORKERS})")
-    init.add_argument("--probe-timeout", type=float, default=DEFAULT_SWEEP_TIMEOUT, metavar="SEC",
+    init.add_argument("--probe-timeout", type=_seconds, default=DEFAULT_SWEEP_TIMEOUT, metavar="SEC",
                       help=f"seconds one TCP connect may take (default: {DEFAULT_SWEEP_TIMEOUT})")
     init.add_argument("--default-os", choices=list(platform_keys()), default=DEFAULT_OS,
                       help=f"os written where the banner names none, marked as a guess (default: {DEFAULT_OS})")
@@ -258,15 +279,18 @@ def _add_testbed_commands(sub: Any) -> None:
             "Read a collect run and correct the testbed from it: os as the device proved it, the "
             "hostname and platform it gave, the protocol and ssh options the login needed, "
             "double_enable where the run used it. A device that was not reached is commented out "
-            "with the reason, never deleted. The previous file is kept as <testbed>.bak."
+            "with the reason, never deleted. Without --snapshot it reads the newest run of the whole "
+            "testbed and every run after it, so a later run of a few devices hides nothing. The "
+            "previous file is kept as <testbed>.bak, and an existing backup is never overwritten."
         ),
     )
     finalize.add_argument("--testbed", default=None, metavar="PATH",
                           help="the testbed to correct (default: the one the run's manifest names)")
     finalize.add_argument("--snapshot", default=None, metavar="DIR",
-                          help="the collect run to read (default: the newest under --base-dir)")
+                          help="the one collect run to read (default: the newest whole run under "
+                               "--base-dir and every run after it)")
     finalize.add_argument("--base-dir", default=DEFAULT_BASE_DIR, metavar="DIR",
-                          help=f"where to look for the newest run (default: {DEFAULT_BASE_DIR})")
+                          help=f"where to look for the runs (default: {DEFAULT_BASE_DIR})")
     finalize.add_argument("--dry-run", action="store_true",
                           help="show what would change and write nothing")
     finalize.set_defaults(func=cmd_finalize)
@@ -290,7 +314,8 @@ def _yes(prompt: str) -> bool:
 def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
     """The flags as a request, with what they left out asked for at a terminal.
 
-    With --subnet or --addresses given, nothing is asked. Without either, a
+    With --subnet or --addresses given, nothing is asked, not even whether to
+    replace a file that is there: that is --force. Without either, a
     terminal is asked for the one thing that has no default, and offered the
     rest behind a single question whose default is no; no terminal, and the
     missing flag is named.
@@ -331,10 +356,12 @@ def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
             if request.jump_address and not request.jump_user:
                 request.jump_user = _ask("Jump host user (Enter: read DISCONET_JUMP_USERNAME): ")
             request.check = request.check or _yes("Log in to each device once to check the login and os? (y/N) ")
-    if interactive and not request.replace and Path(request.output).exists():
-        # Asked only where the answer would otherwise be a refusal.
-        request.replace = _yes(f"{request.output} is already there. Replace it, keeping it as "
-                               f"{request.output}.bak? (y/N) ")
+        if not request.replace and Path(request.output).exists():
+            # Only here, where questions are already being asked. With the
+            # inputs given as flags an existing file is a refusal naming
+            # --force, at a terminal as anywhere else.
+            request.replace = _yes(f"{request.output} is already there. Replace it, keeping a backup "
+                                   f"beside it? (y/N) ")
     return request
 
 
@@ -381,17 +408,22 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         return 2
     report = done.report
     _out()
-    _out(f"Finalizing {done.testbed} from {done.snapshot}")
+    _out(f"Finalizing {done.testbed}")
+    for number, root in enumerate(done.snapshots, 1):
+        _out(f"  Run {number} of {len(done.snapshots)}: {root}"
+             + (", the newest word on the devices it holds" if number > 1 else ""))
     for line in testbedgen.report_lines(report):
         _out(f"  {line}")
     _out()
-    if not report.changed:
-        _out(f"  {done.testbed} already says everything the run proved; nothing was written.")
+    # By what was done to the file, not by what was counted: the two are
+    # kept apart so that neither can be said of the other.
+    if report.written:
+        _out(f"  {report.changed} change(s) written to {done.testbed}"
+             + (f"; the file as it was is kept as {report.backup}" if report.backup else ""))
     elif args.dry_run:
         _out(f"  {report.changed} change(s) found; nothing was written (--dry-run).")
     else:
-        _out(f"  {report.changed} change(s) written to {done.testbed}"
-             + (f"; the file as it was is kept as {report.backup}" if report.backup else ""))
+        _out(f"  {done.testbed} already says everything the run(s) proved; nothing was written.")
     if report.os_corrected and len(report.collected_as_corrected) < len(report.os_corrected):
         _out("  Next: disconet-collector collect --testbed "
              f"{done.testbed}, for the device(s) whose os was corrected")

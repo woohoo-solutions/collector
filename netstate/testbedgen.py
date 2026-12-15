@@ -76,6 +76,9 @@ log.addFilter(RedactingFilter())
 
 # How the command line that writes and corrects these files is called, in the
 # comments it leaves in them.
+# How `init` opens the note on a device a list named and no port answered
+# for; finalize drops the note once a run has collected the device.
+SILENT_NOTE = "listed; "
 INIT = "disconet-collector init"
 FINALIZE = "disconet-collector finalize"
 COLLECT = "disconet-collector collect"
@@ -345,7 +348,7 @@ HEADER = """\
 
 TESTBED_BLOCK = """
 testbed:
-  name: {name}
+  name: {scalar_name}
   credentials:
     default:
       username: "%ENV{{{env_username}}}"
@@ -424,6 +427,19 @@ def _quote(text: str) -> str:
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _scalar(text: str) -> str:
+    """A name as YAML will read it back as text: quoted where it would not.
+
+    `2026`, `true`, `1e3` and `~` are a number, a boolean and a null to YAML,
+    and the testbed loader refuses a name that is not a string.
+    """
+    try:
+        plain = yaml.safe_load(text) == text
+    except yaml.YAMLError:
+        plain = False
+    return text if plain else _quote(text)
+
+
 def render_device(
     plan: EstatePlan, host: Host, name: str, indent: str = "  "
 ) -> list[str]:
@@ -490,7 +506,10 @@ def render_device(
     if plan.wants_legacy_ssh(host):
         lines.append(f"{indent}      ssh_options: *legacy_ssh")
     if host.note and host.note != "legacy_ssh":
-        lines.append(f"{indent}      # {host.note}")
+        # Under the name, not after the last key: a comment that ends a
+        # block is read as the heading of the next device, and travelled
+        # with that one when either was edited.
+        lines.insert(1, f"{indent}  # {host.note}")
     return lines
 
 
@@ -513,7 +532,7 @@ def render(plan: EstatePlan) -> str:
             os_keys=" or ".join(f"`{key}`" for key in platform_keys()),
         ).rstrip(),
         TESTBED_BLOCK.format(
-            name=plan.name,
+            scalar_name=_scalar(plan.name),
             env_username=ENV_USERNAME,
             env_password=ENV_PASSWORD,
             env_enable=ENV_ENABLE,
@@ -651,9 +670,10 @@ def append_crawled(path: Path | str, entries: Sequence[dict[str, Any]], backup: 
     return added
 
 
-# The backups written since one_backup_each was entered, by resolved path;
-# None outside it, where every write keeps its own.
-_BACKED_UP: set[Path] | None = None
+# The backups written since one_backup_each was entered: the backup kept for
+# each testbed, by the testbed's resolved path. None outside it, where every
+# write keeps its own.
+_BACKED_UP: dict[Path, Path] | None = None
 
 
 @contextmanager
@@ -673,7 +693,7 @@ def one_backup_each() -> Iterator[None]:
         yield
         return
     outer = _BACKED_UP
-    _BACKED_UP = set()
+    _BACKED_UP = {}
     try:
         yield
     finally:
@@ -681,27 +701,45 @@ def one_backup_each() -> Iterator[None]:
 
 
 def keep_backup(path: Path | str, text: str) -> Path:
-    """Keep ``text``, the file about to be replaced, as ``path``.bak. Returns the .bak.
+    """Keep ``text``, the file about to be replaced, beside it. Returns the backup written.
+
+    The backup is ``path``.bak, and a backup that is already there is never
+    written over: the first one is the operator's own file, and a second
+    `init --force` or `finalize` that replaced it would leave no copy of it
+    anywhere. The next goes to ``path``.bak.1, then .bak.2, and so on; a
+    backup that already holds exactly this text is the backup, and nothing
+    is written. The caller prints the name returned.
 
     Inside :func:`one_backup_each`, a file already backed up there keeps the
     backup it has, which is the file as it was before the command began.
     """
     path = Path(path)
-    backup_path = path.with_suffix(path.suffix + ".bak")
-    key = backup_path.resolve()
+    key = path.resolve()
     if _BACKED_UP is not None and key in _BACKED_UP:
-        return backup_path
-    # A testbed names a network's devices and addresses: the copy is the
-    # owner's to read, like everything else the Collector writes.
-    private.write_text(backup_path, text)
+        return _BACKED_UP[key]
+    first = path.with_suffix(path.suffix + ".bak")
+    backup_path = first
+    number = 0
+    while backup_path.exists():
+        try:
+            if backup_path.read_text(encoding="utf-8") == text:
+                break
+        except (OSError, UnicodeError):
+            pass
+        number += 1
+        backup_path = first.with_name(f"{first.name}.{number}")
+    else:
+        # A testbed names a network's devices and addresses: the copy is the
+        # owner's to read, like everything else the Collector writes.
+        private.write_text(backup_path, text)
     if _BACKED_UP is not None:
-        _BACKED_UP.add(key)
+        _BACKED_UP[key] = backup_path
     log.info("previous %s kept as %s", path, backup_path)
     return backup_path
 
 
 def write(plan: EstatePlan, path: Path | str, backup: bool = True) -> Path:
-    """Write the testbed, keeping a .bak of whatever was there before.
+    """Write the testbed, keeping a backup of whatever was there before (:func:`keep_backup`).
 
     An engineer who runs `init` a second time over a file they had been editing
     by hand should lose nothing, and a backup costs a copy.
@@ -925,6 +963,8 @@ class FinalizeReport:
     renamed: dict[str, str] = field(default_factory=dict)
     platform_set: dict[str, str] = field(default_factory=dict)
     os_corrected: dict[str, str] = field(default_factory=dict)
+    # The devices whose os: was a guess and proved right: the marker is gone.
+    os_confirmed: list[str] = field(default_factory=list)
     # Of those, the devices the run already collected under the corrected OS.
     collected_as_corrected: list[str] = field(default_factory=list)
     disabled: dict[str, str] = field(default_factory=dict)
@@ -953,7 +993,7 @@ class FinalizeReport:
     @property
     def changed(self) -> int:
         return (
-            len(self.renamed) + len(self.platform_set) + len(self.os_corrected)
+            len(self.renamed) + len(self.platform_set) + len(self.os_corrected) + len(self.os_confirmed)
             + len(self.disabled) + len(self.ssh_options_added) + len(self.ssh_options_set)
             + len(self.protocol_set) + len(self.double_enable_added) + len(self.revived)
             + len(self.kept_for_anchor)
@@ -1098,7 +1138,12 @@ def _edit_block(
                 # declaration. Nothing to do, and nothing to claim.
                 out.append(line)
             else:
-                out.append(f"    os: {outcome.os}" if outcome.os else line)
+                confirmed = f"    os: {outcome.os}" if outcome.os else line
+                if confirmed != line and outcome.os == declared_here:
+                    # Only the guess marker went: the file is rewritten for
+                    # it, so it is counted and said like any other change.
+                    report.os_confirmed.append(outcome.name)
+                out.append(confirmed)
             continue
         if just_corrected and stripped.startswith(
             tuple(f"# corrected by {spelling}" for spelling in _FINALIZE_SPELLINGS)
@@ -1134,6 +1179,9 @@ def _edit_block(
         # declared as, and left in place it would fail the next run the same
         # way it failed this one.
         out = _without_double_enable(out)
+    if outcome.answered:
+        # It has answered now; what `init` said of its silence is history.
+        out = [line for line in out if not line.strip().startswith(f"# {SILENT_NOTE}")]
     if outcome.software:
         # Replaced rather than appended, so finalising twice does not stack up
         # a version history nobody asked for in the middle of a testbed.
@@ -1754,25 +1802,124 @@ class FinalizedRun:
     """What :func:`finalize_run` read and did."""
 
     testbed: Path
-    snapshot: Path
+    # Every run read, oldest first; the newest word on a device wins.
+    snapshots: list[Path]
     report: FinalizeReport
 
+    @property
+    def snapshot(self) -> Path:
+        """The newest run read."""
+        return self.snapshots[-1]
 
-def newest_run(base_dir: Path | str) -> Path | None:
-    """The run under ``base_dir`` with the latest `created_at`; the name breaks a tie."""
+
+_UNDATED = datetime.min.replace(tzinfo=UTC)
+
+
+def _instant(raw: str) -> datetime:
+    """When a manifest says its run was made; undated sorts before every date."""
+    try:
+        parsed = datetime.fromisoformat((raw or "").strip())
+    except ValueError:
+        return _UNDATED
+    # A naive timestamp is read as UTC, which is what `collect` writes.
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _runs_by_kind(base_dir: Path | str) -> tuple[list[tuple[Any, Path]], ...]:
+    """Every run under ``base_dir`` as (whole, cut short, the rest), each keyed by when it was collected."""
     import json
 
     from netstate import store
 
-    runs = []
-    for path in store.iter_snapshot_dirs(base_dir):
+    whole: list[tuple[Any, Path]] = []
+    cut_short: list[tuple[Any, Path]] = []
+    rest: list[tuple[Any, Path]] = []
+    for directory in store.iter_snapshot_dirs(base_dir):
         try:
-            manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-            created = str(manifest.get("created_at") or "")
-        except (OSError, ValueError, AttributeError):
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # Unreadable is not whole, but it is still a run: chosen when it
+            # is all there is, it says what is wrong with it when it is read.
+            manifest = None
+        if not isinstance(manifest, dict):
+            rest.append(((_UNDATED, False, directory.name), directory))
             continue
-        runs.append((created, path.name, path))
-    return max(runs)[2] if runs else None
+        key = (
+            _instant(str(manifest.get("created_at") or "")),
+            str(manifest.get("snapshot_id") or directory.name) == directory.name,
+            directory.name,
+        )
+        if manifest.get("partial"):
+            # A targeted re-collect read a command or two and nothing else:
+            # never the estate, never a run finalize applies by itself. It
+            # is read where it is named, by --snapshot.
+            continue
+        if manifest.get("retry_of") or manifest.get("devices_not_requested"):
+            rest.append((key, directory))
+        elif store.cut_short(manifest):
+            cut_short.append((key, directory))
+        else:
+            whole.append((key, directory))
+    return whole, cut_short, rest
+
+
+def runs_to_finalize(base_dir: Path | str) -> list[Path]:
+    """The runs a `finalize` with no --snapshot applies, oldest first.
+
+    The newest run of the whole testbed, and every run collected after it.
+    finalize corrects only the devices a run holds, so a later `collect
+    --devices r5,r6` is the newest word on those two and nothing else: read
+    alone, it left unapplied everything the whole run had proved about the
+    rest. Applied in the order they were collected, the newer run's word on
+    a device both hold wins, and what only the older one read is kept.
+    Applying them again changes nothing. Where no run was of the whole
+    testbed, the newest that was cut short stands in, and failing that the
+    newest of any kind.
+    """
+    whole, cut_short, rest = _runs_by_kind(base_dir)
+    estate = whole or cut_short or rest
+    if not estate:
+        return []
+    first = max(estate, key=lambda run: run[0])
+    newer = sorted((run for run in whole + cut_short + rest if run[0] > first[0]), key=lambda run: run[0])
+    return [first[1]] + [directory for _key, directory in newer]
+
+
+def newest_run(base_dir: Path | str) -> Path | None:
+    """The newest run :func:`runs_to_finalize` would read, or None where there is none."""
+    runs = runs_to_finalize(base_dir)
+    return runs[-1] if runs else None
+
+
+def _load_run(root: Path) -> Any:
+    """One collect run, read from its directory, with what is wrong with it said in this command's words."""
+    import json
+
+    from netstate.collector import CollectionError, Snapshot
+
+    manifest = Path(root) / "manifest.json"
+    if not manifest.is_file():
+        raise TestbedError(
+            f"{root} is not a collect run (it has no manifest.json). Point --snapshot at a "
+            f"directory `{COLLECT}` wrote."
+        )
+    try:
+        json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise TestbedError(f"{manifest} cannot be read as a run's manifest: {exc}") from exc
+    try:
+        return Snapshot.load(root)
+    except CollectionError as exc:
+        # The engine words its refusals for DiscoNet's command line, which
+        # shares it. What reaches an operator here names this one.
+        said = str(exc)
+        for theirs, ours in (
+            ("a DiscoNet snapshot", "a collect run"), ("`disconet collect`", f"`{COLLECT}`"),
+            ("`disconet db list --db PATH`", "the estate database"), ("`disconet db list`", "the estate database"),
+            ("DiscoNet", "the Collector"),
+        ):
+            said = said.replace(theirs, ours)
+        raise TestbedError(said) from None
 
 
 def finalize_run(
@@ -1783,32 +1930,33 @@ def finalize_run(
     backup: bool = True,
     write_file: bool = True,
 ) -> FinalizedRun:
-    """Correct a testbed from a collect run on disk: `disconet-collector finalize`.
+    """Correct a testbed from the collect runs on disk: `disconet-collector finalize`.
 
-    ``snapshot`` is the run's directory, by default the newest under
-    ``base_dir``; ``testbed_path`` is by default the testbed that run's
-    manifest names. A function, so that whatever ran the collection can call
-    it straight after: pass the snapshot directory `run_collect` wrote and
-    the testbed it was given.
+    ``snapshot`` is one run's directory, and only it is read. Without it the
+    runs are the ones :func:`runs_to_finalize` gives for ``base_dir``: the
+    newest run of the whole testbed and every run after it, so a later run
+    of a few devices does not hide what the whole one proved.
+    ``testbed_path`` is by default the testbed the newest of them names. A
+    function, so that whatever ran the collection can call it straight
+    after: pass the snapshot directory `run_collect` wrote and the testbed
+    it was given.
 
     Raises :class:`TestbedError` where there is no run or no testbed to read,
-    and whatever :func:`finalize` raises. The previous file is kept as `.bak`.
+    and whatever :func:`finalize` raises. The previous file is kept as a
+    backup that no later run overwrites (:func:`keep_backup`).
     """
-    from netstate.collector import CollectionError, Snapshot
-
-    root = Path(snapshot) if snapshot else newest_run(base_dir)
-    if root is None:
+    roots = [Path(snapshot)] if snapshot else runs_to_finalize(base_dir)
+    if not roots:
         raise TestbedError(
             f"nothing under {base_dir} looks like a collect run. Pass --snapshot, or collect first."
         )
+    runs: list[Any] = []
     try:
-        run = Snapshot.load(root)
-    except CollectionError as exc:
-        raise TestbedError(str(exc)) from exc
-    try:
-        named = testbed_path or (run.manifest or {}).get("testbed")
+        for root in roots:
+            runs.append(_load_run(root))
+        named = testbed_path or (runs[-1].manifest or {}).get("testbed")
         if not named:
-            raise TestbedError(f"{root} does not name the testbed it was collected from. Pass --testbed.")
+            raise TestbedError(f"{roots[-1]} does not name the testbed it was collected from. Pass --testbed.")
         path = Path(named)
         if not path.is_file():
             raise TestbedError(
@@ -1816,11 +1964,12 @@ def finalize_run(
                 f"Pass --testbed."
             )
         report = finalize(
-            path, run, apply_suggestions=apply_suggestions, backup=backup, write_file=write_file
+            path, runs, apply_suggestions=apply_suggestions, backup=backup, write_file=write_file
         )
     finally:
-        run.close()
-    return FinalizedRun(testbed=path, snapshot=Path(root), report=report)
+        for run in runs:
+            run.close()
+    return FinalizedRun(testbed=path, snapshots=roots, report=report)
 
 
 def report_lines(report: FinalizeReport) -> list[str]:
@@ -1832,6 +1981,8 @@ def report_lines(report: FinalizeReport) -> list[str]:
         how = " (the run already collected it as that)" if name in report.collected_as_corrected else \
             "; collect it again"
         lines.append(f"os         {name}: corrected to {os_name}{how}")
+    for name in sorted(report.os_confirmed):
+        lines.append(f"os         {name}: the guess was right; its marker is removed")
     for name, platform in sorted(report.platform_set.items()):
         lines.append(f"platform   {name}: {platform}")
     for name, protocol in sorted(report.protocol_set.items()):

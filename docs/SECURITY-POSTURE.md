@@ -187,7 +187,9 @@ Builds the testbed file, and contacts only what it is pointed at:
   addresses varies and every address has been through Python's `ipaddress`
   first. If the jump host cannot be logged in to or cannot run the probe,
   the command stops and writes nothing; it does not sweep from this machine
-  unless `--sweep-from local` was given.
+  unless `--sweep-from local` was given. A jump host given by name is
+  looked up once with the system resolver, so that its own address is left
+  out of the sweep and never sent a device's login.
 - **With `--check`**, one login to each device written, one device at a
   time, through the same code path as `collect`. No command is sent after
   the login. After two devices in a row refuse the password of one
@@ -199,8 +201,8 @@ check have not yet run against a device or a jump host.
 
 ### `finalize`
 
-Reads a snapshot's manifest and the testbed file, and rewrites the testbed.
-It opens no connection and loads no pyATS.
+Reads the manifests of the runs it applies and the testbed file, and
+rewrites the testbed. It opens no connection and loads no pyATS.
 
 ### `export`, `verify`
 
@@ -262,7 +264,7 @@ depend on the umask:
 | `disconet.db` in the snapshots directory, and SQLite's files beside it | 0600 | every run of every device |
 | `known_hosts` beside the testbed | 0600 | the host keys an engineer accepted |
 | the testbed `init` writes | 0600 | device addresses and names, `%ENV{...}` references, a jump host user name if `--jump-user` gave one; no password |
-| `<testbed>.bak` (`init --force`, `finalize`) | 0600 | the testbed as it was before it was replaced or corrected |
+| `<testbed>.bak`, then `.bak.1`, `.bak.2` (`init --force`, `finalize`) | 0600 | the testbed as it was before it was replaced or corrected; an existing backup is never overwritten |
 | `<id>.export.tar.gz` | 0600 | one snapshot packed to send; never a log, `known_hosts` or the database |
 | `~/.config/disconet/export_ed25519.pem` (`export --sign` only) | 0600, directory 0700 | your export signing key |
 

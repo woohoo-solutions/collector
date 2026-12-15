@@ -566,6 +566,27 @@ class ATransientFailureIsTriedAgainAndARefusalIsNot(RobustRunTestCase):
         self.run_collect(workers=1)
         self.assertEqual(slow.logins, 1)
 
+    def test_two_devices_that_take_the_password_and_never_answer_stop_the_logins(self):
+        # A server that is slow, down or has locked the account.
+        for number in range(1, 7):
+            self.add(f"R{number}", PASSWORD_ASKED, errors=[CONNECT_TIMED_OUT] * 5)
+        manifest = self.run_collect(workers=5)
+        self.assertEqual(self.touched(), ["R1"])
+        self.assertIn("no answer after the password was sent", manifest["logins_stopped"][0])
+
+    def test_a_banner_that_quotes_a_refusal_is_not_one(self):
+        banner = "Unauthorised access: authentication failed attempts are logged. Login incorrect is reported.\n"
+        for number in range(1, 5):
+            self.add(f"R{number}", banner, errors=[CONNECT_TIMED_OUT] * 5)
+        manifest = self.run_collect(workers=1, allow_telnet=False)
+        self.assertNotIn("logins_stopped", manifest)
+        self.assertEqual(self.touched(), ["R1", "R2", "R3", "R4"])
+
+    def test_a_banner_exchange_that_timed_out_is_tried_again(self):
+        said = "Connection timed out during banner exchange\n"
+        self.assertEqual(
+            collector.transient_connect_failure(CONNECT_FAILED, said, False), resilience.TRANSIENT_TIMEOUT)
+
     def test_a_changed_host_key_is_never_tried_again(self):
         self.answering("R1")
         changed = self.add("R2", KEY_CHANGED, errors=[CONNECT_FAILED] * 5)
@@ -643,7 +664,8 @@ class LoginsArePaced(RobustRunTestCase):
     def test_no_two_logins_start_within_the_interval(self):
         for number in range(1, 7):
             self.answering(f"R{number}")
-        self.run_collect(workers=5, resilience=self.resilience(login_interval=1.0))
+        # One worker, so the fake clock is moved by one sleeper at a time.
+        self.run_collect(workers=1, resilience=self.resilience(login_interval=1.0))
 
         starts = sorted(moment for device in self.devices.values() for moment in device.connected_at)
         self.assertEqual(len(starts), 6)
@@ -719,9 +741,79 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         other = governor.gates_for("account", ("other-bastion",))
         self.assertIs(behind[0], again[0])
         self.assertIsNot(behind[0], other[0])
-        # A direct login passes the credential's gate only.
-        self.assertEqual(len(direct), 1)
-        self.assertIs(direct[0], behind[1])
+        # A direct login waits at no jump host's gate.
+        self.assertEqual(direct, [])
+
+    def test_however_slowly_devices_refuse_no_more_than_the_limit_are_in_flight(self):
+        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+        governor.accepted("account")
+        release = threading.Event()
+        sent: list[str] = []
+        lock = threading.Lock()
+
+        def login(name):
+            try:
+                with governor.gate("account", (), name) as gate:
+                    with lock:
+                        sent.append(name)
+                    release.wait(5)  # a device that takes its time to refuse
+                    gate.verdict(True)
+            except LoginsStopped:
+                pass
+
+        workers = [threading.Thread(target=login, args=(f"R{n}",), daemon=True) for n in range(8)]
+        for worker in workers:
+            worker.start()
+        time.sleep(0.3)
+        # The hold of a jump host's gate has nothing to do with it: time passing lets nobody else in.
+        self.time.now += 3600
+        time.sleep(0.2)
+        self.assertEqual(len(sent), 2, sent)
+        release.set()
+        for worker in workers:
+            worker.join(5)
+        self.assertEqual(len(sent), 2, sent)
+        self.assertIsNotNone(governor.stopped("account"))
+
+    def test_after_one_refusal_logins_with_that_credential_go_one_at_a_time(self):
+        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+        with governor.gate("account", (), "R1") as gate:
+            gate.verdict(True)
+        inside = threading.Event()
+        release = threading.Event()
+
+        def login():
+            with governor.gate("account", (), "R2") as gate:
+                inside.set()
+                release.wait(5)
+                gate.verdict(False)
+
+        first = threading.Thread(target=login, daemon=True)
+        first.start()
+        self.assertTrue(inside.wait(5))
+        second_in = threading.Event()
+        second = threading.Thread(
+            target=lambda: (governor.gate("account", (), "R3").__enter__(), second_in.set()), daemon=True)
+        second.start()
+        self.assertFalse(second_in.wait(0.3))
+        release.set()
+        self.assertTrue(second_in.wait(5))
+        first.join(5)
+        second.join(5)
+
+    def test_a_refusal_at_the_jump_host_is_the_jump_hosts_account(self):
+        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+        for name, credential in (("A1", "set-a"), ("B1", "set-b")):
+            with governor.gate(credential, ("bastion",), name) as gate:
+                gate.verdict(True, " on the way, at a jump host", True)
+        # Two refusals of the jump host's login, whichever device's set was on its way.
+        self.assertIsNotNone(governor.blocked("set-c", ("bastion",)))
+        self.assertIn("the jump host", governor.blocked("set-c", ("bastion",)))
+        # A device reached directly with the same credential is not held to it.
+        self.assertIsNone(governor.blocked("set-a", ()))
+        with self.assertRaises(LoginsStopped):
+            with governor.gate("set-c", ("bastion",), "C1"):
+                self.fail("a login started through a jump host that refuses the account")
 
     def test_sessions_through_one_jump_host_are_capped(self):
         governor = LoginGovernor(Resilience.collector(jump_host_sessions=2))
@@ -1084,6 +1176,40 @@ class TheConfigurationIsCollectedEarly(FragileTestCase):
         device = self.device(ACCEPTED + "pe-1#\n", outputs={"show version": "Cisco IOS XE Software"})
         self.collect(device, policy=policy, commands=["show inventory", "show running-config"])
         self.assertEqual(device.show_commands, ["show running-config", "show inventory"])
+
+    def test_logins_stopped_on_a_later_rung_are_that_rungs_failure_and_the_testbed_is_put_back(self):
+        class Stops:
+            entered = 0
+
+            def __enter__(self):
+                Stops.entered += 1
+                if Stops.entered > 1:
+                    raise LoginsStopped("logins stopped: elsewhere")
+
+            def __exit__(self, *_exc):
+                return None
+
+        self.patched["port_answers"].return_value = True
+        device = self.device(PORT_CLOSED, errors=[CONNECT_FAILED])
+        outcome = self.collect(device, login_gate=Stops(), resilience=self.resilience(tcp_probe=0))
+        self.assertIsNone(outcome.failure_kind)
+        self.assertIn("connect failed", outcome.error)
+        self.assertEqual(device.connections["cli"].get("protocol"), "ssh")
+
+    def test_only_the_configuration_moves_up(self):
+        policy = CommandPolicy({"iosxe": {
+            "parse": ["show version", "show inventory"], "raw_only": ["show running-config", "show logging"],
+        }})
+        device = self.device("pe-1#\n")
+        self.collect(device, policy=policy)
+        self.assertEqual(
+            device.show_commands, ["show version", "show running-config", "show inventory", "show logging"])
+
+    def test_a_caller_that_passed_nothing_gets_no_new_line_in_its_log(self):
+        device = self.device("pe-1#\n")
+        with self.assertLogs("netstate", level="DEBUG") as logged:
+            collector._collect_device(device, POLICY, self.root)
+        self.assertFalse([r for r in logged.records if "login(s)" in r.getMessage()])
 
     def test_the_vrf_names_still_come_from_it(self):
         policy = APerVrfTableGetsTheSameCare.POLICY

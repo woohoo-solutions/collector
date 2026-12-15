@@ -96,9 +96,12 @@ what it did, for the product that imports `netstate`.
   login is accepted, not when that device's collection ends. During the run, logins with a
   credential stop after **two devices in a row** refuse it, anywhere in the
   run; a login that works starts the count again, and each credential is
-  counted on its own (two sets that name the same account are one). Logins
-  with one credential start one at a time until the verdict of the one
-  before is in, so the count is exact. One line says why and that no
+  counted on its own (two sets that name the same account are one). No
+  more logins with one credential are under way without a verdict than the
+  count still allows (two, and one after a refusal), so however slowly
+  devices refuse, two is the most a failed password ever meets. A password
+  sent and never answered counts as a refusal, and a refusal at a jump host
+  is counted against the jump host's login, not a device's. One line says why and that no
   further login was attempted (`logins_stopped` in the manifest, `Stopped:`
   on the terminal). A device not logged in to for this is `not-attempted`
   (`failure_kind`), and `finalize` leaves its block alone. `init --check`

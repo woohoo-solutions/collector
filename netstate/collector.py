@@ -2270,6 +2270,7 @@ class DeviceResult:
     # VRFs whose per-VRF tables were not asked for, each with the reason:
     # past the limit, or named with a character no command is rendered with.
     vrfs_not_read: dict[str, str] = field(default_factory=dict)
+    commands: list[CommandResult] = field(default_factory=list)
     # How many times the run tried to connect to the device, where a
     # transient failure earned it another attempt, and what each attempt
     # before the last one came to.
@@ -2286,7 +2287,6 @@ class DeviceResult:
     # command that timed out and left the session unusable, a session that
     # dropped.
     relogins: int = 0
-    commands: list[CommandResult] = field(default_factory=list)
 
     @property
     def parsed_count(self) -> int:
@@ -5191,7 +5191,8 @@ CONNECT_REFUSED_LINE = re.compile(
 )
 CONNECT_SILENT_LINE = re.compile(
     _CLIENT_LINE + r"(?:ssh: connect to host \S+ port \d+: (?:connection|operation) timed out\b|"
-    r"telnet: (?:unable to connect to remote host|connect to address \S+): connection timed out\b)"
+    r"telnet: (?:unable to connect to remote host|connect to address \S+): connection timed out\b|"
+    r"connection timed out during banner exchange\b)"
 )
 TELNET_CLOSED_LINE = re.compile(_CLIENT_LINE + r"connection closed by foreign host\b")
 
@@ -5538,6 +5539,9 @@ def _run_device(
     # Filled in place where the caller hands one in, so what was collected
     # survives an error that escapes from here.
     outcome = outcome if outcome is not None else DeviceResult(name=device.name, credential_set=credential_set)
+    # Whether the new lines of the log are written: not for a caller that
+    # passed nothing, whose log reads as it did.
+    narrated = resilience is not None
     resilience = resilience if resilience is not None else Resilience()
     _warn_about_overridden_arguments(device)
     asked_for_second_enable = bool(double_enable) or wants_double_enable(device)
@@ -5673,11 +5677,20 @@ def _run_device(
         """
         path = _unicon_log_path(device, transcript_path)
         whole = connect_dialog_tail(path, start if str(path) == str(transcript_path) else 0, limit=None)
+        on_the_way = hop_not_typed(whole, len(proxy_names(device)))
+        asked = credentials_reached(whole if on_the_way else device_words(whole))
         if login_accepted(whole):
             verdict(False)
-        elif password_refused(_chain_text(refusal), whole):
-            on_the_way = hop_not_typed(whole, len(proxy_names(device)))
-            verdict(True, " on the way, at a jump host" if on_the_way else "")
+        elif password_refused(_chain_text(refusal), "") or (asked and password_refused("", whole)):
+            # The words of a refusal count only once a credential was asked
+            # for: a banner that quotes them above a login that never got
+            # that far is not one.
+            verdict(True, " on the way, at a jump host" if on_the_way else "", on_the_way)
+        elif asked and transient_connect_failure(refusal, "", False) == TRANSIENT_TIMEOUT:
+            # A password was sent and nothing came back: a server that is
+            # slow, down or has locked the account looks like this, and a
+            # login repeated on every device is what must not happen then.
+            verdict(True, " (no answer after the password was sent)", on_the_way)
         else:
             verdict(None)
 
@@ -6047,9 +6060,12 @@ def _run_device(
             start = _dialog_size(connect_log)
             try:
                 open_session()
-            except LoginsStopped:
-                raise
             except Exception as failure:  # noqa: BLE001 - read the dialog and decide
+                if isinstance(failure, LoginsStopped) and not session.get("logins"):
+                    # Before this device's first login: it was not attempted.
+                    # Met later, on another rung, it is that rung's failure,
+                    # and what the rungs changed is put back as for any other.
+                    raise
                 path = _unicon_log_path(device, transcript_path)
                 offset = start if path == connect_log else 0
                 said = connect_dialog_tail(path, offset)
@@ -6398,7 +6414,8 @@ def _run_device(
             exc, session["dialog"], bool(session["credential_sent"]), len(proxy_names(device)),
         )
         log.warning("%s unreachable: %s", device.name, outcome.error)
-        log.info(
+        log.log(
+            logging.INFO if narrated else logging.NOTSET + 1,
             "%s: %d login(s) were started for this device%s", device.name, session.get("logins", 0),
             f"; the failure is one another attempt may cure ({TRANSIENT_LABELS[outcome.transient]})"
             if outcome.transient else "",
@@ -6480,7 +6497,8 @@ def _run_device(
     outcome.connected = True
     _record_access(device, outcome, session, os_name, known_hosts)
     log.info("%s connected (%s)", device.name, os_name)
-    log.info(
+    log.log(
+        logging.INFO if narrated else logging.NOTSET + 1,
         "%s: reached over %s%s%s, privilege %s, after %d login(s)", device.name,
         outcome.access_protocol or "the testbed's connection",
         f" with {outcome.access_ssh_options}" if outcome.access_ssh_options else "",
@@ -6512,7 +6530,8 @@ def _run_device(
         sending += [(command, False) for command in plan.raw_only]
         if resilience.config_first:
             lead = [entry for entry in sending if entry[1] and CommandPolicy.normalise(entry[0]) == IDENTIFY_COMMAND]
-            config = [entry for entry in sending if not entry[1]]
+            wanted = CommandPolicy.normalise(platform.config_command or "")
+            config = [entry for entry in sending if not entry[1] and CommandPolicy.normalise(entry[0]) == wanted]
             sending = lead + config + [entry for entry in sending if entry not in lead and entry not in config]
         for command, parsed_too in sending:
             if lost():
@@ -7546,7 +7565,8 @@ def run_collect(
 
         governor = (
             LoginGovernor(
-                resilient, labels=lambda key: credential_names.get(key, "this credential"), announce=announce,
+                resilient, announce=announce,
+                labels=lambda key: credential_names.get(key, "this credential"),
             ) if resilient.active else None
         )
         # How often each device was connected to, and what the attempts
@@ -7575,7 +7595,7 @@ def run_collect(
                 hold_to_pins(device)
                 jump = proxy_names(device)
                 credential = credential_of(name) if governor is not None else ""
-                if governor is not None and governor.stopped(credential):
+                if governor is not None and governor.blocked(credential, jump):
                     # Before anything is spawned for it, and without waiting
                     # at any gate: the run no longer logs in with this.
                     result = DeviceResult(
@@ -7672,10 +7692,11 @@ def run_collect(
                         # Its login is waited for, not its collection: once
                         # the credential is known to work the others start,
                         # and this device is read beside them.
+                        before = governor.refusals(credential)
                         alone[name] = pool.submit(collect_one, name, arrived)
                         futures.append(alone[name])
-                        governor.wait_for_verdict(credential, alone[name].done)
-                        if governor.refusals(credential):
+                        governor.wait_for_verdict(credential, alone[name].done, before)
+                        if governor.refusals(credential) > before:
                             governor.stop_after_canary(credential, name)
                         if governor.proven(credential) or governor.stopped(credential):
                             break
@@ -7697,7 +7718,8 @@ def run_collect(
                         name for name in names
                         if not latest[name].connected
                         and latest[name].attempts <= resilient.retries_for(latest[name].transient)
-                        and not (governor is not None and governor.stopped(credential_of(name)))
+                        and not (governor is not None and governor.blocked(
+                            credential_of(name), proxy_names(testbed.devices[name])))
                     ]
                     if not again:
                         break

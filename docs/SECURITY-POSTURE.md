@@ -94,9 +94,12 @@ parser's command went out without passing the allowlist, see `README.md`,
 "No parse-time commands"). In 0.4.4 and earlier, a command that answered
 empty was sent again by the parser, outside the allowlist check: it was the
 same allowlisted `show` command, so nothing new was read, but the gate was
-bypassed. From 0.4.5 an empty answer is recorded `empty` without a parse. `tests/test_parse_guard.py` checks this on
-unicon's mock IOS-XR device and for every allowlisted parse command against
-the installed Genie. Host keys are pinned in one
+bypassed. From 0.4.5 an empty answer is recorded `empty` without a parse. The routes are closed on
+the device, its connection manager, its connections, a dual-RP device's two
+supervisors and every spawn that writes to a terminal; a connection whose
+spawn cannot be reached stops the parse instead. `tests/test_parse_guard.py`
+checks this on unicon's mock IOS-XR device and mock dual-supervisor ASR, and
+for every allowlisted parse command against the installed Genie. Host keys are pinned in one
 `known_hosts` file beside the testbed, and a new key is accepted only by an
 engineer at the terminal.
 

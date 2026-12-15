@@ -3,6 +3,39 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
+## 0.4.5
+
+### Security
+- **No parser sends anything to a device.** Each answer was parsed with
+  Genie while the session was open, and some Genie 26.10 parsers send
+  commands of their own while parsing, even when handed the output; those
+  commands never passed through the allowlist. Every parse now runs with the
+  device's routes to its session (and its connection manager's, its
+  connections' and their spawns') replaced by a stub that records the command
+  and refuses it, put back afterwards whatever happens. A refused parse keeps
+  its raw text, writes no state, and is `unparsed` with the detail
+  `refused: parser tried to send '<command>'`. unicon's liveness check, a
+  write of zero bytes, still passes. `tests/test_parse_guard.py` runs every
+  allowlisted parse command on every OS through the guard, and reads every
+  such parser's source for a route to the device its output does not close.
+- IOS-XR `show bgp l2vpn evpn summary` was sent twice, the second time by
+  Genie's parser, and parsed from the second answer. It is now parsed from
+  the captured text by Genie's `ShowBgpInstanceSummary` for `l2vpn evpn`,
+  the parser the original hands its second answer to: the same state shape.
+- **In 0.4.4 and earlier, a command that answered empty was sent again by
+  the parser, outside the allowlist check.** A Genie parser takes an empty
+  string for no output and sends the command itself; about 30 allowlisted
+  parsers on IOS-XE, IOS, IOS-XR and Junos do. It was the same allowlisted
+  `show` command, so nothing new was read, but the gate was bypassed. An
+  empty answer is now recorded `empty`, with an empty state and the detail
+  "parser returned no data", without a parse.
+
+### Fixed
+- IOS `show ip ospf interface brief` was read by Genie's full-form parser,
+  with `brief` taken for an interface name, and recorded `empty`. It is now
+  read by Genie's IOS-XE `ShowIpOspfInterfaceBrief`; IOS prints the same
+  table. The state is that parser's.
+
 ## 0.4.4
 
 ### Security

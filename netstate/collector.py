@@ -4,19 +4,25 @@ Collection strategy, per allowlisted command:
 
 1. ``device.execute(<command>)`` captures the raw output, which is redacted and
    written to ``raw/`` before anything else happens to it.
-2. ``device.parse(<command>, output=...)`` parses the output already captured,
-   so each command is executed exactly once and the raw file and the structured
-   state are guaranteed to describe the same sample. The `show version` that
-   identifies a device behind a bare prompt is that sample; only a device
-   identified before its second enable, on a session not yet privileged, is
-   asked it again once privileged.
+2. :func:`guarded_parse` parses the output already captured, so each command
+   is executed exactly once and the raw file and the structured state describe
+   the same sample. Some Genie parsers send commands of their own while
+   parsing, even when given the output; the parse runs with every route from
+   the parser to the session replaced by a stub that refuses and records, so
+   such a command never reaches the device and the command is ``unparsed``
+   with the detail ``refused: parser tried to send '<command>'``. The
+   `show version` that identifies a device behind a bare prompt is that
+   sample; only a device identified before its second enable, on a session
+   not yet privileged, is asked it again once privileged.
 3. Commands with no Genie parser keep their raw text only and are flagged
    ``unparsed`` in the manifest. ``show running-config`` is never parsed: it is
    listed as ``raw_only`` and feeds Appendix B configuration excerpts.
 
 Every command that reaches a device passes through :class:`CommandPolicy`,
 which is loaded from ``commands.yaml``. A command that is not in the allowlist
-raises :class:`CommandNotAllowed`. This follows the mig-copilot collector.
+raises :class:`CommandNotAllowed`; a command a parser tries to send is refused
+by :func:`parse_guard` and recorded in the command's detail. This follows the
+mig-copilot collector.
 """
 
 from __future__ import annotations
@@ -2358,6 +2364,217 @@ def _nothing_parsed(os_name: str, command: str, raw: str | None) -> tuple[str, s
     return "empty", "parser returned no data"
 
 
+# --------------------------------------------------------------------------
+# Parsing without a session
+# --------------------------------------------------------------------------
+
+# Every route a Genie 26.10 parser was found to reach its session through:
+# `self.device.execute` (some four thousand parsers), `sendline` and `expect`
+# (IOS-XE LISP), `handle` (NX-OS RIP), `bash_console` (NX-OS), `get` (the
+# REST and YANG parsers). `send`, `transmit` and `configure` are used by no
+# parser and are closed with them because they are the session's other doors. A
+# nested `device.parse(command)` and every `device.api` function end in
+# `execute`, so they are closed by it. `parse` itself is left open: it is how
+# the collector reaches the parser, and a nested parse given no output sends
+# through `execute`.
+PARSE_GUARDED_DEVICE_ROUTES = (
+    "execute", "sendline", "send", "transmit", "expect", "handle", "bash_console", "get", "configure",
+)
+# The same doors on the device's connection manager, which pyATS hands every
+# attribute a device lacks, on each of its connections, and on each
+# connection's spawn, the object that writes to the socket. A route a future
+# parser found past the device would still meet these.
+PARSE_GUARDED_CONNECTION_ROUTES = ("execute", "sendline", "send", "transmit", "expect", "configure")
+PARSE_GUARDED_SPAWN_ROUTES = ("send", "sendline", "write")
+
+# Parsers that send their own command even when given the output, replaced by
+# one that reads the output it is given: (os, command) -> (module, class,
+# keyword arguments). Each is checked by tests/test_parse_guard.py, which
+# runs every allowlisted parse command through the guard.
+#
+# IOS-XR `show bgp l2vpn evpn summary`: ShowBgpL2vpnEvpnSummary.cli ignores
+# `output` and always executes the command again. Its parent reads the same
+# text when told the address family.
+# IOS `show ip ospf interface brief`: Genie has no IOS parser for the brief
+# form, and the command matches the full form's `show ip ospf interface
+# {interface}` with `brief` as the interface, which parses brief output to
+# nothing. IOS prints the brief table in the same format as IOS-XE.
+PARSER_OVERRIDES: dict[tuple[str, str], tuple[str, str, dict[str, str]]] = {
+    ("iosxr", "show bgp l2vpn evpn summary"): (
+        "genie.libs.parser.iosxr.show_bgp", "ShowBgpInstanceSummary", {"address_family": "l2vpn evpn"},
+    ),
+    ("ios", "show ip ospf interface brief"): (
+        "genie.libs.parser.iosxe.show_ospf", "ShowIpOspfInterfaceBrief", {},
+    ),
+}
+
+PARSE_REFUSED_DETAIL = "refused: parser tried to send {command!r}"
+
+
+class _ParserSent(BaseException):
+    """Raised inside a parser that tried to reach the session.
+
+    A BaseException, not an Exception: a parser's own `except Exception`
+    around its call must not swallow it and carry on as if it had an answer.
+    """
+
+
+class ParseRefused(RuntimeError):
+    """A parser tried to send a command to the device while parsing captured output.
+
+    Nothing was sent. ``commands`` is what it tried, in order: show commands
+    a parser builds for itself, never a secret.
+    """
+
+    def __init__(self, commands: Sequence[str]):
+        self.commands = tuple(commands)
+        said = "; ".join(PARSE_REFUSED_DETAIL.format(command=command) for command in self.commands[:3])
+        if len(self.commands) > 3:
+            said += f"; and {len(self.commands) - 3} more"
+        super().__init__(said)
+
+    @property
+    def detail(self) -> str:
+        """The command's `detail` in the manifest, redacted like any other."""
+        return redact_message(str(self))[:400]
+
+
+class _Refuser:
+    """Stands in for a route to the session while a parser runs.
+
+    Calling it records what was to be sent and raises; so does calling any
+    attribute of it (`device.handle.execute(...)`), and entering it as a
+    context manager (`with device.bash_console():`).
+
+    ``zero_bytes`` is the spawn's own `send`, through which a write of
+    nothing at all still goes: unicon's `is_connected` checks the session is
+    alive by sending the empty string, which puts no byte on the wire, and
+    Genie's `Device.parse` asks it before every parse. Anything longer, a
+    lone newline included, is refused.
+    """
+
+    def __init__(self, route: str, attempts: list[str], zero_bytes: Callable[..., Any] | None = None):
+        self._route = route
+        self._attempts = attempts
+        self._zero_bytes = zero_bytes
+
+    def __call__(self, *args, **kwargs):
+        sent = args[0] if args else kwargs.get("command", kwargs.get("cmd"))
+        if self._zero_bytes is not None and isinstance(sent, (str, bytes)) and len(sent) == 0 and len(args) <= 1 and not kwargs:
+            return self._zero_bytes(sent)
+        command = str(sent) if sent is not None else f"<{self._route}>"
+        self._attempts.append(command[:200])
+        raise _ParserSent(command)
+
+    def __getattr__(self, name: str) -> _Refuser:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return _Refuser(f"{self._route}.{name}", self._attempts)
+
+    def __enter__(self):
+        return self(f"<{self._route}>")
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def _shadow(obj: Any, name: str, refuser: _Refuser, undo: list[tuple[Any, str, bool, Any]]) -> None:
+    """Put `refuser` in front of `obj.name`, remembering how to take it away."""
+    own = getattr(obj, "__dict__", None)
+    if own is None:
+        raise CollectionError(f"cannot close {type(obj).__name__}.{name} to a parser")
+    had = name in own
+    undo.append((obj, name, had, own.get(name)))
+    setattr(obj, name, refuser)
+    if getattr(obj, name, None) is not refuser:
+        raise CollectionError(f"cannot close {type(obj).__name__}.{name} to a parser")
+
+
+def _connections_of(device: Any) -> list[Any]:
+    """The device's connection manager and its connections, read without opening one."""
+    manager = getattr(device, "__dict__", {}).get("connectionmgr")
+    if manager is None:
+        return []
+    connections = getattr(manager, "connections", None)
+    values = getattr(connections, "values", None)
+    found = [manager]
+    if callable(values):
+        found.extend(connection for connection in values() if connection is not None)
+    return found
+
+
+@contextlib.contextmanager
+def parse_guard(device: Any):
+    """Close every route to the device's session while a parser runs.
+
+    Yields the list the refused attempts are recorded in. The real routes are
+    put back on the way out, whatever happened inside.
+    """
+    attempts: list[str] = []
+    undo: list[tuple[Any, str, bool, Any]] = []
+    try:
+        for route in PARSE_GUARDED_DEVICE_ROUTES:
+            _shadow(device, route, _Refuser(route, attempts), undo)
+        for connection in _connections_of(device):
+            for route in PARSE_GUARDED_CONNECTION_ROUTES:
+                _shadow(connection, route, _Refuser(route, attempts), undo)
+            spawn = getattr(connection, "__dict__", {}).get("spawn")
+            if spawn is not None:
+                for route in PARSE_GUARDED_SPAWN_ROUTES:
+                    real = getattr(spawn, route, None) if route == "send" else None
+                    _shadow(spawn, route, _Refuser(f"spawn.{route}", attempts, zero_bytes=real), undo)
+        yield attempts
+    finally:
+        for obj, name, had, old in reversed(undo):
+            if had:
+                setattr(obj, name, old)
+            else:
+                with contextlib.suppress(AttributeError):
+                    delattr(obj, name)
+
+
+def _override_parser(os_name: str, command: str) -> Callable[..., Any] | None:
+    """The replacement parser class for this command on this OS, if it has one and Genie is here."""
+    entry = PARSER_OVERRIDES.get((os_name, CommandPolicy.normalise(command)))
+    if entry is None:
+        return None
+    module_name, class_name, _ = entry
+    try:
+        import importlib
+
+        return getattr(importlib.import_module(module_name), class_name)
+    except (ImportError, AttributeError):
+        return None
+
+
+def guarded_parse(device: Any, os_name: str, command: str, output: str | None) -> Any:
+    """Parse output already captured, with no route from the parser to the device.
+
+    Raises :class:`ParseRefused` if the parser tried to send anything, whether
+    or not it went on to return: what it would have parsed may not describe
+    the captured output. Any other exception is the parser's and propagates.
+    """
+    if not (output or "").strip():
+        # Nothing to parse, and the parser must not be asked: a Genie parser
+        # handed an empty string takes it for no output at all and sends the
+        # command itself (`if not output: out = self.device.execute(...)`).
+        # An answer of nothing is `empty`, as a parse of it would have said.
+        return {}
+    parser = _override_parser(os_name, command)
+    with parse_guard(device) as attempts:
+        try:
+            if parser is not None:
+                kwargs = PARSER_OVERRIDES[(os_name, CommandPolicy.normalise(command))][2]
+                parsed = parser(device=device).parse(output=output, **kwargs)
+            else:
+                parsed = device.parse(command, output=output)
+        except _ParserSent:
+            parsed = None
+    if attempts:
+        raise ParseRefused(attempts)
+    return parsed
+
+
 def _collect_command(
     device,
     os_name: str,
@@ -2443,8 +2660,15 @@ def _collect_command(
     try:
         # Parse the output already captured rather than letting Genie re-run the
         # command: the device is touched once, and the raw file and the
-        # structured state describe the same sample.
-        parsed = device.parse(command, output=raw)
+        # structured state describe the same sample. The guard makes that a
+        # fact rather than a hope: a parser that tries to send anything is
+        # refused, and its parse with it.
+        parsed = guarded_parse(device, os_name, command, raw)
+    except ParseRefused as exc:
+        parsed = None
+        result.status = "unparsed"
+        result.detail = exc.detail
+        log.warning("%s: %s -> unparsed, %s; raw text kept", device_name, command, exc.detail)
     except Exception as exc:  # noqa: BLE001 - no parser is an expected case
         # Classified by exception class name rather than by importing the Genie
         # classes, so this module stays importable — and testable — without
@@ -2681,7 +2905,11 @@ def _probe_device(
         result.raw_file = str(raw_path.relative_to(snapshot_root))
 
         try:
-            parsed = device.parse(command, output=raw)
+            parsed = guarded_parse(device, os_name, command, raw)
+        except ParseRefused as exc:
+            parsed = None
+            result.status = "unparsed"
+            result.detail = exc.detail
         except Exception as exc:  # noqa: BLE001 - an output Genie cannot parse is a result
             parsed = None
             result.status = "unparsed"
@@ -2827,7 +3055,11 @@ def _collect_per_vrf(
         raw, result.redacted_lines = _write_raw(raw_path, raw or "")
         result.raw_file = str(raw_path.relative_to(snapshot_root))
         try:
-            parsed = device.parse(command, output=raw)
+            parsed = guarded_parse(device, os_name, command, raw)
+        except ParseRefused as exc:
+            parsed = None
+            result.status = "unparsed"
+            result.detail = exc.detail
         except Exception as exc:  # noqa: BLE001 - no parser is an expected case
             parsed = None
             result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"

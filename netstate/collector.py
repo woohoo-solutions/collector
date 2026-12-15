@@ -2167,12 +2167,13 @@ class DeviceResult:
     host_key_bits: int | None = None
     # How the device was reached, for whoever judges that access later (the
     # Collector records it and refuses none of it): the protocol the session
-    # ran over, every ssh option beyond the host-key policy, whether legacy
-    # algorithms were added by this run, how the host key came to be trusted,
+    # ran over, the legacy ssh options this run added, whether the testbed
+    # had options of its own (not what they say), how the host key is trusted,
     # the jump hosts on the way and the privilege level the session reached.
     # None of it is set for a device that was not logged into.
     access_protocol: str | None = None
     access_ssh_options: str | None = None
+    testbed_ssh_options: bool = False
     host_key_trust: str | None = None
     jump_hosts: tuple[str, ...] = ()
     privilege: str | None = None
@@ -2198,8 +2199,9 @@ class DeviceResult:
         """The access method as the manifest records it; every key always present."""
         return {
             "protocol": self.access_protocol,
-            "ssh_options": self.access_ssh_options,
-            "legacy_ssh_added": bool(self.ssh_options),
+            "ssh_options_added": self.access_ssh_options,
+            "testbed_ssh_options": self.testbed_ssh_options,
+            "legacy_ssh_added": bool(self.access_ssh_options),
             "relay": self.ssh_client,
             "host_key_bits": self.host_key_bits,
             "host_key_trust": self.host_key_trust,
@@ -3396,6 +3398,15 @@ def login_prompts(device, testbed=None) -> tuple[LoginPrompt, ...]:
 # words old and new. unicon's connection dialog answers it "yes" in every
 # plugin; a login DiscoNet opens answers it "no", first.
 HOST_KEY_QUESTION = r"continue connecting \(yes/no(/\[fingerprint\])?\)\?"
+# The same question as only OpenSSH asks it, for the answer "yes": its own
+# "authenticity of host" paragraph above, the question last in the buffer
+# with nothing typed after it. A banner that merely quotes the question does
+# not carry the paragraph, and one that copies both is not the last thing
+# printed once the device's own prompt follows it.
+HOST_KEY_QUESTION_WHOLE = (
+    r"The authenticity of host '[^'\r\n]+' can't be established\.[\s\S]{0,800}?"
+    r"Are you sure you want to continue connecting \(yes/no(?:/\[fingerprint\])?\)\?\s*\Z"
+)
 
 
 def _refuse_unknown_host_key(spawn) -> None:
@@ -3406,6 +3417,7 @@ def login_dialog(
     prompts: Iterable[LoginPrompt],
     accept_new_host_key: bool = False,
     accepted: Callable[[], None] | None = None,
+    answers: int = 1,
 ):
     """The unicon connect dialog for one login: the host-key answer, then the declared prompts.
 
@@ -3422,6 +3434,11 @@ def login_dialog(
     the jump host's client adds the key to its own known_hosts, and
     ``accepted`` is called so the run records that a key was taken on first
     use. A key that changed is never asked about: the client refuses it.
+    "yes" is typed only at OpenSSH's whole question (HOST_KEY_QUESTION_WHOLE)
+    and at most ``answers`` times in one login, once per client on the way:
+    asked again, it is left unanswered rather than typed at a device. The
+    caller asks for it only for a login that has such a client, a jump host
+    or a literal command; a session spawned here is never asked.
 
     ``loop_continue`` keeps the dialog running after an answer, because the
     banner is not the end of the login — the device prompt still has to be
@@ -3431,14 +3448,19 @@ def login_dialog(
     prompts = tuple(prompts)
     from unicon.eal.dialogs import Dialog, Statement  # imported late: heavy dependency
 
+    given = {"count": 0}
+
     def accept_unknown_host_key(spawn) -> None:
+        if given["count"] >= answers:
+            return
+        given["count"] += 1
         if accepted is not None:
             accepted()
         spawn.sendline("yes")
 
     statements = [
         Statement(
-            pattern=HOST_KEY_QUESTION,
+            pattern=HOST_KEY_QUESTION_WHOLE if accept_new_host_key else HOST_KEY_QUESTION,
             action=accept_unknown_host_key if accept_new_host_key else _refuse_unknown_host_key,
             loop_continue=True,
             # A key that was accepted is followed by the login, which gets
@@ -3922,24 +3944,39 @@ PREAUTH_CRYPTO_MARKERS = (
 SSH_PROTOCOL_ONE_MARKERS = ("protocol major versions differ",)
 SSH_PROTOCOL_ONE_BANNER = re.compile(r"^SSH-1\.(?!99)")
 
-# Nothing listens for SSH at all: the port is closed, filtered or unrouted.
-SSH_ABSENT_MARKERS = (
-    "connection refused",
-    "connection timed out",
-    "operation timed out",
-    "no route to host",
-    "network is unreachable",
+# What decides whether another way in may be tried is read from the ssh
+# client's own lines, each in the shape the client prints it, alone at the
+# start of a line. A word such as "connection refused" inside a device's
+# banner or a command's output is not one of them: text the device chose
+# must never be able to send a login to telnet.
+_CLIENT_LINE = r"(?im)^[ \t]*"
+# `ssh: connect to host 10.0.0.1 port 22: Connection refused`: nothing
+# listens for SSH at all; the port is closed, filtered or unrouted.
+SSH_ABSENT_LINE = re.compile(
+    _CLIENT_LINE + r"ssh: connect to host \S+ port \d+: (?:connection refused|connection timed out|"
+    r"operation timed out|no route to host|network is unreachable)\b"
 )
-
 # The server took the TCP connection and dropped it before or during the
 # banner: a VTY that does not allow ssh as transport input, an old stack that
 # dies on a current client's opening packet.
-SSH_CLOSED_MARKERS = (
-    "kex_exchange_identification",
-    "ssh_exchange_identification",
-    "connection closed by",
-    "connection reset by",
+SSH_CLOSED_LINE = re.compile(
+    _CLIENT_LINE + r"(?:(?:kex|ssh)_exchange_identification: |"
+    r"connection (?:closed|reset) by \S+ port \d+\s*$|"
+    r"ssh_dispatch_run_fatal: connection to \S+ port \d+: (?:connection |broken pipe))"
 )
+SSH_FATAL_LINE = re.compile(
+    _CLIENT_LINE + r"ssh_dispatch_run_fatal: connection to \S+ port \d+: (?P<reason>[^\r\n]*)"
+)
+SSH_NEGOTIATION_LINE = re.compile(
+    _CLIENT_LINE + r"(?:unable to negotiate with \S+ port \d+: no matching |"
+    r"no matching (?:key exchange method|host key type|cipher|mac) found|no hostkey alg\b)"
+)
+SSH_PROTOCOL_ONE_LINE = re.compile(_CLIENT_LINE + r"protocol major versions differ: \d+ vs\. \d+")
+# The Collector's own client, giving up before a session: `ssh: <address> port <n>: <reason>`.
+RELAY_REFUSAL_LINE = re.compile(_CLIENT_LINE + r"ssh: \S+ port \d+: \S")
+
+# unicon, when the program it was told to spawn is not on PATH.
+SPAWN_MISSING = re.compile(r"'(?P<program>ssh|telnet)' command not available")
 
 # A login or password prompt, the device's or the ssh client's own, alone on
 # its line with at most what was typed at it. Once one is in the dialog a
@@ -3949,6 +3986,9 @@ SSH_CLOSED_MARKERS = (
 CREDENTIAL_PROMPT = re.compile(
     r"(?im)^[^\n]*\b(?:password|passcode|passphrase|username|login)\s*:[ \t]*\S*[ \t]*$"
 )
+# unicon's own line once a login has been accepted and it starts on the
+# session: nothing a device prints carries its stamp.
+LOGIN_ACCEPTED = "initializing handle"
 
 # The kinds of failure that mean no SSH login was attempted, and the words
 # for each in a log line or a report.
@@ -3959,7 +3999,6 @@ NOSSH_PROTOCOL_ONE = "sshv1"
 NOSSH_ABSENT = "absent"
 NOSSH_CLOSED = "closed"
 NOSSH_CLIENT_MISSING = "no-client"
-NOSSH_USERNAME_MISSING = "no-username"
 SSH_FAILURE_LABELS = {
     NOSSH_SHORT_KEY: "OpenSSH refuses the device's short RSA host key",
     NOSSH_CRYPTO: "OpenSSH refused the device's key exchange",
@@ -3968,7 +4007,6 @@ SSH_FAILURE_LABELS = {
     NOSSH_ABSENT: "nothing answers on the SSH port",
     NOSSH_CLOSED: "the device closed the SSH connection before any key exchange",
     NOSSH_CLIENT_MISSING: "no ssh client is installed on this machine",
-    NOSSH_USERNAME_MISSING: "the credential has no username, which SSH needs",
 }
 
 
@@ -3978,6 +4016,17 @@ def credentials_reached(words: str) -> bool:
     return bool(CREDENTIAL_PROMPT.search(words)) or any(
         marker in lowered for marker in AUTH_REFUSAL_MARKERS
     )
+
+
+def login_accepted(dialog: str) -> bool:
+    """Did unicon get a session on the device itself, whatever then went wrong?
+
+    Its "initializing handle" line after the last hop: the same line above
+    it is a jump host's.
+    """
+    lines = (dialog or "").splitlines()
+    last_hop = max((index for index, line in enumerate(lines) if HOP_MARKER.search(line)), default=-1)
+    return any(UNICON_LOG_STAMP in line and LOGIN_ACCEPTED in line for line in lines[last_hop + 1:])
 
 
 def host_key_refused(transcript: str) -> bool:
@@ -3993,43 +4042,51 @@ def host_key_refused(transcript: str) -> bool:
     )
 
 
-def ssh_failure_kind(transcript: str, hops: int = 0) -> str | None:
+def hop_not_typed(dialog: str, hops: int) -> bool:
+    """Did the login end on a jump host, before the device was asked for at all?
+
+    unicon names each hop as it starts on it; a dialog that names fewer than
+    the jump hosts and the device ended on the way. A dialog naming none is
+    not unicon's own and proves nothing either way.
+    """
+    named = len(HOP_MARKER.findall(dialog or ""))
+    return bool(hops) and 0 < named <= hops
+
+
+def ssh_failure_kind(dialog: str, hops: int = 0) -> str | None:
     """Which failure before authentication the dialog shows, or None.
 
-    None wherever a credential may have been sent, the host key was refused,
-    or the dialog names nothing known: only a failure recognised here opens
-    another way in. Through ``hops`` jump hosts only the last hop's words
-    count, and only once that hop was typed: a jump host that could not be
-    reached itself is not a device without SSH.
+    ``dialog`` is the whole dialog of one login, not its tail: a password
+    asked for above a long banner still ends the ladder. None wherever a
+    credential may have been sent, a session was opened, the host key was
+    refused, or the dialog names nothing known: only a failure recognised
+    here, in the ssh client's own line (see SSH_ABSENT_LINE), opens another
+    way in. Through ``hops`` jump hosts only the last hop's words count, and
+    only once that hop was typed: a jump host that could not be logged into
+    itself is not a device without SSH.
     """
-    if host_key_refused(transcript):
+    if host_key_refused(dialog) or hop_not_typed(dialog, hops) or login_accepted(dialog):
         return None
-    hop_typed = not hops or len(HOP_MARKER.findall(transcript or "")) > hops
-    words = device_words(transcript)
+    hop_typed = not hops or len(HOP_MARKER.findall(dialog or "")) > hops
+    words = device_words(dialog)
     if credentials_reached(words):
         return None
-    lowered = words.lower()
-    for kind, markers in (
-        (NOSSH_SHORT_KEY, SHORT_HOST_KEY_MARKERS),
-        (NOSSH_NEGOTIATION, SSH_NEGOTIATION_MARKERS),
-        (NOSSH_CRYPTO, PREAUTH_CRYPTO_MARKERS),
-        (NOSSH_PROTOCOL_ONE, SSH_PROTOCOL_ONE_MARKERS),
-        (NOSSH_ABSENT, SSH_ABSENT_MARKERS),
-        (NOSSH_CLOSED, SSH_CLOSED_MARKERS),
-    ):
-        if any(marker in lowered for marker in markers):
-            # A refused or dropped connection is the device's only once the
-            # hop to it was typed; before that it is the jump host's own.
-            return kind if hop_typed or kind not in (NOSSH_ABSENT, NOSSH_CLOSED) else None
+    fatal = SSH_FATAL_LINE.search(words)
+    if fatal and "invalid key length" in fatal.group("reason").lower():
+        return NOSSH_SHORT_KEY
+    if SSH_NEGOTIATION_LINE.search(words):
+        return NOSSH_NEGOTIATION
+    if SSH_PROTOCOL_ONE_LINE.search(words):
+        return NOSSH_PROTOCOL_ONE
+    # A refused or dropped connection is the device's only once the hop to
+    # it was typed; before that it may be the jump host's own.
+    if SSH_ABSENT_LINE.search(words):
+        return NOSSH_ABSENT if hop_typed else None
+    if SSH_CLOSED_LINE.search(words):
+        return NOSSH_CLOSED if hop_typed else None
+    if fatal:
+        return NOSSH_CRYPTO
     return None
-
-
-class SshNotAttempted(CollectionError):
-    """No ssh session was spawned, for a reason known before any contact (``kind``)."""
-
-    def __init__(self, kind: str, message: str):
-        super().__init__(message)
-        self.kind = kind
 
 
 def line_password_only(device) -> bool:
@@ -4058,8 +4115,9 @@ def line_password_only(device) -> bool:
 def missing_clients(which: Callable[[str], Any] | None = None) -> list[str]:
     """What this machine lacks of the three programs a run spawns, one sentence each.
 
-    Said before the first login, so a run that cannot use a way in says so
-    once and plainly instead of failing device by device.
+    For the command line to say before the first login. Nothing that logs in
+    asks this: a login is refused for a missing program only when spawning it
+    failed (SPAWN_MISSING), so the engine behaves the same on every machine.
     """
     which = which or shutil.which
     notes: list[str] = []
@@ -4105,6 +4163,10 @@ USER_EXEC_GAP_DETAIL = (
     "not available in user EXEC: the device refused `enable`, and refused this "
     "command without it. A privilege gap, not a failure of the collection"
 )
+# Added to a command the platform called invalid input in a user-EXEC
+# session, where it is not one every device is known to have: it stays a
+# command the platform may simply lack.
+USER_EXEC_MAYBE_DETAIL = "the session was in user EXEC, so this may also be a matter of privilege"
 
 
 def _chain_text(exc: BaseException) -> str:
@@ -4139,15 +4201,18 @@ def unprivileged_failure(exc: BaseException, session_setup: Sequence[str]) -> st
     return None
 
 
-def telnet_hop(connection: Any, address: str) -> Callable[[], None] | str:
-    """Point a connection through a jump host at telnet; returns the undo, or why not.
+def telnet_hop(connection: Any, address: str) -> tuple[Callable[[], None], Any] | str:
+    """Point a connection through a jump host at telnet; (the undo, the proxy to type) or why not.
 
     With no literal command on the last hop, unicon types `telnet <address>
-    <port>` on the jump host by itself once the protocol says telnet. A hop
-    written as a literal ssh command is rewritten to `telnet <address>`.
+    <port>` on the jump host by itself once the protocol says telnet, and the
+    proxy to type is None. A hop written as a literal ssh command has to be
+    typed as `telnet <address>`: that rewritten proxy is returned and never
+    stored on the connection, where a crawl would copy it to every switch
+    this device names; the caller puts it there for the length of a connect.
     """
     proxy = connection.get("proxy")
-    saved = {key: connection.get(key) for key in ("protocol", "port", "proxy", "ssh_options")}
+    saved = {key: connection.get(key) for key in ("protocol", "port", "ssh_options")}
 
     def undo() -> None:
         for key, value in saved.items():
@@ -4156,6 +4221,7 @@ def telnet_hop(connection: Any, address: str) -> Callable[[], None] | str:
             else:
                 connection[key] = value
 
+    typed = None
     if isinstance(proxy, (list, tuple)) and proxy and hasattr(proxy[-1], "get") and proxy[-1].get("command"):
         command = str(proxy[-1]["command"]).strip()
         if not HOP_COMMAND.match(command) or not command.lower().startswith("ssh"):
@@ -4163,11 +4229,11 @@ def telnet_hop(connection: Any, address: str) -> Callable[[], None] | str:
                 "the jump host's command for this device is not an ssh command the "
                 "Collector can turn into telnet"
             )
-        connection["proxy"] = [*proxy[:-1], {**dict(proxy[-1]), "command": f"telnet {address}"}]
+        typed = [*proxy[:-1], {**dict(proxy[-1]), "command": f"telnet {address}"}]
     connection.pop("ssh_options", None)
     connection["protocol"] = TELNET
     connection["port"] = TELNET_PORT
-    return undo
+    return undo, typed
 
 
 RELAY_BEHIND_JUMP_HOST = (
@@ -4206,7 +4272,7 @@ def relay_connection(device, known_hosts: Path | str | None) -> RelayPlan | str:
     """
     connection = _cli_connection(device)
     if connection is None or not hasattr(connection, "get"):
-        return "the device has no ssh connection DiscoNet's own client could take over"
+        return "the device has no ssh connection the Collector's own client could take over"
     if str(connection.get("protocol") or "ssh").lower() != "ssh":
         return "the device's connection is not ssh"
     if proxy_names(device):
@@ -4529,7 +4595,7 @@ CONNECT_ERROR_LIMIT = 400
 DIALOG_TAIL_LINES = 40
 
 
-def connect_dialog_tail(path: str | None, start: int = 0) -> str:
+def connect_dialog_tail(path: str | None, start: int = 0, limit: int | None = DIALOG_TAIL_LINES) -> str:
     """The tail of unicon's SSH dialog, as it was written.
 
     Kept unredacted deliberately, and only ever held in memory: it is the
@@ -4541,7 +4607,9 @@ def connect_dialog_tail(path: str | None, start: int = 0) -> str:
 
     ``start`` is a byte offset to read from. unicon appends a rebuilt
     connection's dialog to the same file, and a second session's evidence is
-    what it wrote itself, not the tail of the first.
+    what it wrote itself, not the tail of the first. ``limit`` None reads
+    all of it: whether a credential was sent is decided on a login's whole
+    dialog, which a long banner must not be able to push out of sight.
     """
     if not path:
         return ""
@@ -4552,7 +4620,8 @@ def connect_dialog_tail(path: str | None, start: int = 0) -> str:
     except OSError as exc:
         log.debug("could not read the connection log %s: %s", path, exc)
         return ""
-    return "\n".join([line for line in lines if line.strip()][-DIALOG_TAIL_LINES:])
+    kept = [line for line in lines if line.strip()]
+    return "\n".join(kept if limit is None else kept[-limit:])
 
 
 def _dialog_size(path: str | None) -> int:
@@ -4709,8 +4778,9 @@ def _collect_device(
     known_hosts: Path | str | None = None,
     commands: Recollect | None = None,
     host_keys: str = hostkeys.STRICT,
-    first_use: dict[str, str] | None = None,
     tolerate_unprivileged: bool = False,
+    no_legacy_ssh: bool = False,
+    no_telnet: bool = False,
 ) -> DeviceResult:
     """Connect, run the allowlist, disconnect. Never raises for one device.
 
@@ -4735,8 +4805,8 @@ def _collect_device(
                 credential_set, secrets, outcome=outcome,
                 allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
                 known_hosts=known_hosts, commands=commands,
-                host_keys=host_keys, first_use=first_use,
-                tolerate_unprivileged=tolerate_unprivileged,
+                host_keys=host_keys, tolerate_unprivileged=tolerate_unprivileged,
+                no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet,
             )
         except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
             # The traceback goes to the log through RedactingFilter, as every
@@ -4756,9 +4826,9 @@ def _collect_device(
 # The two ways in that weaken a login, switched per run by the caller, and
 # per device or per testbed by `custom:`. The engine's own default is off;
 # the Collector's command line passes them on unless it is given
-# --no-legacy-ssh or --no-telnet. A `custom:` value of YAML's true or false
-# decides for its device whatever the run says, the device's before the
-# testbed's; a word that is neither decides nothing.
+# --no-legacy-ssh or --no-telnet, and those two are final for the run. Short
+# of that, a `custom:` value of YAML's true or false decides for its device,
+# the device's before the testbed's; a word that is neither decides nothing.
 ALLOW_LEGACY_SSH_KEY = "allow_legacy_ssh"
 ALLOW_TELNET_KEY = "allow_telnet"
 ALLOW_LEGACY_SSH_FLAG = "--allow-legacy-ssh"
@@ -4767,8 +4837,15 @@ NO_LEGACY_SSH_FLAG = "--no-legacy-ssh"
 NO_TELNET_FLAG = "--no-telnet"
 
 
-def opted_in(device, key: str, flag: bool = False) -> bool:
-    """Is ``key`` switched on for this device: by the device, the testbed or the run?"""
+def opted_in(device, key: str, flag: bool = False, never: bool = False) -> bool:
+    """Is ``key`` switched on for this device: by the device, the testbed or the run?
+
+    ``never`` is the run's explicit no (--no-telnet, --no-legacy-ssh): final,
+    whatever a `custom:` says. ``flag`` False is only "not asked for", which
+    a `custom:` true still switches on, as it always did.
+    """
+    if never:
+        return False
     for holder in (device, getattr(device, "testbed", None)):
         custom = getattr(holder, "custom", None) or {}
         value = custom.get(key) if hasattr(custom, "get") else None
@@ -4899,20 +4976,22 @@ def _run_device(
     known_hosts: Path | str | None = None,
     commands: Recollect | None = None,
     host_keys: str = hostkeys.STRICT,
-    first_use: dict[str, str] | None = None,
     tolerate_unprivileged: bool = False,
+    no_legacy_ssh: bool = False,
+    no_telnet: bool = False,
 ) -> DeviceResult:
-    # ``host_keys`` is the run's host-key policy (netstate.hostkeys) and
-    # ``first_use`` what the run's first-use step did, by address pattern.
+    # ``host_keys`` is the run's host-key policy (netstate.hostkeys).
     # ``tolerate_unprivileged`` keeps a session the device would not enable,
     # or whose terminal setup it refused, instead of reporting it unreachable.
+    # ``no_legacy_ssh`` and ``no_telnet`` are the run's final no to each way
+    # in, which no `custom:` overrides; the allow_ flags only ask for them.
     # Filled in place where the caller hands one in, so what was collected
     # survives an error that escapes from here.
     outcome = outcome if outcome is not None else DeviceResult(name=device.name, credential_set=credential_set)
     _warn_about_overridden_arguments(device)
     asked_for_second_enable = bool(double_enable) or wants_double_enable(device)
-    legacy_allowed = opted_in(device, ALLOW_LEGACY_SSH_KEY, allow_legacy_ssh)
-    telnet_allowed = opted_in(device, ALLOW_TELNET_KEY, allow_telnet)
+    legacy_allowed = opted_in(device, ALLOW_LEGACY_SSH_KEY, allow_legacy_ssh, never=no_legacy_ssh)
+    telnet_allowed = opted_in(device, ALLOW_TELNET_KEY, allow_telnet, never=no_telnet)
     secrets = tuple(secrets)
     transcript_path = snapshot_root / str(device.name) / CONNECT_LOG_TEMP
     try:
@@ -4942,21 +5021,6 @@ def _run_device(
     outcome.os = os_name
     outcome.platform = str(getattr(device, "platform", "") or "") or None
 
-    # The testbed says telnet, this machine would spawn it, and there is no
-    # telnet to spawn: said as that, not as an unreachable device.
-    declared = _cli_connection(device)
-    if (
-        hasattr(declared, "get") and str(declared.get("protocol") or "").lower() == TELNET
-        and not declared.get("command") and not proxy_names(device)
-        and shutil.which(TELNET) is None
-    ):
-        outcome.error = (
-            "not logged in: the testbed says telnet for this device, and no `telnet` client "
-            "is installed on this machine (install the telnet or inetutils-telnet package)"
-        )
-        log.warning("%s: %s", device.name, outcome.error)
-        return outcome
-
     try:
         plan = policy.plan_for(os_name, commands_for(commands, os_name))
     except (CollectionError, CommandNotAllowed) as exc:
@@ -4985,7 +5049,19 @@ def _run_device(
     # What the session came to, beyond open or not: whether a jump host's (or
     # a literal command's) ssh client was told yes about a new host key, and
     # how the session stands where it is not the platform's ordinary one.
-    session: dict[str, Any] = {"key_accepted": False, "user_exec": False, "manual_setup": False}
+    session: dict[str, Any] = {
+        "key_accepted": False, "user_exec": False, "manual_setup": False,
+        # Set once any login's dialog shows a credential asked for or a
+        # session opened: from then on no other way in is tried.
+        "credential_sent": False,
+        # The whole dialog of the login that failed last, for the ladder.
+        "dialog": "",
+    }
+    declared_connection = _cli_connection(device)
+    if hasattr(declared_connection, "get"):
+        session["testbed_ssh_options"] = bool(
+            hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
+        )
 
     def host_key_accepted() -> None:
         session["key_accepted"] = True
@@ -4995,10 +5071,17 @@ def _run_device(
             device.name,
         )
 
-    # Strict is asked for the way it always was, with the prompts alone.
+    # Strict is asked for the way it always was, with the prompts alone. So
+    # is a session this machine's own client opens under the pin file, which
+    # is never asked the question: "yes" is armed only where another ssh
+    # client is on the way, a jump host's or a literal command's, and once
+    # for each.
+    clients_on_the_way = len(proxy_names(device)) or (
+        1 if hasattr(declared_connection, "get") and declared_connection.get("command") else 0
+    )
     dialog = (
-        login_dialog(prompts, accept_new_host_key=True, accepted=host_key_accepted)
-        if host_keys == hostkeys.ACCEPT_NEW else login_dialog(prompts)
+        login_dialog(prompts, accept_new_host_key=True, accepted=host_key_accepted, answers=clients_on_the_way)
+        if host_keys == hostkeys.ACCEPT_NEW and clients_on_the_way else login_dialog(prompts)
     )
     if prompts:
         log.debug(
@@ -5049,7 +5132,19 @@ def _run_device(
         # jumphost interleave their output, and a session is not logged in
         # until it is privileged.
         echo = DialogEcho(transcript_path, str(device.name), secrets) if log_stdout else contextlib.nullcontext()
-        with gate, echo:
+        # A hop rewritten to telnet is on the connection only while unicon
+        # reads it: the testbed's own proxy is back before anything else,
+        # a crawl included, can copy it.
+        typed_proxy = session.get("hop_proxy")
+        hop_connection = _cli_connection(device) if typed_proxy else None
+        declared_proxy = hop_connection.get("proxy") if hop_connection is not None else None
+        if hop_connection is not None:
+            hop_connection["proxy"] = typed_proxy
+        with contextlib.ExitStack() as held:
+            if hop_connection is not None:
+                held.callback(hop_connection.__setitem__, "proxy", declared_proxy)
+            held.enter_context(gate)
+            held.enter_context(echo)
             device.connect(
                 # Never unicon's own: it prints the session unredacted. -v is
                 # the DialogEcho above.
@@ -5094,7 +5189,11 @@ def _run_device(
                     try:
                         _second_enable(device, command_timeout)
                     except SecondEnableError as refused:
-                        if not tolerate_unprivileged:
+                        # Only a refusal: an `enable` that timed out may be
+                        # sitting at its password prompt, and whatever is
+                        # typed next would be typed into that.
+                        cause = refused.__cause__
+                        if not tolerate_unprivileged or (cause is not None and is_timeout(cause)):
                             raise
                         # The login worked and the session is open: it stays,
                         # unprivileged, and collects what that allows.
@@ -5240,7 +5339,7 @@ def _run_device(
                 break
             if fix.family in families:
                 legacy_notes.append(
-                    f"DiscoNet added {added[-1]} and the ssh client refused the "
+                    f"the Collector added {added[-1]} and the ssh client refused the "
                     f"{fix.label} again, so the option never reached it — a proxy hop "
                     f"typed as a literal `command:` takes its options from that command"
                 )
@@ -5260,19 +5359,15 @@ def _run_device(
                 break
             added.append(fix.option)
             connection["ssh_options"] = " ".join(part for part in [original, *added] if part)
-            start = _dialog_size(connect_log)
+            session["ssh_added"] = " ".join(added)
             log.info(
                 "%s: the ssh client and the device share no %s (offered: %s); "
                 "logging in again with %s",
                 device.name, fix.label, ", ".join(fix.offered), fix.option,
             )
-            try:
-                open_session()
-            except Exception as again:  # noqa: BLE001 - read the dialog and decide
-                failure = again
-                path = _unicon_log_path(device, transcript_path)
-                transcript = connect_dialog_tail(path, start if path == connect_log else 0)
-                connect_log = path
+            again, said, connect_log = attempt(connect_log)
+            if again is not None:
+                failure, transcript = again, said
                 if any(marker in transcript.lower() for marker in UNKNOWN_SSH_OPTION_MARKERS):
                     legacy_notes.append(
                         f"this machine's ssh client does not know {fix.option} "
@@ -5282,6 +5377,7 @@ def _run_device(
                     )
                     added.pop()
                     connection["ssh_options"] = " ".join(part for part in [original, *added] if part)
+                    session["ssh_added"] = " ".join(added)
                     break
                 continue
             outcome.ssh_options = hostkeys.without_policy(connection["ssh_options"], known_hosts)
@@ -5314,97 +5410,113 @@ def _run_device(
             device.name, fix.label,
         )
 
-    def degraded_login(
-        failure: Exception, transcript: str, connect_log: str | None
-    ) -> tuple[Exception | None, str, str | None]:
-        """Log in again without the step the device refused after a login that worked.
-
-        A refused `enable` is followed by a session left in user EXEC; a
-        refused terminal command by a session whose setup is typed here, each
-        command on its own. The first login was accepted, so the second is no
-        guess at a credential, and the enable secret is not sent again.
-        """
-        kind = unprivileged_failure(failure, session_setup)
-        if kind is None or session["user_exec"] or (kind == "setup" and session["manual_setup"]):
-            return failure, transcript, connect_log
-        try:
-            device.destroy()
-        except Exception:  # noqa: BLE001 - reported as the refusal it was
-            log.debug("could not drop the connection to %s", device.name, exc_info=True)
-            return failure, transcript, connect_log
-        session["user_exec" if kind == "enable" else "manual_setup"] = True
-        start = _dialog_size(connect_log)
-        if kind == "enable":
-            log.warning(
-                "%s: logged in, and the device refused `enable` (%s); logging in again to "
-                "stay in user EXEC and collect what that allows",
-                device.name, summarise_error(failure, 160),
-            )
-        else:
-            log.warning(
-                "%s: logged in, and the device refused a session setup command; logging "
-                "in again to type the setup one command at a time", device.name,
-            )
-        try:
-            open_session()
-        except Exception as again:  # noqa: BLE001 - that login's failure is the report now
-            path = _unicon_log_path(device, transcript_path)
-            transcript = connect_dialog_tail(path, start if path == connect_log else 0)
-            legacy_notes.append(
-                "the device refused `enable` on the first login, and the login made again "
-                "to stay in user EXEC failed; what is reported is that login's failure"
-                if kind == "enable" else
-                "the device refused a session setup command on the first login, and the "
-                "login made again without it failed; what is reported is that login's failure"
-            )
-            return again, transcript, path
-        return None, transcript, connect_log
-
-    def pin_late(
-        failure: Exception, transcript: str, connect_log: str | None
-    ) -> tuple[Exception | None, str, str | None]:
-        """Pin a key the scan before the run missed, and log in again (accept-new only).
+    def pin_unpinned(whole: str) -> bool:
+        """Pin the key a login was just refused for, read now (accept-new only). True once pinned.
 
         The ssh client's refusal of an unpinned key is proof a server
-        answered, so the key is read once more with the login's own patience.
-        A refusal ends before any credential is sent; a key that changed is
-        not this refusal and is never touched here.
+        answered, so the key is read with the login's own patience and
+        pinned as accepted on first use. The address is the one the client
+        named, where it is this device's or one of its jump hosts' and the
+        session to it is this machine's. A refusal ends before any
+        credential is sent; a key that changed is not this refusal and is
+        never touched here.
         """
-        lowered = transcript.lower()
+        lowered = whole.lower()
         if (
             host_keys != hostkeys.ACCEPT_NEW or known_hosts is None
             or STRICT_REFUSAL_MARKER not in lowered
             or any(marker in lowered for marker in HOST_KEY_CHANGED_MARKERS)
         ):
-            return failure, transcript, connect_log
-        connection = _cli_connection(device)
-        if connection is None or not hostkeys.spawned_here(connection):
-            return failure, transcript, connect_log
-        address = _connection_ip(device)
-        try:
-            port = int(connection.get("port") or hostkeys.SSH_PORT)
-        except (TypeError, ValueError):
-            port = hostkeys.SSH_PORT
+            return False
+        named = UNPINNED_ADDRESS.findall(whole)
+        if not named:
+            return False
+        address, port = _address_and_port(named[-1])
+        testbed_devices = getattr(getattr(device, "testbed", None), "devices", None) or {}
+        on_the_way = [device, *(
+            testbed_devices[name] for name in proxy_names(device)
+            if hasattr(testbed_devices, "get") and testbed_devices.get(name) is not None
+        )]
+        mine = {(target.address, target.port): target for target in hostkeys.targets(on_the_way)}
+        target = mine.get((address, port))
+        if target is None:
+            return False
+        session["pin_tried"] = True
         keys = hostkeys.pin_first_use(
-            known_hosts, str(device.name), address, port,
+            known_hosts, target.device or str(device.name), address, port,
             timeout=max(int(connect_timeout), hostkeys.SLOW_SCAN_TIMEOUT),
         )
-        if not keys:
-            return failure, transcript, connect_log
-        if first_use is not None:
-            first_use[hostkeys.host_pattern(address, port)] = hostkeys.ACCEPTED_NEW
-        try:
-            device.destroy()
-        except Exception:  # noqa: BLE001 - reported as the refusal it was
-            log.debug("could not drop the connection to %s", device.name, exc_info=True)
-            return failure, transcript, connect_log
-        start = _dialog_size(connect_log)
-        try:
-            open_session()
-        except Exception as again:  # noqa: BLE001 - read the dialog and decide
-            path = _unicon_log_path(device, transcript_path)
-            return again, connect_dialog_tail(path, start if path == connect_log else 0), path
-        return None, transcript, connect_log
+        return bool(keys) or hostkeys.is_pinned(known_hosts, address, port)
+
+    def attempt(connect_log: str | None) -> tuple[Exception | None, str, str | None]:
+        """One login on the route as it stands, and the second logins that route is owed.
+
+        Every rung of the ladder logs in through here, so each of them gets
+        the same two repairs, once each: a key the ssh client refused as
+        unpinned is pinned and the login made again (accept-new), and a login
+        that worked and then met a refused `enable` or terminal command is
+        made again without that step (``tolerate_unprivileged``). Returns
+        what the last login raised (None for an open session), the tail of
+        its dialog, and where the dialog is. The whole dialog of a failed
+        login is kept in ``session`` and decides whether a credential was sent.
+        """
+        repaired: list[str] = []
+        while True:
+            start = _dialog_size(connect_log)
+            try:
+                open_session()
+            except Exception as failure:  # noqa: BLE001 - read the dialog and decide
+                path = _unicon_log_path(device, transcript_path)
+                offset = start if path == connect_log else 0
+                said = connect_dialog_tail(path, offset)
+                whole = connect_dialog_tail(path, offset, limit=None)
+                connect_log = path
+                session["dialog"] = whole
+                if credentials_reached(device_words(whole)) or login_accepted(whole):
+                    session["credential_sent"] = True
+                repair = None
+                if "pin" not in repaired and pin_unpinned(whole):
+                    repair = "pin"
+                elif tolerate_unprivileged:
+                    kind = unprivileged_failure(failure, session_setup)
+                    if kind == "enable" and not session["user_exec"]:
+                        repair = "enable"
+                    elif kind == "setup" and not session["manual_setup"] and not session["user_exec"]:
+                        repair = "setup"
+                if repair is not None:
+                    try:
+                        device.destroy()
+                    except Exception:  # noqa: BLE001 - reported as the failure it was
+                        log.debug("could not drop the connection to %s", device.name, exc_info=True)
+                        repair = None
+                if repair is None:
+                    if "enable" in repaired:
+                        legacy_notes.append(
+                            "the device refused `enable`, and the login made again to stay in "
+                            "user EXEC failed; what is reported is that login's failure"
+                        )
+                    elif "setup" in repaired:
+                        legacy_notes.append(
+                            "the device refused a session setup command, and the login made "
+                            "again without it failed; what is reported is that login's failure"
+                        )
+                    return failure, said, connect_log
+                repaired.append(repair)
+                if repair == "enable":
+                    session["user_exec"] = True
+                    log.warning(
+                        "%s: logged in, and the device refused `enable` (%s); logging in again "
+                        "the same way to stay in user EXEC and collect what that allows",
+                        device.name, summarise_error(failure, 160),
+                    )
+                elif repair == "setup":
+                    session["manual_setup"] = True
+                    log.warning(
+                        "%s: logged in, and the device refused a session setup command; logging "
+                        "in again to type the setup one command at a time", device.name,
+                    )
+                continue
+            return None, "", connect_log
 
     def relay_route(
         failure: Exception, transcript: str, connect_log: str | None, kind: str | None
@@ -5435,16 +5547,14 @@ def _run_device(
             log.debug("could not drop the connection to %s", device.name, exc_info=True)
             return failure, transcript, connect_log
         how.apply()
-        start = _dialog_size(connect_log)
         log.warning(
             "%s: %s; logging in through the Collector's own ssh client, held to the same "
             "pinned key", device.name, SSH_FAILURE_LABELS[kind],
         )
-        try:
-            open_session()
-        except Exception as again:  # noqa: BLE001 - the relay's own failure is the report now
-            path = _unicon_log_path(device, transcript_path)
-            transcript = connect_dialog_tail(path, start if path == connect_log else 0)
+        again, said, path = attempt(connect_log)
+        outcome.ssh_client = legacyssh.CLIENT_NAME
+        outcome.host_key_bits = how.bits
+        if again is not None:
             # The connection is ssh's again: what is tried next, telnet, must
             # not find the relay's command on it.
             how.undo()
@@ -5456,13 +5566,9 @@ def _run_device(
                 f"through the Collector's own ssh client ({legacyssh.CLIENT_NAME}) instead; what "
                 "is reported is that login's failure"
             )
-            outcome.ssh_client = legacyssh.CLIENT_NAME
-            outcome.host_key_bits = how.bits
-            return again, transcript, path
-        outcome.ssh_client = legacyssh.CLIENT_NAME
-        outcome.host_key_bits = how.bits
+            return again, said, path
         log.info("%s: logged in through %s", device.name, legacyssh.CLIENT_NAME)
-        return None, transcript, connect_log
+        return None, transcript, path
 
     def fall_back_to_telnet(
         failure: Exception, transcript: str, connect_log: str | None, kind: str | None
@@ -5486,11 +5592,14 @@ def _run_device(
         if not address or (hops and kind == NOSSH_CLIENT_MISSING):
             return failure, transcript, connect_log
         if not telnet_allowed:
-            # Not even the port is probed.
-            legacy_notes.append(
-                "telnet was not tried: it is switched off for this device — "
-                + opt_in_advice(NO_TELNET_FLAG, ALLOW_TELNET_KEY)
-            )
+            # Not even the port is probed. Said where it always was, after a
+            # refusal met directly that telnet could get past; and wherever
+            # the run itself said no, so the operator who said it reads why.
+            if no_telnet or (kind in (NOSSH_SHORT_KEY, NOSSH_NEGOTIATION) and not hops):
+                legacy_notes.append(
+                    "telnet was not tried: it is switched off for this device — "
+                    + opt_in_advice(NO_TELNET_FLAG, ALLOW_TELNET_KEY)
+                )
             return failure, transcript, connect_log
         if kind == NOSSH_NEGOTIATION and not legacy_allowed:
             # SSH with the algorithms the device offers would reach it, and
@@ -5501,89 +5610,96 @@ def _run_device(
                 "and a login is not sent in clear while an encrypted one is only switched off"
             )
             return failure, transcript, connect_log
-        undo: Callable[[], None] | str
+        saved = {key: connection.get(key) for key in ("protocol", "port", "ssh_options")}
+
+        def undo() -> None:
+            session.pop("hop_proxy", None)
+            for key, value in saved.items():
+                if value is None:
+                    connection.pop(key, None)
+                else:
+                    connection[key] = value
+
+        typed = None
         if hops:
-            undo = telnet_hop(connection, address)
-            if isinstance(undo, str):
-                legacy_notes.append(f"telnet was not tried through the jump host: {undo}")
+            planned = telnet_hop(connection, address)
+            if isinstance(planned, str):
+                legacy_notes.append(f"telnet was not tried through the jump host: {planned}")
                 return failure, transcript, connect_log
-        else:
-            if not port_answers(address, TELNET_PORT):
-                legacy_notes.append(f"TCP/{TELNET_PORT} did not answer, so telnet is not a way in either")
-                return failure, transcript, connect_log
-            if shutil.which(TELNET) is None:
-                legacy_notes.append(
-                    f"TCP/{TELNET_PORT} answers, and no `telnet` client is installed on this "
-                    f"machine to log in with (install the telnet or inetutils-telnet package)"
-                )
-                return failure, transcript, connect_log
-            saved = {key: connection.get(key) for key in ("protocol", "port", "ssh_options")}
-
-            def undo() -> None:
-                for key, value in saved.items():
-                    if value is None:
-                        connection.pop(key, None)
-                    else:
-                        connection[key] = value
-
+            typed = planned[1]
+        elif not port_answers(address, TELNET_PORT):
+            legacy_notes.append(f"TCP/{TELNET_PORT} did not answer, so telnet is not a way in either")
+            return failure, transcript, connect_log
         try:
             device.destroy()
         except Exception:  # noqa: BLE001 - reported as the refusal it was
             log.debug("could not drop the connection to %s", device.name, exc_info=True)
-            if hops:
-                undo()
+            undo()
             return failure, transcript, connect_log
-        if not hops:
-            connection.pop("ssh_options", None)
-            connection["protocol"] = TELNET
-            connection["port"] = TELNET_PORT
+        connection.pop("ssh_options", None)
+        connection["protocol"] = TELNET
+        connection["port"] = TELNET_PORT
+        if typed is not None:
+            session["hop_proxy"] = typed
         log.info(
             "%s: %s%s; logging in over telnet%s",
             device.name, SSH_FAILURE_LABELS[kind],
             "" if hops else f" and TCP/{TELNET_PORT} answers",
             f", typed on the jump host {hops[-1]}" if hops else "",
         )
-        try:
-            open_session()
-        except Exception as again:  # noqa: BLE001 - the ssh refusal stays the report
+        again, _said, path = attempt(connect_log)
+        if again is not None:
+            missing = SPAWN_MISSING.search(_chain_text(again))
             legacy_notes.append(
+                f"TCP/{TELNET_PORT} answers, and no `telnet` client is installed on this machine "
+                f"to log in with (install the telnet or inetutils-telnet package)"
+                if missing and not hops else
                 (f"telnet was typed on the jump host {hops[-1]}" if hops else f"TCP/{TELNET_PORT} answered")
                 + f", and the login over telnet failed too: {summarise_error(again, 200)}"
             )
             undo()
-            return failure, transcript, connect_log
+            return failure, transcript, path
         outcome.protocol = TELNET
         outcome.ssh_options = None
         outcome.ssh_client = None
         outcome.host_key_bits = None
+        session.pop("ssh_added", None)
         log.warning(
             "%s: logged in over telnet, because %s; the login crossed the network in "
             "clear. The testbed still says ssh",
             device.name, SSH_FAILURE_LABELS[kind],
         )
-        return None, transcript, connect_log
+        return None, transcript, path
 
-    def failure_kind(failure: Exception, transcript: str) -> str | None:
-        """What kind of pre-authentication failure this is; the SSH port is asked where the dialog is silent."""
-        if isinstance(failure, SshNotAttempted):
-            return failure.kind
-        hops = proxy_names(device)
+    def failure_kind(failure: Exception) -> str | None:
+        """What kind of pre-authentication failure the last login was, or None.
+
+        From the whole dialog of that login. Where it says nothing at all and
+        telnet could use the answer, the SSH port is asked once.
+        """
+        if session["credential_sent"]:
+            return None
         connection = _cli_connection(device)
         if connection is None or not hasattr(connection, "get") or (
             str(connection.get("protocol") or "ssh").lower() != "ssh"
         ):
             return None
-        kind = ssh_failure_kind(transcript, len(hops))
+        missing = SPAWN_MISSING.search(_chain_text(failure))
+        if missing:
+            return NOSSH_CLIENT_MISSING if missing.group("program") == "ssh" else None
+        hops = proxy_names(device)
+        whole = session["dialog"]
+        kind = ssh_failure_kind(whole, len(hops))
         if (
-            kind is not None or hops or host_key_refused(transcript)
-            or credentials_reached(device_words(transcript))
+            kind is not None or hops or host_key_refused(whole) or not telnet_allowed
             or not hostkeys.spawned_here(connection) or connection.get("command")
         ):
             return kind
         # The dialog names nothing: a connect cut off by its own timeout says
         # nothing at all. One TCP connect tells a port nobody listens on, and
         # the banner an SSH-1 server, from a device that is there and silent
-        # for a reason not known here.
+        # for a reason not known here. Asked only where telnet is allowed:
+        # nothing else could use the answer.
         address = _connection_ip(device)
         try:
             port = int(connection.get("port") or hostkeys.SSH_PORT)
@@ -5596,79 +5712,58 @@ def _run_device(
             return NOSSH_ABSENT
         return NOSSH_PROTOCOL_ONE if SSH_PROTOCOL_ONE_BANNER.match(banner or "") else None
 
-    def not_attempted() -> SshNotAttempted | None:
-        """A reason, known before anything is spawned, that no ssh session can be opened."""
-        connection = _cli_connection(device)
-        if connection is None or not hasattr(connection, "get") or connection.get("command"):
-            return None
-        if str(connection.get("protocol") or "ssh").lower() != "ssh":
-            return None
-        if line_password_only(device):
-            return SshNotAttempted(NOSSH_USERNAME_MISSING, (
-                "the testbed's default credential has a password and no username: that is a "
-                "line-password login, which only telnet has, and SSH cannot be tried without "
-                "a username"
-            ))
-        if shutil.which("ssh") is None:
-            return SshNotAttempted(NOSSH_CLIENT_MISSING, (
-                "no `ssh` client is installed on this machine (the openssh-client package)"
-            ))
-        return None
-
     # What the legacy-SSH retry has to add to a failure report, so the reader
     # is not told to add an option that was already tried.
     legacy_notes: list[str] = []
     transcript = ""
-    try:
-        skipped = not_attempted()
-        if skipped is not None:
-            raise skipped
-        open_session()
-    except Exception as exc:  # noqa: BLE001 - warn and continue with other devices
-        failure: Exception | None = exc
+    failure: Exception | None
+    failure, transcript, connect_log = attempt(None)
+    if failure is not None:
         # The transcript, not the exception, is where the cause is. unicon
         # raises `failed to connect to <name>` and nothing else, however loudly
-        # the ssh client complained on the way. Named apart from `dialog`
-        # above, which is the login dialog `open_session` still closes over.
-        connect_log = _unicon_log_path(device, transcript_path)
-        transcript = connect_dialog_tail(connect_log)
-        # A login that worked and then met a refused `enable` or terminal
-        # command is not a device to reach another way: it is logged into
-        # again without that step, where the run tolerates it.
-        if tolerate_unprivileged:
-            failure, transcript, connect_log = degraded_login(failure, transcript, connect_log)
-        if failure is not None:
-            failure, transcript, connect_log = pin_late(failure, transcript, connect_log)
-        # The order is fixed, strongest first, and every step below is taken
-        # only while no credential has been sent: SSH as the testbed has it,
-        # SSH with the legacy algorithms the device offered, the Collector's
-        # own ssh client, and telnet after every SSH route has failed.
-        if failure is not None and not isinstance(failure, SshNotAttempted):
+        # the ssh client complained on the way.
+        hops = proxy_names(device)
+        if hop_not_typed(session["dialog"], len(hops)):
+            # The login ended on a jump host: nothing was typed for this
+            # device, so nothing about it is known and no other way to it is
+            # tried on the strength of what the jump host's own port said.
+            legacy_notes.append(
+                f"the login ended on the way, at a jump host ({', '.join(hops)}): this device "
+                f"was never asked for, and no other way in to it was tried"
+            )
+        else:
+            # The order is fixed, strongest first, and every step below is
+            # taken only while no credential has been sent: SSH as the testbed
+            # has it, SSH with the legacy algorithms the device offered, the
+            # Collector's own ssh client, and telnet after every SSH route
+            # has failed.
             if legacy_allowed:
                 failure, transcript, connect_log = negotiate_legacy_ssh(failure, transcript, connect_log)
             else:
                 refuse_legacy_ssh(transcript)
-        if failure is not None:
-            kind = failure_kind(failure, transcript)
-            failure, transcript, connect_log = relay_route(failure, transcript, connect_log, kind)
-        if failure is not None:
-            # The relay's own dialog decides too: a password it asked for
-            # ends the ladder, a refusal before one does not.
-            if outcome.ssh_client and (
-                credentials_reached(device_words(transcript)) or host_key_refused(transcript)
-            ):
-                kind = None
-            failure, transcript, connect_log = fall_back_to_telnet(failure, transcript, connect_log, kind)
-        outcome.connect_log = connect_log
-    else:
-        failure = None
+            if failure is not None:
+                kind = failure_kind(failure)
+                failure, transcript, connect_log = relay_route(failure, transcript, connect_log, kind)
+            if failure is not None:
+                # The relay's own dialog decides too: a password it asked for
+                # ends the ladder, a refusal before one does not.
+                if session["credential_sent"] or host_key_refused(session["dialog"]):
+                    kind = None
+                failure, transcript, connect_log = fall_back_to_telnet(failure, transcript, connect_log, kind)
+    outcome.connect_log = connect_log
     if failure is not None:
         exc = failure
         # Not `.splitlines()[0]`: unicon's first line is "failed to connect to
         # <name>", which names nothing. What the device actually said is on the
         # lines after it, so the whole message is collapsed and kept.
-        if isinstance(exc, SshNotAttempted):
-            outcome.error = f"not logged in: {exc}"
+        missing = SPAWN_MISSING.search(_chain_text(exc))
+        if missing:
+            program = missing.group("program")
+            outcome.error = (
+                f"not logged in: no `{program}` client is installed on this machine "
+                + ("(the openssh-client package)" if program == "ssh"
+                   else "(install the telnet or inetutils-telnet package)")
+            )
         elif isinstance(exc, SecondEnableError):
             # The login worked. Saying "unreachable" here would send the reader
             # to the network and the credentials, which are both fine.
@@ -5689,6 +5784,18 @@ def _run_device(
             )
         if hint:
             outcome.error = f"{outcome.error} — {hint}"
+        if telnet_allowed and line_password_only(device) and outcome.protocol is None and (
+            str((_cli_connection(device) or {}).get("protocol") or "ssh").lower() == "ssh"
+        ):
+            # SSH always carries a username: given none, the ssh client logged
+            # in as whoever runs the Collector. Said, because nothing in the
+            # failure above names the credential as its cause.
+            legacy_notes.append(
+                "the testbed's default credential has a password and no username, so the ssh "
+                "client logged in under this machine's own user name; a device that asks for a "
+                "line password only is a telnet login (`protocol: telnet`, or telnet after SSH "
+                "that does not answer)"
+            )
         for note in legacy_notes:
             outcome.error = f"{outcome.error}; {note}"
         log.warning("%s unreachable: %s", device.name, outcome.error)
@@ -5755,7 +5862,7 @@ def _run_device(
         )
 
     outcome.connected = True
-    _record_access(device, outcome, session, os_name, known_hosts, first_use)
+    _record_access(device, outcome, session, os_name, known_hosts)
     log.info("%s connected (%s)", device.name, os_name)
     try:
         device.default.settings.EXEC_TIMEOUT = command_timeout
@@ -5832,20 +5939,26 @@ def _run_device(
 
 
 def _mark_privilege_gaps(outcome: DeviceResult) -> None:
-    """In a user-EXEC session, a command the device refused is a privilege gap.
+    """In a user-EXEC session, a refused command known to need privilege is a privilege gap.
 
-    The status stays what it was, so every reader of a manifest counts as it
-    did; the flag and the detail say why, and the summary counts them apart.
+    Known means the command no device of the OS lacks, its configuration
+    command and `show version` (PRIVILEGE_REFUSAL_DETAIL): its status stays
+    what it was, so every reader of a manifest counts as it did, and the
+    flag and the detail say why. Any other command the platform called
+    invalid input stays `unsupported` with its own detail, since an old image
+    may simply lack it; a hint is added that the session was unprivileged.
     """
     for result in outcome.commands:
-        if result.status == "unsupported" or result.detail == PRIVILEGE_REFUSAL_DETAIL:
+        if result.detail == PRIVILEGE_REFUSAL_DETAIL:
             result.privilege_gap = True
             result.detail = USER_EXEC_GAP_DETAIL
+        elif result.status == "unsupported" and USER_EXEC_MAYBE_DETAIL not in str(result.detail or ""):
+            result.detail = f"{result.detail}; {USER_EXEC_MAYBE_DETAIL}" if result.detail else USER_EXEC_MAYBE_DETAIL
 
 
 def _record_access(
     device, outcome: DeviceResult, session: Mapping[str, Any], os_name: str,
-    known_hosts: Path | str | None, first_use: Mapping[str, str] | None,
+    known_hosts: Path | str | None,
 ) -> None:
     """Write down how the open session was reached; nothing here judges it."""
     connection = _cli_connection(device)
@@ -5854,11 +5967,26 @@ def _record_access(
     outcome.jump_hosts = tuple(hops)
     literal = bool(get("command")) and not outcome.ssh_client
     protocol = str(get("protocol") or "ssh").lower()
-    outcome.access_protocol = "ssh" if outcome.ssh_client else "command" if literal else protocol
+    # What was typed, not what the block says: a hop written as a literal
+    # `telnet ...` command is a telnet login under any `protocol:`.
+    proxy = get("proxy")
+    last = proxy[-1] if isinstance(proxy, (list, tuple)) and proxy else None
+    hop_command = str(last.get("command") or "").strip().lower() if hasattr(last, "get") else ""
+    if outcome.ssh_client:
+        outcome.access_protocol = "ssh"
+    elif literal:
+        outcome.access_protocol = "command"
+    elif session.get("hop_proxy") or hop_command.startswith(TELNET):
+        outcome.access_protocol = TELNET
+    else:
+        outcome.access_protocol = protocol
     if outcome.access_protocol == "ssh":
-        outcome.access_ssh_options = hostkeys.without_policy(
-            str(get("ssh_options") or "") or None, known_hosts
-        )
+        # Only what this run added, which is the device's own offer. The
+        # testbed's options are the operator's text (a bastion's address, a
+        # login name, a key's path) and a manifest is exported as it is:
+        # that they exist is recorded, what they say is not.
+        outcome.access_ssh_options = session.get("ssh_added") or None
+        outcome.testbed_ssh_options = bool(session.get("testbed_ssh_options"))
     if outcome.access_protocol == TELNET:
         outcome.host_key_trust = None
     elif session.get("key_accepted"):
@@ -5867,15 +5995,16 @@ def _record_access(
         outcome.host_key_trust = "jump-host"
     elif literal:
         outcome.host_key_trust = "unmanaged"
+    elif known_hosts is None:
+        outcome.host_key_trust = None
     else:
         try:
             port = int(get("port") or hostkeys.SSH_PORT)
         except (TypeError, ValueError):
             port = hostkeys.SSH_PORT
-        how = (first_use or {}).get(hostkeys.host_pattern(_connection_ip(device), port))
-        outcome.host_key_trust = {
-            hostkeys.ACCEPTED_NEW: "accepted-new", "pinned": "confirmed",
-        }.get(str(how), "pinned")
+        # From the pin file, on every run: a key accepted unconfirmed last
+        # month is still unconfirmed today.
+        outcome.host_key_trust = hostkeys.pin_origin(known_hosts, _connection_ip(device), port)
     platform = platforms.platform_for(os_name)
     if session.get("user_exec") or session.get("unprivileged"):
         outcome.privilege = PRIVILEGE_USER_EXEC
@@ -6422,6 +6551,8 @@ def run_collect(
     recollect_of: str = "",
     host_keys: str = hostkeys.STRICT,
     tolerate_unprivileged: bool = False,
+    no_legacy_ssh: bool = False,
+    no_telnet: bool = False,
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
 
@@ -6477,9 +6608,13 @@ def run_collect(
     that differs from its pin is refused. ``host_keys`` says how a key gets
     pinned (:mod:`netstate.hostkeys`): "strict", the default here, pins only
     what ``confirm_host_key`` says yes to, and that is given only where
-    someone is at a terminal; "accept-new" pins a key on first contact
-    without asking and records that nobody confirmed it. Either is applied
-    before every wave of logins, a crawl's included.
+    someone is at a terminal, before every wave of logins, a crawl's
+    included; "accept-new" pins a key at the login that first meets it,
+    without asking, and records that nobody confirmed it.
+
+    ``no_legacy_ssh`` and ``no_telnet`` are the run's final no to those two
+    ways in: unlike leaving ``allow_legacy_ssh`` or ``allow_telnet`` off,
+    which a device's `custom:` may still switch on, nothing overrides them.
 
     ``tolerate_unprivileged`` keeps a device whose `enable` was refused, in
     user EXEC with what that allows, and one that refused a terminal setup
@@ -6601,14 +6736,11 @@ def run_collect(
 
     pins = Path(known_hosts) if known_hosts is not None else hostkeys.known_hosts_path(testbed_path)
     connection_policy = {
-        "allow_legacy_ssh": bool(allow_legacy_ssh),
-        "allow_telnet": bool(allow_telnet),
+        "allow_legacy_ssh": bool(allow_legacy_ssh) and not no_legacy_ssh,
+        "allow_telnet": bool(allow_telnet) and not no_telnet,
         "host_keys": host_keys,
         "known_hosts": str(pins),
     }
-    # What the first-use step did this run, by address pattern: read by each
-    # device's access record.
-    first_use: dict[str, str] = {}
 
     started = datetime.now(UTC)
     snapshot_root = _new_snapshot_root(base_dir, started)
@@ -6668,8 +6800,8 @@ def run_collect(
             )
         if host_keys == hostkeys.ACCEPT_NEW:
             log.info(
-                "host keys: a new key is accepted on first use and pinned in %s, recorded as "
-                "confirmed by nobody; a changed key is refused", pins,
+                "host keys: a new key is accepted at the login that first meets it and pinned "
+                "in %s, recorded as confirmed by nobody; a changed key is refused", pins,
             )
         else:
             log.info("host keys: strict, pinned in %s", pins)
@@ -6699,21 +6831,24 @@ def run_collect(
         def trust_first_use(names: Sequence[str]) -> None:
             """The first-use step for one wave of logins, before any of them starts.
 
-            Under accept-new every unpinned key is pinned without a question;
-            under strict each is asked about, where there is someone to ask.
-            A crawl's switches join the run wave by wave and get the same.
+            Under strict each unpinned key is asked about, where there is
+            someone to ask, one address after another: a question cannot be
+            put from a worker thread. Under accept-new nothing is read here:
+            the login that meets an unpinned key pins it (`pin_unpinned`), in
+            its own worker, so an estate of addresses with no SSH at all
+            costs no serial scan before the first login. A crawl's switches
+            join the run wave by wave and get the same either way.
             """
             for name in names:
                 hold_to_pins(testbed.devices[name])
-            confirm = hostkeys.accept_new if host_keys == hostkeys.ACCEPT_NEW else confirm_host_key
-            if confirm is None:
+            if host_keys == hostkeys.ACCEPT_NEW or confirm_host_key is None:
                 return
             reached = [testbed.devices[name] for name in names]
             reached += [
                 testbed.devices[hop] for name in names
                 for hop in proxy_names(testbed.devices[name]) if hop in testbed.devices
             ]
-            first_use.update(hostkeys.confirm_first_use(reached, pins, confirm))
+            hostkeys.confirm_first_use(reached, pins, confirm_host_key)
 
         if session_log:
             log.info(
@@ -6749,8 +6884,8 @@ def run_collect(
                     secrets, credential_sets.get(name),
                     allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
                     known_hosts=pins, commands=commands,
-                    host_keys=host_keys, first_use=first_use,
-                    tolerate_unprivileged=tolerate_unprivileged,
+                    host_keys=host_keys, tolerate_unprivileged=tolerate_unprivileged,
+                    no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet,
                 )
                 finished.append(result)
             finally:

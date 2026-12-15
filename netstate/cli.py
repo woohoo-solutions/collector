@@ -341,6 +341,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
             # defaults are the stricter ones another product relies on.
             allow_legacy_ssh=not args.no_legacy_ssh,
             allow_telnet=not args.no_telnet,
+            # An explicit no on the command line is final: no `custom:` in the
+            # testbed switches it back on.
+            no_legacy_ssh=bool(args.no_legacy_ssh),
+            no_telnet=bool(args.no_telnet),
             host_keys=hostkeys.STRICT if strict else hostkeys.ACCEPT_NEW,
             confirm_host_key=_confirm_host_key if strict and sys.stdin.isatty() else None,
             tolerate_unprivileged=True,

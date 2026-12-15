@@ -14,13 +14,17 @@ the new position explicitly.
 
 - **Legacy SSH algorithms and Telnet are tried by default.** `--no-legacy-ssh`
   and `--no-telnet` switch them off. `--allow-legacy-ssh` and `--allow-telnet`
-  are still accepted and change nothing. `allow_legacy_ssh` / `allow_telnet`
-  under a device's or the testbed's `custom:` now decide for that device
-  either way: `false` switches a way in off whatever the run says.
+  are still accepted and change nothing. `--no-legacy-ssh` and `--no-telnet`
+  are final for the run: no `custom:` in a testbed switches them back on.
+  Short of that, `allow_legacy_ssh` / `allow_telnet` under a device's or the
+  testbed's `custom:` decide for that device either way, so `false` switches
+  a way in off for one device.
 - **The order is fixed: SSH, SSH with the legacy algorithms the device
   offered, the Collector's own SSH client, Telnet last.** Telnet is tried
   only after every SSH route failed before a credential was sent; never after
-  a password prompt, a refused login or a refused host key. With
+  a password prompt, a refused login, an opened session or a refused host
+  key, and that is decided on the whole dialog of the login and on the ssh
+  client's own lines, never on words a device prints. With
   `--no-legacy-ssh`, a device that only needs legacy algorithms is reported,
   not logged into in clear: before, with Telnet allowed and legacy not, it
   was sent to Telnet.
@@ -35,31 +39,48 @@ the new position explicitly.
   one TCP connect when the dialog says nothing) or an SSH-1-only server
   ("Protocol major versions differ", or an `SSH-1.x` banner), when TCP/23
   answers. A missing `ssh`, `ssh-keyscan` or `telnet` program is said at the
-  start of the run and in the device's report.
+  start of the run by the command line, and in the device's report when
+  spawning it failed; the engine itself never asks the machine what is
+  installed.
 - **A new host key is pinned on first use without a question**, with or
   without a terminal, and `known_hosts` records it as accepted on first use
-  and confirmed by nobody. A changed key is still refused, and nothing else
-  is tried after it. `--strict-host-keys` restores the prompt per device.
-  The first-use step now runs before every `--crawl` wave. A key the first
-  5-second read missed is read again patiently where the port answers, and
-  once more when the login itself is refused as unpinned.
+  and confirmed by nobody. It is pinned by the login that first meets it, on
+  whichever rung that is and for a jump host's own key too: the ssh client's
+  refusal of an unpinned key is followed by one patient read, the pin, and
+  the same login again. Nothing is scanned before the logins, so addresses
+  with no SSH cost no wait, and a `--crawl` wave gets the same as any other.
+  A changed key is still refused, and nothing else is tried after it.
+  `--strict-host-keys` restores the prompt per device, now before every
+  `--crawl` wave too, with a second, patient read of a slow device's key.
 - **Jump host**: its SSH client's "continue connecting (yes/no)?" is answered
-  yes on first use and recorded (no under `--strict-host-keys`); Telnet is
-  typed on the jump host where SSH to the device is refused, closed or SSH-1
-  only. A hop that never answers at all is not typed a second time as Telnet.
+  yes on first use and recorded (no under `--strict-host-keys`), only at
+  OpenSSH's whole question, once per client on the way, and only for a login
+  that has a jump host or a literal command. Telnet is typed on the jump
+  host where SSH to the device is refused, closed or SSH-1 only; a hop
+  written as a literal ssh command is typed as telnet for that login only
+  and stays as written in the testbed. A hop that never answers at all is
+  not typed a second time as Telnet, and a login that ended on the jump host
+  itself tries no other way in to the device.
 - **User EXEC**: a device that refuses `enable`, or has no enable secret that
-  works, is logged into again and left in user EXEC; it is collected, and the
-  commands it refuses are marked `privilege_gap` and counted apart
-  (`commands_privilege_gap`), their status unchanged. A refused terminal
-  setup command (`terminal width 0`) no longer loses the device. A second
-  `enable` that fails keeps the session it has.
-- **A credential with a password and no username** (a VTY line password) is
-  logged into over Telnet; SSH is no longer spawned as the local user for it.
+  works, is logged into again the same way (SSH, legacy SSH, the relay or
+  Telnet, whichever reached it) and left in user EXEC; it is collected. A
+  refused command known to need privilege (the configuration command,
+  `show version`) is marked `privilege_gap` and counted apart
+  (`commands_privilege_gap`), its status unchanged; any other command the
+  device calls invalid input stays `unsupported`, with a note that the
+  session was unprivileged. A refused terminal setup command
+  (`terminal width 0`) no longer loses the device. A second `enable` the
+  device refuses keeps the session it has; one that times out does not.
+- **A credential with a password and no username** (a VTY line password)
+  reaches Telnet as any device does, after SSH that is not there; where SSH
+  asked for a password instead, the report names the credential as the cause.
 - **The manifest records the access method per connected device** under
-  `access`: protocol, SSH options beyond the host-key policy, whether legacy
-  algorithms were added, the relay, the host key's size and how it came to be
-  trusted, the jump hosts, the privilege level reached and any setup command
-  refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
+  `access`: protocol as typed, the legacy SSH options the run added, whether
+  the testbed had SSH options of its own (never their text, which an export
+  would carry), the relay, the host key's size and how its pin came to be
+  (`accepted-new-unconfirmed`, `confirmed`, `shown-not-confirmed`,
+  `pinned-by-hand`, read from `known_hosts` on every run), the jump hosts,
+  the privilege level reached and any setup command refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
   additive: archives and manifests written by earlier releases read as before.
 
 ## 0.4.5

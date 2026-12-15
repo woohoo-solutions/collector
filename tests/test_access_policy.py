@@ -32,10 +32,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from netstate import collector, hostkeys, legacyssh
+from netstate import collector, export, hostkeys, legacyssh
 from netstate.collector import CommandPolicy, CommandResult, DeviceResult, Snapshot
 from tests.test_collector_enable import (
     CONNECT_FAILED,
+    HOSTKEY_REFUSED,
     KEX_OPTION,
     KEX_REFUSED,
     LOGIN_REFUSED,
@@ -75,6 +76,11 @@ WIDTH_REFUSED = RuntimeError(
     "patterns matched in the output:', 'terminal width 0\\r\\n% Invalid input detected at marker.'))"
 )
 INVALID_INPUT = RuntimeError("sub_command failure: % Invalid input detected at '^' marker.")
+# What unicon raises when the program it was told to spawn is not on PATH
+# (unicon 26.10, checked against the real thing with an empty PATH).
+NO_SSH_PROGRAM = RuntimeError("SpawnInitError: 'ssh' command not available. Please fix your PATH env")
+NO_TELNET_PROGRAM = RuntimeError("SpawnInitError: 'telnet' command not available. Please fix your PATH env")
+ACCEPTED = "2026-11-06 10:00:02,000: %UNICON-INFO: +++ initializing handle +++\n"
 
 
 class SteppingDevice(RecordingDevice):
@@ -111,7 +117,9 @@ class LadderTestCase(DoubleEnableTestCase):
             patcher = mock.patch.object(collector, name, return_value=value)
             self.patched[name] = patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(collector.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
+        # The engine asks this machine for no program: what a login does is
+        # the same on a host with no ssh or telnet installed.
+        patcher = mock.patch.object(collector.shutil, "which", side_effect=AssertionError("asked the host for a program"))
         self.which = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -232,9 +240,32 @@ class TheTestbedCanSwitchAWayInOffForOneDevice(LadderTestCase):
         outcome = self.collect(device)
 
         self.assertEqual(device.commands, ["<connect>"])
-        self.assertIn("telnet was not tried: it is switched off for this device", outcome.error)
+        self.assertIsNone(outcome.protocol)
         self.patched["port_answers"].assert_not_called()
 
+    def test_the_run_s_explicit_no_is_final_whatever_custom_says(self):
+        # --no-telnet / --no-legacy-ssh: `custom: true` in a testbed must not
+        # quietly switch back on what the operator switched off for the run.
+        device = self.device(PORT_CLOSED, errors=[CONNECT_FAILED], custom={"allow_telnet": True})
+        outcome = self.collect(device, allow_telnet=False, no_telnet=True)
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertIsNone(outcome.protocol)
+        self.patched["port_answers"].assert_not_called()
+        self.assertIn("telnet was not tried: it is switched off for this device", outcome.error)
+
+        device = self.device(KEX_REFUSED, errors=[CONNECT_FAILED], custom={"allow_legacy_ssh": True})
+        outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True, no_telnet=True)
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertIsNone(outcome.ssh_options)
+
+        testbed = SimpleNamespace(custom={"allow_telnet": True})
+        self.assertFalse(collector.opted_in(RecordingDevice(testbed=testbed), "allow_telnet", False, never=True))
+
+    def test_merely_not_asking_still_lets_custom_switch_it_on_as_it_always_did(self):
+        # The engine's own default, for a caller that is not the command line.
+        device = self.device(PORT_CLOSED, "sw-1#\n", errors=[CONNECT_FAILED, None], custom={"allow_telnet": True})
+        outcome = self.collect(device, allow_telnet=False)
+        self.assertEqual(outcome.protocol, "telnet")
     def test_the_device_s_word_comes_before_the_testbed_s(self):
         testbed = SimpleNamespace(custom={"allow_legacy_ssh": False})
         self.assertFalse(collector.opted_in(RecordingDevice(testbed=testbed), "allow_legacy_ssh", True))
@@ -381,19 +412,18 @@ class TelnetWhenSshIsSimplyNotThere(LadderTestCase):
         self.assertIn("TCP/23 did not answer, so telnet is not a way in either", outcome.error)
 
     def test_no_telnet_program_on_this_machine_is_said_plainly(self):
-        self.which.side_effect = lambda name: None if name == "telnet" else f"/usr/bin/{name}"
-        device = self.device(PORT_CLOSED, errors=[CONNECT_FAILED])
+        # Found by trying: unicon says the program is not there.
+        device = self.device(PORT_CLOSED, "", errors=[CONNECT_FAILED, NO_TELNET_PROGRAM])
+        outcome = self.collect(device)
+        self.assertFalse(outcome.connected)
+        self.assertIn("TCP/23 answers, and no `telnet` client is installed on this machine", outcome.error)
+        self.assertEqual(device.connections["cli"], {"protocol": "ssh", "ip": ADDRESS})
+    def test_a_testbed_that_says_telnet_with_no_telnet_program_says_which_program(self):
+        device = self.device("", errors=[NO_TELNET_PROGRAM], connection={"protocol": "telnet", "ip": ADDRESS})
         outcome = self.collect(device)
         self.assertEqual(device.commands, ["<connect>"])
-        self.assertIn("TCP/23 answers, and no `telnet` client is installed on this machine", outcome.error)
-
-    def test_a_testbed_that_says_telnet_with_no_telnet_program_is_said_before_any_spawn(self):
-        self.which.side_effect = lambda name: None if name == "telnet" else f"/usr/bin/{name}"
-        device = self.device(connection={"protocol": "telnet", "ip": ADDRESS})
-        outcome = self.collect(device)
-        self.assertEqual(device.commands, [])
-        self.assertIn("the testbed says telnet for this device, and no `telnet` client is installed", outcome.error)
-
+        self.assertTrue(outcome.error.startswith(
+            "not logged in: no `telnet` client is installed on this machine"), outcome.error)
     def test_a_failed_telnet_login_puts_the_connection_back_and_reports_both(self):
         device = self.device(PORT_CLOSED, "Username: \n", errors=[CONNECT_FAILED, RuntimeError("no prompt")])
         outcome = self.collect(device)
@@ -402,24 +432,33 @@ class TelnetWhenSshIsSimplyNotThere(LadderTestCase):
         self.assertIn("TCP/23 answered, and the login over telnet failed too", outcome.error)
         self.assertIsNone(outcome.protocol)
 
-    def test_no_ssh_program_on_this_machine_goes_to_the_relay_without_spawning(self):
-        self.which.side_effect = lambda name: None if name == "ssh" else f"/usr/bin/{name}"
-        device = self.device("sw-1#\n", errors=[None])
+    def test_no_ssh_program_on_this_machine_goes_on_to_the_relay(self):
+        device = self.device("", "sw-1#\n", errors=[NO_SSH_PROGRAM, None])
         self.relay(device)
         outcome = self.collect(device)
         self.assertTrue(outcome.connected)
-        self.assertEqual([step["command"] for step in device.steps], ["the-relay-command"])
-
+        self.assertEqual([step["command"] for step in device.steps], [None, "the-relay-command"])
+        self.patched["probe_address"].assert_not_called()
     def test_no_ssh_program_and_no_other_way_in_says_which_program_is_missing(self):
-        self.which.side_effect = lambda name: None if name == "ssh" else f"/usr/bin/{name}"
         self.patched["port_answers"].return_value = False
-        device = self.device()
+        device = self.device("", errors=[NO_SSH_PROGRAM])
         outcome = self.collect(device)
-        self.assertEqual(device.commands, [])
+        self.assertEqual(device.commands, ["<connect>"])
         self.assertTrue(outcome.error.startswith(
             "not logged in: no `ssh` client is installed on this machine (the openssh-client package)"
         ), outcome.error)
 
+    def test_the_engine_never_asks_this_machine_which_programs_it_has(self):
+        # Every login in this file runs with shutil.which failing the test;
+        # here, the plain ones: ssh, declared telnet, and a telnet fallback.
+        for connection, dialogs, errors in (
+            ({"protocol": "ssh", "ip": ADDRESS}, ["pe-1#\n"], [None]),
+            ({"protocol": "telnet", "ip": ADDRESS}, ["sw-1#\n"], [None]),
+            ({"protocol": "ssh", "ip": ADDRESS}, [PORT_CLOSED, "sw-1#\n"], [CONNECT_FAILED, None]),
+        ):
+            device = self.device(*dialogs, errors=errors, connection=connection)
+            self.assertTrue(self.collect(device).connected)
+        self.which.assert_not_called()
     def test_the_three_programs_are_checked_for_at_start_up(self):
         self.assertEqual(collector.missing_clients(lambda name: f"/usr/bin/{name}"), [])
         notes = collector.missing_clients(lambda name: None)
@@ -433,23 +472,33 @@ class ALinePasswordWithNoUsername(LadderTestCase):
 
     CREDENTIALS = {"default": {"password": "line-secret"}, "enable": {"password": "enable-secret"}}
 
-    def test_ssh_is_never_spawned_as_whoever_runs_the_collector(self):
-        device = self.device("Password: \nsw-1>\n", errors=[None], credentials=self.CREDENTIALS)
+    def test_ssh_is_tried_first_as_it_always_was_and_telnet_follows_where_ssh_is_not_there(self):
+        # A VTY with a line password has no SSH: the port is closed, and
+        # telnet is the next thing tried, as for any device.
+        device = self.device(PORT_CLOSED, "Password: \nsw-1>\n", errors=[CONNECT_FAILED, None],
+                             credentials=self.CREDENTIALS)
         outcome = self.collect(device)
 
         self.assertTrue(outcome.connected)
-        self.assertEqual([step["protocol"] for step in device.steps], ["telnet"])
+        self.assertEqual([step["protocol"] for step in device.steps], ["ssh", "telnet"])
         self.assertEqual(outcome.protocol, "telnet")
 
-    def test_with_telnet_switched_off_the_report_says_what_the_credential_is(self):
-        device = self.device(credentials=self.CREDENTIALS)
-        outcome = self.collect(device, allow_telnet=False)
+    def test_the_engine_s_own_defaults_do_exactly_what_they_did(self):
+        device = self.device("pe-1#\n", errors=[None], credentials=self.CREDENTIALS)
+        outcome = self.collect(device, allow_telnet=False, allow_legacy_ssh=False, tolerate_unprivileged=False)
+        self.assertTrue(outcome.connected)
+        self.assertEqual([step["protocol"] for step in device.steps], ["ssh"])
+    def test_where_ssh_asked_for_a_password_nothing_goes_to_telnet_and_the_report_names_the_credential(self):
+        # The ssh client ran under this machine's own user and was asked for
+        # a password: a credential was sent, so the ladder is over.
+        device = self.device(f"root@{ADDRESS}'s password: \nPermission denied, please try again.\n",
+                             errors=[CONNECT_FAILED], credentials=self.CREDENTIALS)
+        outcome = self.collect(device)
 
-        self.assertEqual(device.commands, [])
-        self.assertIn("not logged in: the testbed's default credential has a password and no username: "
-                      "that is a line-password login, which only telnet has", outcome.error)
-        self.assertIn("telnet was not tried: it is switched off for this device", outcome.error)
-
+        self.assertEqual(device.commands, ["<connect>"])
+        self.patched["port_answers"].assert_not_called()
+        self.assertIn("the testbed's default credential has a password and no username, so the ssh client "
+                      "logged in under this machine's own user name", outcome.error)
     def test_a_testbed_that_says_telnet_logs_in_with_the_password_alone(self):
         device = self.device("Password: \nsw-1>\n", errors=[None], credentials=self.CREDENTIALS,
                              connection={"protocol": "telnet", "ip": ADDRESS})
@@ -566,6 +615,7 @@ class TheLoginDialogAnswersTheHostKeyQuestion(unittest.TestCase):
         strict = collector.login_dialog(())
         strict.statements[0].action(spawn)
         spawn.sendline.assert_called_once_with("no")
+        self.assertEqual(strict.statements[0].pattern, collector.HOST_KEY_QUESTION)
 
         told: list[str] = []
         spawn = mock.Mock()
@@ -573,9 +623,40 @@ class TheLoginDialogAnswersTheHostKeyQuestion(unittest.TestCase):
         accepting.statements[0].action(spawn)
         spawn.sendline.assert_called_once_with("yes")
         self.assertEqual(told, ["yes"])
-        for dialog in (strict, accepting):
-            self.assertEqual(dialog.statements[0].pattern, collector.HOST_KEY_QUESTION)
+        self.assertEqual(accepting.statements[0].pattern, collector.HOST_KEY_QUESTION_WHOLE)
 
+    @unittest.skipUnless(HAVE_UNICON, "builds a real unicon Dialog")
+    def test_yes_is_typed_at_most_once_for_each_client_on_the_way(self):
+        told: list[str] = []
+        spawn = mock.Mock()
+        dialog = collector.login_dialog((), accept_new_host_key=True, accepted=lambda: told.append("yes"), answers=2)
+        for _ in range(5):
+            dialog.statements[0].action(spawn)
+        self.assertEqual(spawn.sendline.call_count, 2)
+        self.assertEqual(told, ["yes", "yes"])
+
+    def test_yes_needs_openssh_s_whole_question_last_in_the_buffer(self):
+        import re
+
+        whole = re.compile(collector.HOST_KEY_QUESTION_WHOLE)
+        for fingerprint in ("(yes/no)? ", "(yes/no/[fingerprint])? "):
+            asked = (
+                "The authenticity of host '192.0.2.12 (192.0.2.12)' can't be established.\r\n"
+                "RSA key fingerprint is SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8.\r\n"
+                "This key is not known by any other names.\r\n"
+                f"Are you sure you want to continue connecting {fingerprint}"
+            )
+            self.assertTrue(whole.search(asked), asked)
+            self.assertTrue(whole.search("jump$ ssh -l netops 192.0.2.12\r\n" + asked))
+        # A device's banner quoting the question, with a prompt after it or
+        # without OpenSSH's paragraph above it, is not the question.
+        for banner in (
+            "Unauthorised access prohibited. Do you want to continue connecting (yes/no)? \r\nPassword: ",
+            "Are you sure you want to continue connecting (yes/no)? ",
+            "The authenticity of host 'x' can't be established.\r\nAre you sure you want to continue "
+            "connecting (yes/no)? \r\nUsername: ",
+        ):
+            self.assertIsNone(whole.search(banner), banner)
     def test_the_question_is_openssh_s_in_both_its_wordings(self):
         import re
 
@@ -605,26 +686,78 @@ class AChangedKeyIsRefusedUnderEveryPolicy(LadderTestCase):
             self.assertIsNone(collector.ssh_failure_kind(dialog))
 
 
-class AKeyTheFirstScanMissedIsPinnedAtTheLogin(LadderTestCase):
-    def test_under_accept_new_the_refusal_is_followed_by_a_patient_read_and_one_more_login(self):
-        pins = self.root / "known_hosts"
-        first_use: dict[str, str] = {}
-        device = self.device(KEY_UNPINNED, "pe-1#\n", errors=[CONNECT_FAILED, None])
-
+class ANewKeyIsPinnedAtTheLoginThatMeetsIt(LadderTestCase):
+    def scanning(self, seen=None):
         def late(address, port, timeout):
             self.assertGreaterEqual(timeout, hostkeys.SLOW_SCAN_TIMEOUT)
+            if seen is not None:
+                seen.append((address, port))
             return scanned(address, port)
 
-        with mock.patch.object(hostkeys, "scan", side_effect=late):
-            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins, first_use=first_use)
+        return mock.patch.object(hostkeys, "scan", side_effect=late)
+
+    def test_under_accept_new_the_refusal_is_followed_by_a_patient_read_and_one_more_login(self):
+        pins = self.root / "known_hosts"
+        device = self.device(KEY_UNPINNED, "pe-1#\n", errors=[CONNECT_FAILED, None])
+        with self.scanning():
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
 
         self.assertTrue(outcome.connected)
         self.assertEqual(device.commands[:3], ["<connect>", "<destroy>", "<connect>"])
         self.assertTrue(hostkeys.is_pinned(pins, ADDRESS))
         self.assertIn("accepted on first use", pins.read_text())
-        self.assertEqual(first_use, {ADDRESS: "accepted-new"})
-        self.assertEqual(outcome.as_dict()["access"]["host_key_trust"], "accepted-new")
+        self.assertEqual(outcome.as_dict()["access"]["host_key_trust"], "accepted-new-unconfirmed")
 
+    def test_on_the_legacy_rung_too_where_an_old_device_is_first_refused_as_unpinned(self):
+        # The refusal for the key only appears once the client can negotiate.
+        pins = self.root / "known_hosts"
+        device = self.device(KEX_REFUSED, KEY_UNPINNED, "sw-1#\n", errors=[CONNECT_FAILED, CONNECT_FAILED, None])
+        with self.scanning():
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertEqual([bool(step["ssh_options"]) for step in device.steps], [False, True, True])
+        self.assertEqual(outcome.ssh_options, KEX_OPTION)
+        self.assertTrue(hostkeys.is_pinned(pins, ADDRESS))
+        self.patched["port_answers"].assert_not_called()
+
+    def test_on_the_relay_rung_too(self):
+        pins = self.root / "known_hosts"
+        device = self.device(SHORT_HOST_KEY, KEY_UNPINNED, "sw-1#\n", errors=[CONNECT_FAILED, CONNECT_FAILED, None])
+        self.relay(device)
+        with self.scanning():
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertEqual([step["command"] for step in device.steps], [None, "the-relay-command", "the-relay-command"])
+        self.assertEqual(outcome.ssh_client, legacyssh.CLIENT_NAME)
+
+    def test_a_jump_host_s_own_key_is_pinned_under_the_jump_host_s_address(self):
+        pins = self.root / "known_hosts"
+        jump = SimpleNamespace(name="jumphost", connections={"cli": {"protocol": "ssh", "ip": "192.0.2.1"}})
+        testbed = SimpleNamespace(custom={}, devices={"jumphost": jump})
+        refused = ("No ED25519 host key is known for 192.0.2.1 and you have requested strict checking.\n"
+                   "Host key verification failed.\n")
+        device = self.device(refused, HOP_TYPED + "pe-1#\n", errors=[CONNECT_FAILED, None], testbed=testbed,
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"})
+        seen: list = []
+        with self.scanning(seen):
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertEqual(seen, [("192.0.2.1", 22)])
+        self.assertTrue(hostkeys.is_pinned(pins, "192.0.2.1"))
+        self.assertFalse(hostkeys.is_pinned(pins, ADDRESS))
+        self.assertIn("# jumphost: pinned by DiscoNet", pins.read_text())
+
+    def test_an_address_the_client_names_that_is_not_this_login_s_is_never_pinned(self):
+        refused = ("No ED25519 host key is known for 203.0.113.9 and you have requested strict checking.\n"
+                   "Host key verification failed.\n")
+        device = self.device(refused, errors=[CONNECT_FAILED])
+        with mock.patch.object(hostkeys, "scan", side_effect=AssertionError("scanned a stranger")):
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=self.root / "known_hosts")
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertFalse(outcome.connected)
     def test_under_strict_the_same_refusal_stays_a_refusal(self):
         device = self.device(KEY_UNPINNED, errors=[CONNECT_FAILED])
         with mock.patch.object(hostkeys, "scan", side_effect=AssertionError("scanned under strict")):
@@ -633,13 +766,16 @@ class AKeyTheFirstScanMissedIsPinnedAtTheLogin(LadderTestCase):
         self.assertIn("never accepts a key by itself", outcome.error)
         self.patched["port_answers"].assert_not_called()
 
-    def test_where_no_key_can_be_read_the_report_says_so_under_accept_new(self):
+    def test_where_no_key_can_be_read_the_report_says_only_what_happened(self):
         device = self.device(KEY_UNPINNED, errors=[CONNECT_FAILED])
-        with mock.patch.object(hostkeys, "scan", return_value=[]):
+        with mock.patch.object(hostkeys, "scan", return_value=[]) as scan:
             outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=self.root / "known_hosts")
         self.assertEqual(device.commands, ["<connect>"])
-        self.assertIn("the Collector accepts a new key on first use, and no key could be read", outcome.error)
+        scan.assert_called_once()
+        self.assertIn("the Collector accepts a new key on first use, and none was pinned for this address",
+                      outcome.error)
         self.assertNotIn("never accepts", outcome.error)
+        self.assertNotIn("could be read", outcome.error)
 
 
 class AWholeRunUnderAcceptNew(unittest.TestCase):
@@ -683,36 +819,38 @@ class AWholeRunUnderAcceptNew(unittest.TestCase):
                 mock.patch.object(collector, "record_snapshot"), scan as self.scan:
             return collector.run_collect(self.testbed_path, base_dir=self.base, workers=1, **kwargs)
 
-    def test_with_no_terminal_and_no_callback_every_key_is_pinned_before_its_login(self):
-        manifest = self.collect(host_keys=hostkeys.ACCEPT_NEW)
+    def test_under_accept_new_nothing_is_scanned_before_the_logins(self):
+        # 300 addresses with no SSH at all must not cost a serial scan each
+        # before the first login: the login that meets a key pins it.
+        scan = mock.patch.object(hostkeys, "scan", side_effect=AssertionError("scanned before a login"))
+        listening = mock.patch.object(hostkeys, "listening", side_effect=AssertionError("probed before a login"))
+        with mock.patch.object(collector, "_collect_device", side_effect=self.collect_device), \
+                mock.patch.object(collector, "record_snapshot"), scan, listening:
+            manifest = collector.run_collect(
+                self.testbed_path, base_dir=self.base, workers=1, host_keys=hostkeys.ACCEPT_NEW,
+            )
 
-        # The jump host and the direct device, by this machine; R1's key is
-        # the jump host's client's to check.
-        self.assertTrue(hostkeys.is_pinned(self.pins, "192.0.2.1"))
-        self.assertTrue(hostkeys.is_pinned(self.pins, "192.0.2.11"))
-        self.assertFalse(hostkeys.is_pinned(self.pins, "192.0.2.10"))
-        self.assertEqual(self.pinned_at_login, {"R1": False, "R2": True})
-        self.assertEqual(self.pins.read_text().count("accepted on first use"), 2)
         self.assertEqual(manifest["connection_policy"]["host_keys"], "accept-new")
         for _name, kwargs in self.calls:
             self.assertEqual(kwargs["host_keys"], "accept-new")
-            self.assertEqual(kwargs["first_use"], {"192.0.2.1": "accepted-new", "192.0.2.11": "accepted-new"})
+            self.assertEqual(kwargs["known_hosts"], self.pins)
         # Held strictly to the pin all the same: StrictHostKeyChecking=yes.
         self.assertIn("StrictHostKeyChecking=yes", self.testbed.devices["R2"].connections["cli"]["ssh_options"])
-
-    def test_a_second_run_scans_nothing_and_pins_nothing_more(self):
-        self.collect(host_keys=hostkeys.ACCEPT_NEW)
-        before = self.pins.read_text()
-        self.collect(host_keys=hostkeys.ACCEPT_NEW)
-        self.scan.assert_not_called()
-        self.assertEqual(self.pins.read_text(), before)
-
+        self.assertIn("StrictHostKeyChecking=yes", self.testbed.devices["jump"].connections["cli"]["ssh_options"])
+    def test_the_run_s_final_no_reaches_every_device_and_the_manifest(self):
+        manifest = self.collect(allow_telnet=True, allow_legacy_ssh=True, no_telnet=True)
+        self.assertTrue(all(kwargs["no_telnet"] and not kwargs["no_legacy_ssh"] for _name, kwargs in self.calls))
+        self.assertEqual(
+            (manifest["connection_policy"]["allow_telnet"], manifest["connection_policy"]["allow_legacy_ssh"]),
+            (False, True),
+        )
     def test_the_engine_s_own_default_is_still_strict_and_pins_nothing_by_itself(self):
         manifest = self.collect()
         self.assertFalse(self.pins.exists())
         self.assertEqual(manifest["connection_policy"]["host_keys"], "strict")
         self.assertTrue(all(kwargs["host_keys"] == "strict" for _name, kwargs in self.calls))
         self.assertTrue(all(kwargs["tolerate_unprivileged"] is False for _name, kwargs in self.calls))
+        self.assertTrue(all(kwargs["no_telnet"] is False and kwargs["no_legacy_ssh"] is False for _n, kwargs in self.calls))
 
     def test_an_unknown_policy_is_refused_before_anything_is_contacted(self):
         with self.assertRaises(collector.CollectionError) as caught:
@@ -735,14 +873,13 @@ class AWholeRunUnderAcceptNew(unittest.TestCase):
         with mock.patch.object(collector, "_crawl", side_effect=fake_crawl):
             return self.collect(crawl=True, crawl_scope=["192.0.2.0/24"], **kwargs)
 
-    def test_every_crawl_wave_gets_the_first_use_step_before_its_logins(self):
+    def test_a_crawl_wave_s_switch_is_held_to_the_pins_and_handed_the_same_policy(self):
         self.crawl(host_keys=hostkeys.ACCEPT_NEW)
 
-        self.assertTrue(self.pinned_at_login["dev_192_0_2_20"], "the switch was logged into before its key was pinned")
-        self.assertIn("# dev_192_0_2_20: pinned by DiscoNet", self.pins.read_text())
         self.assertIn("StrictHostKeyChecking=yes",
                       self.testbed.devices["dev_192_0_2_20"].connections["cli"]["ssh_options"])
-
+        crawled = dict(self.calls)["dev_192_0_2_20"]
+        self.assertEqual((crawled["host_keys"], crawled["known_hosts"]), ("accept-new", self.pins))
     def test_under_strict_the_prompt_is_asked_for_a_crawl_wave_too(self):
         asked: list[str] = []
 
@@ -1085,14 +1222,21 @@ class WhatTheManifestSaysOfPrivilegeGaps(unittest.TestCase):
         collector._mark_privilege_gaps(result)
         return result
 
-    def test_the_statuses_stay_and_the_summary_counts_the_gaps_apart(self):
+    def test_only_what_is_known_to_need_privilege_is_a_privilege_gap(self):
         result = self.device()
         self.assertEqual([c.status for c in result.commands], ["parsed", "failed", "unsupported", "failed"])
-        self.assertEqual([c.privilege_gap for c in result.commands], [False, True, True, False])
+        # The configuration command is one every device has: refused, it is
+        # privilege. `show ip ospf neighbor` may simply not exist on an old
+        # image: it stays unsupported, with its own detail and a hint.
+        self.assertEqual([c.privilege_gap for c in result.commands], [False, True, False, False])
+        unsupported = result.commands[2]
+        self.assertTrue(unsupported.detail.startswith("the platform rejected the command as invalid input"))
+        self.assertIn(collector.USER_EXEC_MAYBE_DETAIL, unsupported.detail)
         summary = collector.summarise_devices({"R1": result.as_dict()})
         self.assertEqual(summary["commands_failed"], 2)
-        self.assertEqual(summary["commands_privilege_gap"], 2)
-
+        self.assertEqual(summary["commands_privilege_gap"], 1)
+        collector._mark_privilege_gaps(result)
+        self.assertEqual(unsupported.detail.count(collector.USER_EXEC_MAYBE_DETAIL), 1)
     def test_a_run_with_none_has_no_such_key_so_older_manifests_read_the_same(self):
         result = DeviceResult(name="R1", os="iosxe", connected=True)
         result.commands = [CommandResult("show version", "parsed")]
@@ -1103,10 +1247,12 @@ class WhatTheManifestSaysOfPrivilegeGaps(unittest.TestCase):
             snapshot = Snapshot(Path(folder), {"devices": {"R1": self.device().as_dict()}})
             gaps = snapshot.gaps()
         said = [gap for gap in gaps if gap.startswith("R1:")]
-        self.assertIn("R1: collected in user EXEC, because the device refused `enable`; 2 command(s) need "
+        self.assertIn("R1: collected in user EXEC, because the device refused `enable`; 1 command(s) need "
                       "privilege and were not answered", said)
         self.assertTrue(any("show inventory failed" in gap for gap in said))
-        self.assertFalse(any("show running-config" in gap or "show ip ospf neighbor" in gap for gap in gaps), gaps)
+        self.assertFalse(any("show running-config" in gap for gap in gaps), gaps)
+        # The platform gap is still reported as one.
+        self.assertTrue(any(gap.startswith("show ip ospf neighbor") for gap in gaps), gaps)
 
 
 def _mock_device_cli() -> str | None:
@@ -1250,41 +1396,60 @@ class OnARealUniconSession(unittest.TestCase):
 
 
 class TheManifestRecordsHowEachDeviceWasReached(LadderTestCase):
-    KEYS = {"protocol", "ssh_options", "legacy_ssh_added", "relay", "host_key_bits", "host_key_trust",
-            "jump_hosts", "privilege", "setup_refused"}
+    KEYS = {"protocol", "ssh_options_added", "testbed_ssh_options", "legacy_ssh_added", "relay",
+            "host_key_bits", "host_key_trust", "jump_hosts", "privilege", "setup_refused"}
 
     def test_a_plain_ssh_login(self):
+        pins = self.root / "known_hosts"
+        pins.write_text(f"{ADDRESS} ssh-ed25519 {ED25519_KEY}\n")
         device = self.device("pe-1#\n", errors=[None])
-        access = self.collect(device, known_hosts=self.root / "known_hosts").as_dict()["access"]
+        access = self.collect(device, known_hosts=pins).as_dict()["access"]
         self.assertEqual(set(access), self.KEYS)
         self.assertEqual(access, {
-            "protocol": "ssh", "ssh_options": None, "legacy_ssh_added": False, "relay": None,
-            "host_key_bits": None, "host_key_trust": "pinned", "jump_hosts": [],
+            "protocol": "ssh", "ssh_options_added": None, "testbed_ssh_options": False,
+            "legacy_ssh_added": False, "relay": None,
+            "host_key_bits": None, "host_key_trust": "pinned-by-hand", "jump_hosts": [],
             "privilege": "privileged-exec", "setup_refused": [],
         })
-
-    def test_legacy_algorithms_added_by_the_run_and_written_in_the_testbed(self):
+    def test_legacy_algorithms_added_by_the_run_are_recorded_and_the_testbed_s_own_text_is_not(self):
         device = self.device(KEX_REFUSED, "pe-1#\n", errors=[CONNECT_FAILED, None])
         access = self.collect(device).as_dict()["access"]
-        self.assertEqual((access["ssh_options"], access["legacy_ssh_added"]), (KEX_OPTION, True))
+        self.assertEqual((access["ssh_options_added"], access["legacy_ssh_added"], access["testbed_ssh_options"]),
+                         (KEX_OPTION, True, False))
 
         pins = self.root / "known_hosts"
-        written = "-o HostKeyAlgorithms=+ssh-rsa"
-        device = self.device("pe-1#\n", errors=[None], connection={
+        written = "-o ProxyCommand='sshpass -p bastion-secret-9 ssh -W %h:%p ops@bastion.example.net' -i /home/ops/.ssh/id_estate"
+        device = self.device(KEX_REFUSED, "pe-1#\n", errors=[CONNECT_FAILED, None], connection={
             "protocol": "ssh", "ip": ADDRESS, "ssh_options": f"{hostkeys.policy_options(pins)} {written}",
         })
         access = self.collect(device, known_hosts=pins).as_dict()["access"]
-        # The weak option is recorded wherever it came from; the pin file's path is not.
-        self.assertEqual((access["ssh_options"], access["legacy_ssh_added"]), (written, False))
-
-    def test_a_key_pinned_on_first_use_in_this_run_and_one_confirmed_at_the_prompt(self):
-        for how, said in (("accepted-new", "accepted-new"), ("pinned", "confirmed"), (None, "pinned")):
-            with self.subTest(how=how):
-                device = self.device("pe-1#\n", errors=[None])
-                first_use = {ADDRESS: how} if how else {}
-                access = self.collect(device, first_use=first_use).as_dict()["access"]
-                self.assertEqual(access["host_key_trust"], said)
-
+        # That the testbed had options of its own is recorded; what they say is not.
+        self.assertEqual((access["ssh_options_added"], access["testbed_ssh_options"]), (KEX_OPTION, True))
+        for secret in ("bastion-secret-9", "bastion.example.net", "id_estate", "ProxyCommand"):
+            self.assertNotIn(secret, str(access))
+    def test_how_the_key_is_trusted_is_read_from_the_pin_file_on_every_run(self):
+        pins = self.root / "known_hosts"
+        key = scanned(ADDRESS)
+        for how, said in (
+            ({"first_use": True}, "accepted-new-unconfirmed"), ({}, "confirmed"),
+            ({"one_by_one": False}, "shown-not-confirmed"),
+        ):
+            with self.subTest(said=said):
+                pins.unlink(missing_ok=True)
+                hostkeys.pin(pins, "emo_mce_1", key, **how)
+                # Twice: the second run has no memory of the first, and must
+                # not call a key nobody confirmed simply "pinned".
+                for _run in range(2):
+                    device = self.device("pe-1#\n", errors=[None])
+                    access = self.collect(device, known_hosts=pins).as_dict()["access"]
+                    self.assertEqual(access["host_key_trust"], said)
+        pins.write_text(f"# a note of the operator's own\n{ADDRESS} ssh-ed25519 {ED25519_KEY}\n")
+        self.assertEqual(hostkeys.pin_origin(pins, ADDRESS), "pinned-by-hand")
+        self.assertIsNone(hostkeys.pin_origin(pins, "192.0.2.99"))
+        self.assertIsNone(hostkeys.pin_origin(self.root / "absent", ADDRESS))
+        # Two keys for one address, one of them unconfirmed: that is what is reported.
+        hostkeys.pin(pins, "emo_mce_1", scanned(ADDRESS, key=OTHER_KEY), first_use=True)
+        self.assertEqual(hostkeys.pin_origin(pins, ADDRESS), "accepted-new-unconfirmed")
     def test_a_testbed_that_says_telnet_and_one_with_a_command_of_its_own(self):
         device = self.device("sw-1#\n", errors=[None], connection={"protocol": "telnet", "ip": ADDRESS})
         access = self.collect(device).as_dict()["access"]
@@ -1312,6 +1477,379 @@ class TheManifestRecordsHowEachDeviceWasReached(LadderTestCase):
         self.assertEqual(entry["ssh_options"], KEX_OPTION)
         for key in ("name", "os", "platform", "connected", "error", "connect_log", "probed", "detected_os", "commands"):
             self.assertIn(key, entry)
+
+
+# --------------------------------------------------------------------------
+# Found in review of the first cut
+# --------------------------------------------------------------------------
+
+
+class ARefusedEnableIsSurvivedOnEveryRung(LadderTestCase):
+    """The devices this is for are the old ones: reached by legacy SSH, the relay or telnet."""
+
+    def collect(self, device, **kwargs):
+        kwargs.setdefault("allow_legacy_ssh", True)
+        kwargs.setdefault("allow_telnet", True)
+        kwargs.setdefault("tolerate_unprivileged", True)
+        return collector._collect_device(device, USER_EXEC_POLICY, self.root, **kwargs)
+
+    def check(self, device, outcome, logins):
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertEqual(device.commands.count("<connect>"), logins)
+        # The last login keeps its state and is the same route as the one before.
+        self.assertIs(device.connect_kwargs[-1]["mit"], True)
+        self.assertNotIn("mit", device.connect_kwargs[-2])
+        self.assertEqual(device.steps[-1], device.steps[-2])
+        self.assertEqual(outcome.as_dict()["access"]["privilege"], "user-exec")
+        self.assertTrue({r.command: r for r in outcome.commands}["show running-config"].privilege_gap)
+
+    def test_after_the_legacy_retry(self):
+        device = self.device(KEX_REFUSED, ACCEPTED + "sw-1>\n", "sw-1>\n", refuse={"show running-config"},
+                             errors=[CONNECT_FAILED, ENABLE_REFUSED, None])
+        outcome = self.collect(device)
+        self.check(device, outcome, 3)
+        self.assertEqual(outcome.ssh_options, KEX_OPTION)
+        self.assertTrue(device.steps[-1]["ssh_options"])
+        self.patched["port_answers"].assert_not_called()
+
+    def test_after_the_relay(self):
+        device = self.device(SHORT_HOST_KEY, "Password: \n" + ACCEPTED + "sw-1>\n", "sw-1>\n",
+                             refuse={"show running-config"}, errors=[CONNECT_FAILED, ENABLE_REFUSED, None])
+        self.relay(device)
+        outcome = self.collect(device)
+        self.check(device, outcome, 3)
+        self.assertEqual(device.steps[-1]["command"], "the-relay-command")
+        self.assertEqual(outcome.ssh_client, legacyssh.CLIENT_NAME)
+        self.patched["port_answers"].assert_not_called()
+
+    def test_after_telnet(self):
+        device = self.device(PORT_CLOSED, "Password: \n" + ACCEPTED + "sw-1>\n", "sw-1>\n",
+                             refuse={"show running-config"}, errors=[CONNECT_FAILED, ENABLE_REFUSED, None])
+        outcome = self.collect(device)
+        self.check(device, outcome, 3)
+        self.assertEqual(device.steps[-1]["protocol"], "telnet")
+        self.assertEqual(outcome.protocol, "telnet")
+
+    def test_after_telnet_typed_on_a_jump_host(self):
+        hop = [{"device": "jumphost", "command": f"ssh -l netops {ADDRESS}"}]
+        refused = HOP_TYPED + f"ssh: connect to host {ADDRESS} port 22: Connection refused\njump$ \n"
+        device = self.device(
+            refused, HOP_TYPED + "Password: \n" + ACCEPTED + "sw-1>\n", HOP_TYPED + "sw-1>\n",
+            refuse={"show running-config"}, errors=[CONNECT_FAILED, ENABLE_REFUSED, None],
+            connection={"protocol": "ssh", "ip": ADDRESS, "proxy": hop},
+        )
+        outcome = self.collect(device)
+        self.check(device, outcome, 3)
+        self.assertEqual(device.steps[-1]["proxy"], [{"device": "jumphost", "command": f"telnet {ADDRESS}"}])
+        self.assertEqual(outcome.as_dict()["access"]["protocol"], "telnet")
+
+    def test_a_refused_terminal_width_after_telnet(self):
+        device = self.device(PORT_CLOSED, ACCEPTED + "sw-1#\n", "sw-1#\n", refuse={"terminal width 0"},
+                             errors=[CONNECT_FAILED, WIDTH_REFUSED, None])
+        outcome = self.collect(device)
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertEqual(outcome.setup_refused, ["terminal width 0"])
+        self.assertEqual(outcome.protocol, "telnet")
+
+    def test_an_enable_refused_and_a_login_that_then_fails_tries_no_other_way_in(self):
+        device = self.device(ACCEPTED + "sw-1>\n", "", errors=[ENABLE_REFUSED, RuntimeError("no prompt")])
+        self.relay(device)
+        outcome = self.collect(device)
+        self.assertFalse(outcome.connected)
+        self.assertEqual(device.commands, ["<connect>", "<destroy>", "<connect>"])
+        self.patched["port_answers"].assert_not_called()
+        self.patched["probe_address"].assert_not_called()
+
+
+BANNER = "".join(f"* line {number} of the message of the day, which says connection refused somewhere\n"
+                 for number in range(60))
+
+
+class WhetherACredentialWasSentIsReadFromTheWholeDialog(LadderTestCase):
+    def test_a_long_banner_after_an_accepted_login_does_not_hide_the_password_prompt(self):
+        # SSH took the password, the device printed sixty lines and the
+        # session was reset: the last forty lines show no prompt at all.
+        dialog = "Password: \n" + BANNER + f"Connection reset by {ADDRESS} port 22\n"
+        self.assertGreater(len(dialog.splitlines()), collector.DIALOG_TAIL_LINES + 10)
+        device = self.device(dialog, errors=[CONNECT_FAILED])
+        self.relay(device)
+        outcome = self.collect(device)
+
+        self.assertFalse(outcome.connected)
+        self.assertEqual(device.commands, ["<connect>"], "the login was repeated another way")
+        self.patched["port_answers"].assert_not_called()
+        self.patched["probe_address"].assert_not_called()
+        self.assertIsNone(outcome.ssh_client)
+
+    def test_a_session_unicon_opened_without_any_prompt_counts_as_a_login_too(self):
+        # Key or `none` authentication: no password was asked for, and the
+        # device is logged into all the same.
+        dialog = ACCEPTED + BANNER + f"Connection reset by {ADDRESS} port 22\n"
+        device = self.device(dialog, errors=[CONNECT_FAILED])
+        self.relay(device)
+        outcome = self.collect(device)
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertTrue(collector.login_accepted(dialog))
+        self.assertIsNone(collector.ssh_failure_kind(dialog))
+        self.assertFalse(outcome.connected)
+
+    def test_a_jump_host_s_session_is_not_the_device_s(self):
+        dialog = ("2026-11-06 10:00:00,000: %UNICON-INFO: connection to jumphost\n" + ACCEPTED
+                  + "2026-11-06 10:00:01,000: %UNICON-INFO: connection to emo_mce_1\n"
+                  + f"ssh: connect to host {ADDRESS} port 22: Connection refused\n")
+        self.assertFalse(collector.login_accepted(dialog))
+        self.assertEqual(collector.ssh_failure_kind(dialog, hops=1), collector.NOSSH_ABSENT)
+
+    def test_words_a_device_prints_are_never_the_ssh_client_s_lines(self):
+        for said in (
+            BANNER,
+            "% Last login failed: Connection refused by the AAA server\n",
+            "note: ssh: connect to host is how the client says it\n",
+            "the peer said Connection closed by 192.0.2.12 port 22 yesterday\n",
+            "logging: no matching cipher found for the tunnel to the far end\n",
+            "syslog: Protocol major versions differ on the trunk\n",
+            "invalid key length in the certificate of the web server\n",
+        ):
+            with self.subTest(said=said[:40]):
+                self.assertIsNone(collector.ssh_failure_kind(said))
+                device = self.device(said, errors=[CONNECT_FAILED])
+                self.relay(device)
+                outcome = self.collect(device)
+                self.assertEqual(device.commands, ["<connect>"])
+                self.assertIsNone(outcome.protocol)
+        self.patched["port_answers"].assert_not_called()
+
+    def test_the_client_s_own_lines_in_their_own_shape_are_each_recognised(self):
+        for line, kind in (
+            (f"ssh: connect to host {ADDRESS} port 22: Connection refused", collector.NOSSH_ABSENT),
+            (f"ssh: connect to host {ADDRESS} port 22: Connection timed out", collector.NOSSH_ABSENT),
+            (f"ssh: connect to host {ADDRESS} port 22: No route to host", collector.NOSSH_ABSENT),
+            (f"  ssh: connect to host {ADDRESS} port 2222: Network is unreachable\r", collector.NOSSH_ABSENT),
+            ("kex_exchange_identification: Connection closed by remote host", collector.NOSSH_CLOSED),
+            ("ssh_exchange_identification: read: Connection reset by peer", collector.NOSSH_CLOSED),
+            (f"Connection closed by {ADDRESS} port 22", collector.NOSSH_CLOSED),
+            (f"Connection reset by {ADDRESS} port 22", collector.NOSSH_CLOSED),
+            (f"ssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: Broken pipe", collector.NOSSH_CLOSED),
+            (SHORT_HOST_KEY.strip(), collector.NOSSH_SHORT_KEY),
+            (GEX_TOO_SMALL.strip(), collector.NOSSH_CRYPTO),
+            (f"ssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: error in libcrypto", collector.NOSSH_CRYPTO),
+            (KEX_REFUSED.strip(), collector.NOSSH_NEGOTIATION),
+            (HOSTKEY_REFUSED.strip(), collector.NOSSH_NEGOTIATION),
+            (PROTOCOL_ONE.strip(), collector.NOSSH_PROTOCOL_ONE),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(collector.ssh_failure_kind(line + "\n"), kind)
+
+
+class WithTheEnginesOwnDefaultsNothingIsNewForACallerThatIsNotTheCommandLine(LadderTestCase):
+    def collect(self, device, **kwargs):
+        return collector._collect_device(device, USER_EXEC_POLICY, self.root, **kwargs)
+
+    def test_a_closed_or_silent_port_gets_no_probe_and_no_note_about_telnet(self):
+        for dialog in (PORT_CLOSED, "", PROTOCOL_ONE, GEX_TOO_SMALL):
+            with self.subTest(dialog=dialog):
+                device = self.device(dialog, errors=[CONNECT_FAILED])
+                outcome = self.collect(device)
+                self.assertEqual(device.commands, ["<connect>"])
+                self.assertNotIn("telnet was not tried", outcome.error)
+                self.assertNotIn("--no-", outcome.error)
+        self.patched["probe_address"].assert_not_called()
+        self.patched["port_answers"].assert_not_called()
+        self.patched["relay_connection"].assert_not_called()
+
+    def test_the_two_refusals_that_always_earned_the_note_still_do(self):
+        for dialog in (SHORT_HOST_KEY, KEX_REFUSED):
+            device = self.device(dialog, errors=[CONNECT_FAILED])
+            self.assertIn("telnet was not tried", self.collect(device).error)
+        proxied = self.device(SHORT_HOST_KEY, errors=[CONNECT_FAILED],
+                              connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"})
+        self.assertNotIn("telnet was not tried", self.collect(proxied).error)
+
+    def test_a_refused_enable_and_an_unpinned_key_are_reported_as_they_were(self):
+        device = self.device(ACCEPTED + "sw-1>\n", errors=[ENABLE_REFUSED])
+        self.assertEqual(self.collect(device).connected, False)
+        self.assertEqual(device.commands, ["<connect>"])
+        device = self.device(KEY_UNPINNED, errors=[CONNECT_FAILED])
+        with mock.patch.object(hostkeys, "scan", side_effect=AssertionError("scanned under strict")):
+            outcome = self.collect(device, known_hosts=self.root / "known_hosts")
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertIn("never accepts a key by itself", outcome.error)
+
+
+class TheTelnetHopNeverLeaksIntoTheTestbed(LadderTestCase):
+    HOP = [{"device": "jumphost", "command": f"ssh -l netops {ADDRESS}"}]
+
+    def logged_in_over_the_hop(self, **kwargs):
+        hop = [dict(entry) for entry in self.HOP]
+        refused = HOP_TYPED + PROTOCOL_ONE + "jump$ \n"
+        device = self.device(refused, HOP_TYPED + "sw-1#\n", HOP_TYPED + "sw-1#\n", errors=[CONNECT_FAILED, None, None],
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": hop}, **kwargs)
+        return device, hop
+
+    def test_after_the_login_the_connection_holds_the_testbed_s_own_proxy_again(self):
+        device, hop = self.logged_in_over_the_hop()
+        outcome = self.collect(device)
+
+        self.assertEqual(outcome.protocol, "telnet")
+        self.assertEqual(device.steps[1]["proxy"], [{"device": "jumphost", "command": f"telnet {ADDRESS}"}])
+        # What a crawl copies to the switches this device names, and what
+        # the run records as the proxy of each: the ssh hop, as written.
+        self.assertIs(device.connections["cli"]["proxy"], hop)
+        self.assertEqual(hop, self.HOP)
+        self.assertEqual(collector._proxy_record(device), self.HOP)
+
+    def test_a_reconnect_after_a_timed_out_command_types_telnet_again(self):
+        device, hop = self.logged_in_over_the_hop(fail_once={"show ip interface brief"})
+        with mock.patch.object(collector.time, "sleep"):
+            outcome = collector._collect_device(
+                device, USER_EXEC_POLICY, self.root, allow_legacy_ssh=True, allow_telnet=True,
+            )
+        self.assertTrue(outcome.connected)
+        self.assertEqual(device.steps[2]["proxy"], [{"device": "jumphost", "command": f"telnet {ADDRESS}"}])
+        self.assertIs(device.connections["cli"]["proxy"], hop)
+
+    def test_a_connect_that_raises_puts_the_proxy_back_as_well(self):
+        hop = [dict(entry) for entry in self.HOP]
+        refused = HOP_TYPED + PROTOCOL_ONE + "jump$ \n"
+        device = self.device(refused, HOP_TYPED, errors=[CONNECT_FAILED, RuntimeError("no prompt")],
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": hop})
+        self.collect(device)
+        self.assertEqual(device.connections["cli"], {"protocol": "ssh", "ip": ADDRESS, "proxy": hop})
+        self.assertEqual(hop, self.HOP)
+
+    def test_a_hop_the_testbed_itself_writes_as_telnet_is_recorded_as_telnet(self):
+        # What was typed, whatever `protocol:` says beside it.
+        hop = [{"device": "jumphost", "command": f"telnet {ADDRESS}"}]
+        device = self.device(HOP_TYPED + "sw-1#\n", errors=[None],
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": hop})
+        access = self.collect(device).as_dict()["access"]
+        self.assertEqual((access["protocol"], access["host_key_trust"]), ("telnet", None))
+
+
+class AJumpHostThatFailsIsNotTheDevice(LadderTestCase):
+    def test_a_jump_host_refusing_the_negotiation_is_not_walked_through_the_ladder(self):
+        dialog = (
+            "2026-11-06 10:00:00,000: %UNICON-INFO: connection to jumphost\n"
+            "Unable to negotiate with 192.0.2.1 port 22: no matching key exchange method found. "
+            "Their offer: diffie-hellman-group1-sha1\n"
+        )
+        device = self.device(dialog, errors=[CONNECT_FAILED],
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"})
+        self.relay(device)
+        outcome = self.collect(device)
+
+        self.assertEqual(device.commands, ["<connect>"])
+        self.assertNotIn("ssh_options", device.connections["cli"])
+        self.assertIsNone(outcome.protocol)
+        self.assertIn("the login ended on the way, at a jump host (jumphost): this device was never asked for",
+                      outcome.error)
+        self.assertIsNone(collector.ssh_failure_kind(dialog, hops=1))
+        self.assertTrue(collector.hop_not_typed(dialog, 1))
+        self.assertFalse(collector.hop_not_typed(HOP_TYPED, 1))
+
+
+class ASecondEnableThatTimesOutIsNotARefusal(LadderTestCase):
+    def collect(self, device, **kwargs):
+        kwargs.setdefault("tolerate_unprivileged", True)
+        return collector._collect_device(device, USER_EXEC_POLICY, self.root, **kwargs)
+
+    def failing(self, cause):
+        def second_enable(device, timeout):
+            raise collector.SecondEnableError("the second enable failed") from cause
+
+        return mock.patch.object(collector, "_second_enable", side_effect=second_enable)
+
+    def test_nothing_is_typed_into_a_password_prompt_that_may_still_be_waiting(self):
+        device = self.device("sw-1#\n", errors=[None], custom={"double_enable": True})
+        with self.failing(TimeoutError("timeout occurred: timeout value: 60")), \
+                mock.patch.object(collector, "identify_before_enable", return_value=""):
+            outcome = self.collect(device)
+
+        self.assertFalse(outcome.connected)
+        self.assertIn("logged in, but", outcome.error)
+        self.assertEqual(device.commands, ["<connect>"], "something was typed after the enable timed out")
+
+    def test_a_refusal_keeps_the_session(self):
+        device = self.device("sw-1#\n", errors=[None], custom={"double_enable": True})
+        with self.failing(RuntimeError("% Access denied")), \
+                mock.patch.object(collector, "identify_before_enable", return_value=""):
+            outcome = self.collect(device)
+        self.assertTrue(outcome.connected)
+        self.assertEqual(outcome.privilege, collector.PRIVILEGE_USER_EXEC)
+
+
+class YesIsArmedOnlyWhereAnotherSshClientIsOnTheWay(LadderTestCase):
+    def setUp(self):
+        super().setUp()
+        self.built: list[dict] = []
+        real = collector.login_dialog
+
+        def recording(prompts, **kwargs):
+            self.built.append(kwargs)
+            return None
+
+        collector.login_dialog = recording
+        self.addCleanup(setattr, collector, "login_dialog", real)
+
+    def test_a_session_this_machine_opens_under_the_pin_file_is_never_armed(self):
+        self.collect(self.device("pe-1#\n", errors=[None]), host_keys=hostkeys.ACCEPT_NEW)
+        self.assertEqual(self.built[-1], {})
+
+    def test_once_for_each_jump_host_and_once_for_a_literal_command(self):
+        two = [{"device": "jump-a"}, {"device": "jump-b"}]
+        for connection, answers in (
+            ({"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"}, 1),
+            ({"protocol": "ssh", "ip": ADDRESS, "proxy": two}, 2),
+            ({"command": f"ssh -l netops {ADDRESS}"}, 1),
+        ):
+            self.collect(self.device("pe-1#\n", errors=[None], connection=connection), host_keys=hostkeys.ACCEPT_NEW)
+            self.assertIs(self.built[-1]["accept_new_host_key"], True)
+            self.assertEqual(self.built[-1]["answers"], answers)
+
+
+class NothingOfTheTestbedsSshOptionsReachesAnExport(unittest.TestCase):
+    """manifest.json is packed into an export as it is: the access record must be safe to send."""
+
+    SECRET = "bastion-secret-9"
+
+    def test_a_password_written_into_ssh_options_is_in_no_member_of_the_archive(self):
+        from tests.test_collector_export import EXPORTED_AT, build_estate, contents
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            estate, snapshot = build_estate(base)
+            pins = base / "known_hosts"
+            written = f"-o ProxyCommand='sshpass -p {self.SECRET} ssh -W %h:%p ops@bastion.example.net'"
+            device = RecordingDevice(
+                dialogs=["pe-1#\n"], credentials={"default": {"username": "netops", "password": "login-secret"}},
+                connections={"cli": {"protocol": "ssh", "ip": ADDRESS,
+                                     "ssh_options": f"{hostkeys.policy_options(pins)} {written}"}},
+            )
+            device.default._logfile = str(base / "dialog.log")
+            with mock.patch.object(collector.tempfile, "gettempdir", new=lambda: folder):
+                outcome = collector._collect_device(
+                    device, CommandPolicy({"iosxe": {"parse": ["show version"]}}), base / "run", known_hosts=pins,
+                )
+            access = outcome.as_dict()["access"]
+            self.assertIs(access["testbed_ssh_options"], True)
+
+            path = snapshot / "manifest.json"
+            import json
+
+            manifest = json.loads(path.read_text())
+            first = sorted(manifest["devices"])[0]
+            manifest["devices"][first]["access"] = access
+            path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+            result = export.export_snapshot(
+                snapshot, testbed=estate / "testbed.yaml", output=base / "x.export.tar.gz", exported_at=EXPORTED_AT,
+            )
+            for name, data in contents(result.path).items():
+                self.assertNotIn(self.SECRET.encode(), data, name)
+                self.assertNotIn(b"bastion.example.net", data, name)
+            self.assertIn(b'"testbed_ssh_options": true', contents(result.path)[f"{snapshot.name}/manifest.json"])
+            # Additive: an archive whose manifest carries the record verifies.
+            report = export.verify_archive(result.path)
+            self.assertTrue(report.ok, report.problems)
 
 
 if __name__ == "__main__":

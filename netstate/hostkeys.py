@@ -47,6 +47,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -469,6 +470,11 @@ def _slow_scan(address: str, port: int) -> list[ScannedKey]:
     return scan(address, port, timeout=SLOW_SCAN_TIMEOUT)
 
 
+# One pin at a time: two logins through the same jump host meet its unpinned
+# key in two worker threads, and the second must find the first one's pin.
+_PIN_LOCK = threading.Lock()
+
+
 def pin_first_use(
     path: Path | str, device: str, address: str, port: int = SSH_PORT,
     timeout: int = SLOW_SCAN_TIMEOUT,
@@ -476,21 +482,72 @@ def pin_first_use(
 ) -> list[ScannedKey]:
     """Read and pin one address's key as accepted on first use; [] where none was read.
 
-    For a login that was refused as unpinned under ACCEPT_NEW: the scan before
-    the run read nothing from a device that then answered the login itself.
-    An address that has a pin by now is left alone: a changed key is never
-    accepted here.
+    For a login the ssh client refused as unpinned under ACCEPT_NEW, which
+    is proof a server answered there. An address that has a pin by now is
+    left alone: a changed key is never accepted here.
     """
-    if is_pinned(path, address, port):
-        return []
-    keys = (scanner or scan)(address, port, timeout=timeout)
-    if keys:
-        pin(path, device, keys, first_use=True)
-        log.info(
-            "%s: host key of %s accepted on first use and pinned in %s (%s)",
-            device, host_pattern(address, port), path, ", ".join(key.fingerprint for key in keys),
-        )
-    return keys
+    with _PIN_LOCK:
+        if is_pinned(path, address, port):
+            return []
+        keys = (scanner or scan)(address, port, timeout=timeout)
+        if keys:
+            pin(path, device, keys, first_use=True)
+            log.info(
+                "%s: host key of %s accepted on first use and pinned in %s (%s)",
+                device, host_pattern(address, port), path, ", ".join(key.fingerprint for key in keys),
+            )
+        return keys
+
+
+# How a pin came to be in the file, as the comment `pin` wrote above it says.
+PINNED_UNCONFIRMED = "accepted-new-unconfirmed"
+PINNED_CONFIRMED = "confirmed"
+PINNED_SHOWN = "shown-not-confirmed"
+PINNED_BY_HAND = "pinned-by-hand"
+
+
+def pin_origin(path: Path | str, address: str, port: int = SSH_PORT) -> str | None:
+    """How the pin for this address got into the file, or None where it has none.
+
+    Read from the file on every run, so a key accepted on first use and
+    confirmed by nobody is still that a year later. A key line with no
+    comment of `pin`'s above it was put there by hand.
+    """
+    pattern = host_pattern(address, port)
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    comment = ""
+    found: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            comment = ""
+            continue
+        if line.startswith("#"):
+            comment = line if "pinned by DiscoNet" in line else ""
+            continue
+        if line.startswith("@"):
+            continue
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        names = fields[0].split(",")
+        if not any(_hashed_match(name, pattern) if name.startswith("|") else name == pattern for name in names):
+            continue
+        if "accepted on first use" in comment:
+            origin = PINNED_UNCONFIRMED
+        elif "yes to all" in comment:
+            origin = PINNED_SHOWN
+        elif "after the fingerprint was confirmed" in comment:
+            origin = PINNED_CONFIRMED
+        else:
+            origin = PINNED_BY_HAND
+        # Several keys for one address: the weakest claim is the one to report.
+        order = (PINNED_UNCONFIRMED, PINNED_SHOWN, PINNED_BY_HAND, PINNED_CONFIRMED)
+        found = origin if found is None else min(found, origin, key=order.index)
+    return found
 
 
 def confirm_first_use(
@@ -569,8 +626,7 @@ def unpinned_advice(
     if policy == ACCEPT_NEW:
         return (
             f"its host key is not pinned in {path}: the Collector accepts a new key on first "
-            f"use, and no key could be read from this address to pin, before the login or "
-            f"after it was refused. Run collect again, or {by_hand}"
+            f"use, and none was pinned for this address. Run collect again, or {by_hand}"
         )
     return (
         f"its host key is not pinned in {path}, and under --strict-host-keys the Collector "

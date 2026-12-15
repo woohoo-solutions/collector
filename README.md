@@ -29,7 +29,10 @@ Junos).
    **No parser sends anything.** Each answer is parsed from the text the
    Collector captured, with every route from the parser to the session
    closed (0.4.5). A command is sent a second time only by the Collector
-   itself, to retry one that timed out, on a freshly opened session. A Genie parser that tries to send a command of its own while
+   itself, in two cases: to retry one that timed out, on a freshly opened
+   session; and `show version` on a device declared with a second enable
+   (`double_enable`), which is asked once before that enable, to identify
+   the device, and again once privileged. A Genie parser that tries to send a command of its own while
    parsing is refused: nothing reaches the device, the raw text is kept, no
    state is written, and the manifest records the command as `unparsed` with
    the detail `refused: parser tried to send '<command>'`.

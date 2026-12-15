@@ -2462,6 +2462,21 @@ class NotParsed(RuntimeError):
     """The command is kept as text on this OS: see NOT_PARSED."""
 
 
+def _attempted(sent: Any) -> str:
+    """What a refused call was to send, as text: a command, bytes decoded, or a list of commands joined.
+
+    unicon's `execute` takes a list of commands as readily as one; the
+    record names each of them rather than only the route.
+    """
+    if isinstance(sent, bytes):
+        return sent.decode("utf-8", errors="replace")
+    if isinstance(sent, str):
+        return sent
+    if isinstance(sent, (list, tuple)):
+        return "; ".join(_attempted(part) for part in sent)
+    return ""
+
+
 class _Refuser:
     """Stands in for a route to the session while a parser runs.
 
@@ -2485,7 +2500,7 @@ class _Refuser:
         sent = args[0] if args else kwargs.get("command", kwargs.get("cmd"))
         if self._zero_bytes is not None and isinstance(sent, (str, bytes)) and len(sent) == 0 and len(args) <= 1 and not kwargs:
             return self._zero_bytes(sent)
-        command = str(sent) if isinstance(sent, (str, bytes)) else f"<{self._route}>"
+        command = _attempted(sent) or f"<{self._route}>"
         self._attempts.append(command[:200])
         raise _ParserSent(command)
 

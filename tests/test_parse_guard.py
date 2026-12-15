@@ -315,6 +315,20 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
             guarded_parse(device, "iosxe", "show version", SAMPLE)
         self.assertNothingLeftOver(device)
 
+    def test_a_list_or_bytes_sent_is_recorded_as_its_commands(self):
+        sends = {
+            "list": (lambda dev: dev.execute(["show clock", "show users"]), ("show clock; show users",)),
+            "tuple": (lambda dev: dev.connection.execute(("show clock",)), ("show clock",)),
+            "bytes": (lambda dev: dev.connection.spawn.sendline(b"show clock"), ("show clock",)),
+            "nothing to name": (lambda dev: dev.expect(), ("<expect>",)),
+        }
+        for name, (send, recorded) in sends.items():
+            device = FakeGenieDevice(lambda dev, out, send=send: send(dev))
+            with self.subTest(name), self.assertRaises(ParseRefused) as caught:
+                guarded_parse(device, "iosxe", "show version", SAMPLE)
+            self.assertEqual(caught.exception.commands, recorded, name)
+            self.assertEqual(device.wire, ["send:"], name)
+
     def test_a_parser_that_only_reads_its_output_is_untouched(self):
         device = FakeGenieDevice(lambda dev, out: {"lines": len(out.splitlines())})
         self.assertEqual(guarded_parse(device, "iosxe", "show version", SAMPLE), {"lines": 2})

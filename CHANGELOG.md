@@ -44,6 +44,13 @@ at more length under its number; the full history is in git.
 - A probe whose answer was empty now has the detail "parser returned no
   data", as an allowlisted or per-VRF command has.
 
+### Known limits
+- IOS `show ip ospf interface brief` is kept as text, so no parsed IOS OSPF
+  interface table reaches the state, as in 0.4.4, which recorded it
+  `empty`. On IOS-XE, Genie's brief parser drops every row whose area is
+  written dotted, as it did before. The fix is a brief-table parser of the
+  Collector's own for both, planned for 0.4.6.
+
 ## 0.4.4
 
 ### Security

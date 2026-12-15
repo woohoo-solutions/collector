@@ -11,12 +11,21 @@ So OpenSSH itself enforces the pin, and the file is one `ssh-keygen -F`,
 the user's `~/.ssh/known_hosts` nor the system one counts: what a collection
 trusts is what this estate pinned, nothing it inherited.
 
-A key is pinned in one of two ways only: an engineer at a terminal is shown
-its fingerprint and says yes (the first-use prompt), or it is added to the
-file by hand after being checked out of band. Nothing here ever accepts a key
-by itself, and unicon is told to answer "no" to the ssh client's own
-"continue connecting?" question (see `collector.login_dialog`), which is the
-only question it would otherwise answer "yes" to.
+How a key gets into that file is the run's host-key policy:
+
+* STRICT, the engine's own default: an engineer at a terminal is shown the
+  fingerprint and says yes (the first-use prompt), or the key is added to the
+  file by hand after being checked out of band. Nothing accepts a key by
+  itself, and unicon is told to answer "no" to the ssh client's own "continue
+  connecting?" question (see `collector.login_dialog`).
+* ACCEPT_NEW, what the Collector's command line asks for unless it is given
+  `--strict-host-keys`: a key seen for the first time is pinned without a
+  question, with or without a terminal, and the file says it was accepted on
+  first use and confirmed by nobody. The question on a jump host is answered
+  "yes" the same way.
+
+Under both, a key that differs from the pinned one is refused: the session is
+still run with StrictHostKeyChecking=yes, and nothing here rewrites a pin.
 
 Through a jump host the ssh client that checks the device's key is the jump
 host's, with the jump host's own `known_hosts`. These options would be typed
@@ -36,6 +45,7 @@ import hmac
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -48,6 +58,16 @@ log = logging.getLogger(__name__)
 KNOWN_HOSTS_NAME = "known_hosts"
 SSH_PORT = 22
 SCAN_TIMEOUT = 5
+# The second, patient read of a host key: only for an address whose port
+# answered a TCP connect while the first scan read nothing, which is what a
+# slow device looks like and a dead address does not.
+SLOW_SCAN_TIMEOUT = 20
+LISTEN_TIMEOUT = 3
+
+# The two host-key policies a run can be given; see the module docstring.
+STRICT = "strict"
+ACCEPT_NEW = "accept-new"
+POLICIES = (STRICT, ACCEPT_NEW)
 
 # The options that make the pin binding. First on the command line, because
 # OpenSSH keeps the first value it is given for an option: a testbed's own
@@ -246,6 +266,10 @@ def scan(
 
         fallback = legacyssh.scan
     run = runner or _run_keyscan
+    if runner is None and shutil.which("ssh-keyscan") is None:
+        # No ssh-keyscan on this machine: the Collector's own client reads
+        # the key, as it does for a key ssh-keyscan refuses.
+        return [key for key in (fallback(address, int(port), timeout) if fallback else []) if key.pattern == pattern]
     first = _scan_output(run, address, port, timeout, None)
     keys = _parsed(pattern, first)
     if keys:
@@ -267,7 +291,7 @@ def scan(
         if keys:
             bits = rsa_bits(keys[0].key_type, keys[0].key)
             log.warning(
-                "%s: host key read by DiscoNet's own ssh client; ssh-keyscan read none%s",
+                "%s: host key read by the Collector's own ssh client; ssh-keyscan read none%s",
                 pattern,
                 f" (an RSA key of {bits} bits, under OpenSSH's floor of 1024)"
                 if bits and bits < 1024 else "",
@@ -317,20 +341,26 @@ def _open_private(path: Path) -> int:
 
 
 def pin(
-    path: Path | str, device: str, keys: Sequence[ScannedKey], one_by_one: bool = True
+    path: Path | str, device: str, keys: Sequence[ScannedKey], one_by_one: bool = True,
+    first_use: bool = False,
 ) -> None:
     """Append ``keys`` to the pin file, with a comment naming who and when.
 
     ``one_by_one`` False records a key pinned under "yes to all": shown at
     the terminal, not confirmed by itself, and the file says so.
+    ``first_use`` records a key nobody was shown at all: accepted because it
+    was the first one seen for the address (ACCEPT_NEW).
     """
     if not keys:
         return
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
-    how = (
-        "after the fingerprint was confirmed" if one_by_one
-        else "under 'yes to all': the fingerprint was shown, not confirmed by itself"
-    )
+    if first_use:
+        how = "accepted on first use: the fingerprint was confirmed by nobody"
+    else:
+        how = (
+            "after the fingerprint was confirmed" if one_by_one
+            else "under 'yes to all': the fingerprint was shown, not confirmed by itself"
+        )
     text = f"# {device}: pinned by DiscoNet {stamp} {how}\n"
     text += "".join(f"{key.line}\n" for key in keys)
     descriptor = _open_private(Path(path))
@@ -417,7 +447,50 @@ def targets(devices: Iterable[Any]) -> list[Target]:
 # What a first-use prompt answers: True to pin this key, False not to, or
 # TRUSTED_ALL for a key pinned under an earlier "yes to all" in this run.
 TRUSTED_ALL = "all"
+# What accept_new answers: pin it, and record that nobody confirmed it.
+ACCEPTED_NEW = "accepted-new"
 Confirm = Callable[[Target, Sequence[ScannedKey]], "bool | str"]
+
+
+def accept_new(target: Target, keys: Sequence[ScannedKey]) -> str:
+    """The ACCEPT_NEW policy's answer to a first-use key: yes, unconfirmed."""
+    return ACCEPTED_NEW
+
+
+def listening(address: str, port: int = SSH_PORT, timeout: float = LISTEN_TIMEOUT) -> bool:
+    """Does the port take a TCP connection? Nothing is sent."""
+    from netstate.probe import probe_address  # the one place a socket is opened
+
+    answered, _banner = probe_address(address, int(port), timeout)
+    return answered
+
+
+def _slow_scan(address: str, port: int) -> list[ScannedKey]:
+    return scan(address, port, timeout=SLOW_SCAN_TIMEOUT)
+
+
+def pin_first_use(
+    path: Path | str, device: str, address: str, port: int = SSH_PORT,
+    timeout: int = SLOW_SCAN_TIMEOUT,
+    scanner: Callable[..., list[ScannedKey]] | None = None,
+) -> list[ScannedKey]:
+    """Read and pin one address's key as accepted on first use; [] where none was read.
+
+    For a login that was refused as unpinned under ACCEPT_NEW: the scan before
+    the run read nothing from a device that then answered the login itself.
+    An address that has a pin by now is left alone: a changed key is never
+    accepted here.
+    """
+    if is_pinned(path, address, port):
+        return []
+    keys = (scanner or scan)(address, port, timeout=timeout)
+    if keys:
+        pin(path, device, keys, first_use=True)
+        log.info(
+            "%s: host key of %s accepted on first use and pinned in %s (%s)",
+            device, host_pattern(address, port), path, ", ".join(key.fingerprint for key in keys),
+        )
+    return keys
 
 
 def confirm_first_use(
@@ -425,29 +498,51 @@ def confirm_first_use(
     path: Path | str,
     confirm: Confirm,
     scanner: Callable[[str, int], list[ScannedKey]] | None = None,
+    slow_scanner: Callable[[str, int], list[ScannedKey]] | None = None,
+    answers: Callable[[str, int], bool] | None = None,
 ) -> dict[str, str]:
     """Ask about every unpinned key, one target at a time, before any login.
 
-    Returns, by address pattern, what happened: "pinned", "declined" or
-    "unreadable". A target already pinned is not contacted.
+    Returns, by address pattern, what happened: "pinned", "accepted-new",
+    "declined" or "unreadable". A target already pinned is not contacted.
+
+    A scan that read nothing is repeated once, patiently (``slow_scanner``,
+    SLOW_SCAN_TIMEOUT), where the port takes a TCP connection (``answers``):
+    a slow device is not left unpinned for being slow, and a dead address
+    costs no second wait. With a ``scanner`` of the caller's own there is no
+    second read unless a ``slow_scanner`` is given too.
     """
     outcome: dict[str, str] = {}
+    if slow_scanner is None and scanner is None:
+        slow_scanner = _slow_scan
     for target in targets(devices):
         if is_pinned(path, target.address, target.port):
             continue
         keys = (scanner or scan)(target.address, target.port)
+        if not keys and slow_scanner is not None and (answers or listening)(target.address, target.port):
+            log.info(
+                "%s: no host key read from %s in %ds though the port answers; reading again, patiently",
+                target.device, target.pattern, SCAN_TIMEOUT,
+            )
+            keys = slow_scanner(target.address, target.port)
         if not keys:
             outcome[target.pattern] = "unreadable"
             log.warning(
                 "%s: could not read a host key from %s (ssh-keyscan read none, asking "
                 "for every type at once or for %s one at a time, and neither did "
-                "DiscoNet's own ssh client), so there is nothing to confirm; the login "
-                "will be refused as unpinned",
+                "the Collector's own ssh client), so there is nothing to pin yet",
                 target.device, target.pattern, ", ".join(SEQUENTIAL_KEY_TYPES),
             )
             continue
         answer = confirm(target, keys)
-        if answer:
+        if answer == ACCEPTED_NEW:
+            pin(path, target.device, keys, first_use=True)
+            outcome[target.pattern] = ACCEPTED_NEW
+            log.info(
+                "%s: host key of %s accepted on first use and pinned in %s (%s)",
+                target.device, target.pattern, path, ", ".join(key.fingerprint for key in keys),
+            )
+        elif answer:
             one_by_one = answer != TRUSTED_ALL
             pin(path, target.device, keys, one_by_one=one_by_one)
             outcome[target.pattern] = "pinned"
@@ -461,14 +556,26 @@ def confirm_first_use(
     return outcome
 
 
-def unpinned_advice(path: Path | str, address: str = "<address>", port: int = SSH_PORT) -> str:
-    """How to pin a key without the prompt, for a run nobody is watching."""
+def unpinned_advice(
+    path: Path | str, address: str = "<address>", port: int = SSH_PORT, policy: str = STRICT
+) -> str:
+    """Why a login was refused as unpinned, and how to pin the key by hand."""
     port_flag = f"-p {port} " if int(port) != SSH_PORT else ""
-    return (
-        f"its host key is not pinned in {path}, and DiscoNet never accepts a key by itself. "
-        f"Run collect once at a terminal to be shown the fingerprint and asked, or read it "
-        f"with 'ssh-keyscan {port_flag}{address}', check the fingerprint "
+    by_hand = (
+        f"read it with 'ssh-keyscan {port_flag}{address}', check the fingerprint "
         f"('ssh-keygen -lf -') against the device's own 'show crypto key mypubkey' or "
-        f"equivalent, and append the line to that file. ssh-keyscan reads nothing from an "
-        f"RSA key under 1024 bits; the terminal run reads that one with DiscoNet's own client"
+        f"equivalent, and append the line to that file"
+    )
+    if policy == ACCEPT_NEW:
+        return (
+            f"its host key is not pinned in {path}: the Collector accepts a new key on first "
+            f"use, and no key could be read from this address to pin, before the login or "
+            f"after it was refused. Run collect again, or {by_hand}"
+        )
+    return (
+        f"its host key is not pinned in {path}, and under --strict-host-keys the Collector "
+        f"never accepts a key by itself. "
+        f"Run collect once at a terminal to be shown the fingerprint and asked, or {by_hand}. "
+        f"ssh-keyscan reads nothing from an "
+        f"RSA key under 1024 bits; the terminal run reads that one with the Collector's own client"
     )

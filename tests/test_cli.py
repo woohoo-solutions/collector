@@ -109,30 +109,100 @@ class Collect(unittest.TestCase):
     def test_the_opt_ins_are_off_unless_given_and_reach_the_engine_as_given(self):
         _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
         sent = fake.call_args.kwargs
-        for flag in ("allow_legacy_ssh", "allow_telnet", "verify_reachability", "crawl", "session_log", "double_enable"):
+        for flag in ("verify_reachability", "crawl", "session_log", "double_enable"):
             self.assertIs(sent[flag], False, flag)
         self.assertEqual(sent["crawl_scope"], [])
         self.assertEqual(sorted(sent["features"]), sorted(ALL_FEATURES))
-        _, _, fake = self.run_cli("--allow-legacy-ssh", "--allow-telnet", "--verify-reachability", "--crawl",
+        _, _, fake = self.run_cli("--verify-reachability", "--crawl",
                                   "--crawl-scope", "192.0.2.0/24,198.51.100.0/24", "--crawl-scope", "203.0.113.0/24",
                                   "--features", "none", "--devices", "R1, R2",
                                   returns=manifest(("R1", True, ["parsed"])))
         sent = fake.call_args.kwargs
-        for flag in ("allow_legacy_ssh", "allow_telnet", "verify_reachability", "crawl"):
+        for flag in ("verify_reachability", "crawl"):
             self.assertIs(sent[flag], True, flag)
         self.assertEqual(sent["crawl_scope"], ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"])
         self.assertEqual(sent["features"], [])
         self.assertEqual(sent["devices"], ["R1", "R2"])
 
-    def test_no_host_key_prompt_without_a_terminal(self):
+    def test_every_way_in_is_on_by_default_and_passed_to_the_engine_explicitly(self):
+        # 0.5: the Collector uses the access the customer has. The engine's
+        # own defaults stay off for the product that shares it, so the
+        # command line says each one out loud.
+        code, said, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        sent = fake.call_args.kwargs
+        self.assertEqual(code, 0, said)
+        self.assertIs(sent["allow_legacy_ssh"], True)
+        self.assertIs(sent["allow_telnet"], True)
+        self.assertIs(sent["tolerate_unprivileged"], True)
+        self.assertEqual(sent["host_keys"], "accept-new")
+        self.assertIn("Access:     ssh, then ssh with legacy algorithms, then the Collector's own "
+                      "ssh client, then telnet (in clear)", said)
+
+    def test_the_opt_outs_switch_each_way_in_off(self):
+        _, said, fake = self.run_cli("--no-legacy-ssh", "--no-telnet", returns=manifest(("R1", True, ["parsed"])))
+        sent = fake.call_args.kwargs
+        self.assertIs(sent["allow_legacy_ssh"], False)
+        self.assertIs(sent["allow_telnet"], False)
+        self.assertIn("Access:     ssh, then the Collector's own ssh client;", said)
+        self.assertNotIn("telnet (in clear)", said)
+
+    def test_the_old_opt_in_flags_are_still_accepted_and_change_nothing(self):
+        code, said, fake = self.run_cli("--allow-legacy-ssh", "--allow-telnet",
+                                        returns=manifest(("R1", True, ["parsed"])))
+        self.assertEqual(code, 0, said)
+        self.assertIs(fake.call_args.kwargs["allow_legacy_ssh"], True)
+        self.assertIs(fake.call_args.kwargs["allow_telnet"], True)
+        # The opt-out wins over a leftover opt-in on the same line.
+        _, _, fake = self.run_cli("--allow-telnet", "--no-telnet", returns=manifest(("R1", True, ["parsed"])))
+        self.assertIs(fake.call_args.kwargs["allow_telnet"], False)
+        self.assertNotIn("--allow-telnet", cli.build_parser().format_help())
+
+    def test_a_new_host_key_is_accepted_without_a_prompt_with_or_without_a_terminal(self):
+        for tty in (False, True):
+            with mock.patch("sys.stdin") as stdin:
+                stdin.isatty.return_value = tty
+                _, said, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            self.assertIsNone(fake.call_args.kwargs["confirm_host_key"], tty)
+            self.assertEqual(fake.call_args.kwargs["host_keys"], "accept-new", tty)
+            self.assertIn("a new key is accepted on first use and pinned; a changed key is refused", said)
+
+    def test_strict_host_keys_restores_the_prompt_at_a_terminal_only(self):
         with mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = False
-            _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            _, said, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
         self.assertIsNone(fake.call_args.kwargs["confirm_host_key"])
+        self.assertEqual(fake.call_args.kwargs["host_keys"], "strict")
+        self.assertIn("nobody is at a terminal to ask", said)
         with mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = True
-            _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            _, _, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
         self.assertIs(fake.call_args.kwargs["confirm_host_key"], cli._confirm_host_key)
+        self.assertEqual(fake.call_args.kwargs["host_keys"], "strict")
+
+    def test_a_missing_client_program_is_said_before_the_run(self):
+        with mock.patch("shutil.which", side_effect=lambda name: None if name == "telnet" else f"/usr/bin/{name}"):
+            _, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        self.assertIn("Note:       no `telnet` client is installed on this machine", said)
+        self.assertNotIn("no `ssh` client", said)
+        with mock.patch("shutil.which", return_value=None):
+            _, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        for program in ("ssh", "ssh-keyscan", "telnet"):
+            self.assertIn(f"no `{program}`", said)
+
+    def test_a_user_exec_device_is_partial_and_its_refusals_are_not_called_failures(self):
+        partial = manifest(("R1", True, ["parsed", "failed", "failed"]), commands_failed=2)
+        device = partial["devices"]["R1"]
+        device["commands"][1]["privilege_gap"] = True
+        device["access"] = {"privilege": "user-exec", "protocol": "ssh", "host_key_trust": "accepted-new",
+                            "jump_hosts": [], "setup_refused": ["terminal width 0"]}
+        partial["summary"]["commands_privilege_gap"] = 1
+        code, said, _ = self.run_cli(returns=partial)
+        self.assertEqual(code, 1, said)
+        self.assertIn("0 device(s) unreachable, 1 command(s) failed, 1 command(s) not answered "
+                      "without privilege (user EXEC)", said)
+        self.assertIn("collected in user EXEC (enable was refused): 1 command(s) need privilege", said)
+        self.assertIn("the device refused terminal width 0", said)
+        self.assertIn("host key accepted on first use", said)
 
     def test_the_host_key_prompt_pins_only_on_an_explicit_yes(self):
         target = mock.Mock(device="R1", pattern="192.0.2.11")
@@ -218,7 +288,7 @@ class TheShortKeyLoginIsDisclosed(unittest.TestCase):
 
     The README promises read-only rules and opt-ins; this login is the one
     weaker login on by default, and it also offers legacy algorithms whatever
-    --allow-legacy-ssh says. The README must say both, in the words DiscoNet's
+    --no-legacy-ssh says. The README must say both, in the words DiscoNet's
     rule 4 and DN-SEC-001 use, and name only algorithms the client offers.
     """
 
@@ -227,7 +297,7 @@ class TheShortKeyLoginIsDisclosed(unittest.TestCase):
     def test_the_readme_names_it_as_on_by_default_whatever_the_flag_says(self):
         for words in ("One weaker login that is on by default", "under 1024 bits", "`disconet-ssh`",
                       "held to the same pinned host key",
-                      "whether or not `--allow-legacy-ssh` is given", "A device behind a jump host is not covered",
+                      "whether or not `--no-legacy-ssh` is given", "A device behind a jump host is not covered",
                       "It does not govern the short-key login below", "apart from the short-key login"):
             self.assertIn(words, self.README)
 

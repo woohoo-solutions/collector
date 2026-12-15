@@ -67,7 +67,7 @@ default. The Collector logs in to it through its own SSH client
 the same read-only commands. Through that client the device is also offered
 the legacy algorithms an old image may need (SHA-1 key exchange, CBC ciphers,
 `hmac-md5`, `ssh-rsa`, `ssh-dss`), after the modern ones, whether or not
-`--allow-legacy-ssh` is given. A key that short is weak cryptography, so the
+`--no-legacy-ssh` is given. A key that short is weak cryptography, so the
 collect table and the manifest name the device and its key size: fix it on the
 device. A device behind a jump host is not covered.
 

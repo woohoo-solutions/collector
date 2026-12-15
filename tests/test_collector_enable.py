@@ -1925,12 +1925,26 @@ class TestTheTelnetFallback(DoubleEnableTestCase):
         self.assertEqual(device.connections["cli"]["protocol"], "ssh")
 
     def test_a_device_behind_a_jump_host_is_not_probed_from_here(self):
+        # 0.5: telnet is typed on the jump host instead, whose answer is the
+        # probe; this machine's own view of TCP/23 says nothing about it.
         self.port_answers.side_effect = AssertionError("probed through a proxy")
+        device = self.device(
+            SHORT_HOST_KEY, "sw-1#\n", errors=[CONNECT_FAILED, None],
+            connection={"protocol": "ssh", "ip": "10.0.0.12", "proxy": "jumphost"},
+        )
+        outcome = self.collect(device)
+
+        self.assertEqual(device.commands[:3], ["<connect>", "<destroy>", "<connect>"])
+        self.assertEqual(outcome.protocol, "telnet")
+        self.assertEqual(device.connections["cli"]["proxy"], "jumphost")
+        self.assertEqual(device.connections["cli"]["protocol"], "telnet")
+
+    def test_behind_a_jump_host_with_telnet_switched_off_nothing_more_is_typed(self):
         device = self.device(
             SHORT_HOST_KEY, errors=[CONNECT_FAILED],
             connection={"protocol": "ssh", "ip": "10.0.0.12", "proxy": "jumphost"},
         )
-        outcome = self.collect(device)
+        outcome = self.collect(device, allow_telnet=False)
 
         self.assertEqual(device.commands, ["<connect>"])
         self.assertIsNone(outcome.protocol)

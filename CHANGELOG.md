@@ -3,6 +3,65 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
+## 0.5.0
+
+### Access policy: use the access the customer has, and record it
+The Collector is run by an operator against their own equipment, much of it
+old. It no longer declines a way in; it records which one each device needed,
+for a separate tool to judge. The engine's own defaults are unchanged, so a
+product that imports `netstate` behaves as before; the command line passes
+the new position explicitly.
+
+- **Legacy SSH algorithms and Telnet are tried by default.** `--no-legacy-ssh`
+  and `--no-telnet` switch them off. `--allow-legacy-ssh` and `--allow-telnet`
+  are still accepted and change nothing. `allow_legacy_ssh` / `allow_telnet`
+  under a device's or the testbed's `custom:` now decide for that device
+  either way: `false` switches a way in off whatever the run says.
+- **The order is fixed: SSH, SSH with the legacy algorithms the device
+  offered, the Collector's own SSH client, Telnet last.** Telnet is tried
+  only after every SSH route failed before a credential was sent; never after
+  a password prompt, a refused login or a refused host key. With
+  `--no-legacy-ssh`, a device that only needs legacy algorithms is reported,
+  not logged into in clear: before, with Telnet allowed and legacy not, it
+  was sent to Telnet.
+- **The Collector's own SSH client (`disconet-ssh`) takes every refusal
+  OpenSSH cannot speak to**, not only a short RSA host key: a group-exchange
+  modulus under 2048 bits ("DH GEX group out of range"), other key-exchange
+  failures, a negotiation whose offer this machine's client was built
+  without or the added option did not get past, and a server that drops the
+  connection before its banner. It cannot run behind a jump host, and the
+  report says so in one sentence.
+- **Telnet where SSH is not there**: TCP/22 refused, TCP/22 silent (found by
+  one TCP connect when the dialog says nothing) or an SSH-1-only server
+  ("Protocol major versions differ", or an `SSH-1.x` banner), when TCP/23
+  answers. A missing `ssh`, `ssh-keyscan` or `telnet` program is said at the
+  start of the run and in the device's report.
+- **A new host key is pinned on first use without a question**, with or
+  without a terminal, and `known_hosts` records it as accepted on first use
+  and confirmed by nobody. A changed key is still refused, and nothing else
+  is tried after it. `--strict-host-keys` restores the prompt per device.
+  The first-use step now runs before every `--crawl` wave. A key the first
+  5-second read missed is read again patiently where the port answers, and
+  once more when the login itself is refused as unpinned.
+- **Jump host**: its SSH client's "continue connecting (yes/no)?" is answered
+  yes on first use and recorded (no under `--strict-host-keys`); Telnet is
+  typed on the jump host where SSH to the device is refused, closed or SSH-1
+  only. A hop that never answers at all is not typed a second time as Telnet.
+- **User EXEC**: a device that refuses `enable`, or has no enable secret that
+  works, is logged into again and left in user EXEC; it is collected, and the
+  commands it refuses are marked `privilege_gap` and counted apart
+  (`commands_privilege_gap`), their status unchanged. A refused terminal
+  setup command (`terminal width 0`) no longer loses the device. A second
+  `enable` that fails keeps the session it has.
+- **A credential with a password and no username** (a VTY line password) is
+  logged into over Telnet; SSH is no longer spawned as the local user for it.
+- **The manifest records the access method per connected device** under
+  `access`: protocol, SSH options beyond the host-key policy, whether legacy
+  algorithms were added, the relay, the host key's size and how it came to be
+  trusted, the jump hosts, the privilege level reached and any setup command
+  refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
+  additive: archives and manifests written by earlier releases read as before.
+
 ## 0.4.5
 
 ### Security

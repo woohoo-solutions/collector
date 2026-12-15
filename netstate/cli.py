@@ -6,8 +6,12 @@
 
 `python -m netstate` is the same command.
 
-Plain text on stdout, no prompt unless a device offers a host key that is not
-pinned and a person is at the terminal. Exit codes are the same for every
+Plain text on stdout, and no prompt: a host key seen for the first time is
+pinned and recorded as accepted on first use, unless `--strict-host-keys`
+asks for the question, which is then put only to a person at the terminal.
+A device is reached with whatever access it has (legacy SSH algorithms, the
+Collector's own ssh client, telnet last), and the manifest records which.
+Exit codes are the same for every
 command: 0 when everything held, 1 when the work was done in part (some
 devices did not answer, an archive did not verify), 2 when nothing could be
 done (no testbed, an allowlist that will not load, a file that is no archive).
@@ -123,12 +127,23 @@ def build_parser() -> argparse.ArgumentParser:
                          help="write the SSH dialog to session.log in the snapshot, credentials replaced")
     collect.add_argument("--double-enable", action="store_true",
                          help="send 'enable' a second time after login on every device")
-    collect.add_argument("--allow-legacy-ssh", action="store_true",
-                         help="when a device's ssh refuses to negotiate, retry with the legacy algorithms "
-                              "it offers (SHA-1 key exchange, ssh-rsa, CBC). Off by default")
-    collect.add_argument("--allow-telnet", action="store_true",
-                         help="where ssh cannot work and TCP/23 answers, log in over telnet, which sends "
-                              "the login in clear. Off by default")
+    collect.add_argument("--no-legacy-ssh", action="store_true",
+                         help="do not retry a refused ssh negotiation with the legacy algorithms the "
+                              "device offers (SHA-1 key exchange, ssh-rsa, CBC). By default they are "
+                              "tried, and the manifest records that they were needed")
+    collect.add_argument("--no-telnet", action="store_true",
+                         help="never log in over telnet. By default telnet, which sends the login in "
+                              "clear, is tried last: only after every ssh route failed before a "
+                              "password was sent, and the manifest records it")
+    collect.add_argument("--strict-host-keys", action="store_true",
+                         help="ask about each host key seen for the first time, at the terminal, and "
+                              "refuse it where nobody is there to ask. By default a new key is pinned "
+                              "without asking and recorded as accepted on first use; a key that "
+                              "changed is refused either way")
+    # Accepted and ignored: both were opt-ins before 0.5 and are the default
+    # now, so a command line written for 0.4 still runs and means the same.
+    collect.add_argument("--allow-legacy-ssh", action="store_true", help=argparse.SUPPRESS)
+    collect.add_argument("--allow-telnet", action="store_true", help=argparse.SUPPRESS)
     collect.add_argument("--verify-reachability", action="store_true",
                          help="also ping the neighbour addresses each device learned; the only thing "
                               "sent that is not a show command, so off by default")
@@ -215,16 +230,29 @@ def device_note(device: dict) -> str:
     if device.get("ssh_options"):
         notes.append(f"logged in only after adding legacy SSH algorithms ({device['ssh_options']})")
     if device.get("protocol"):
-        notes.append(f"logged in over {device['protocol']} after the ssh client refused this device; "
-                     f"the testbed still says ssh")
+        notes.append(f"logged in over {device['protocol']}, in clear, after no ssh route reached "
+                     f"this device; the testbed still says ssh")
     note = "; ".join(notes) + ". Correct the testbed" if notes else ""
     if device.get("ssh_client"):
         # Said whenever it happened: the next run falls back the same way by
         # itself, and a key this short is weak cryptography to fix on the device.
         bits = device.get("host_key_bits")
-        size = f" of {bits} bits" if bits else ""
-        said = f"logged in through {device['ssh_client']}: OpenSSH refuses this device's RSA host key{size}"
+        why = (f"OpenSSH refuses this device's RSA host key of {bits} bits" if bits and bits < 1024
+               else "OpenSSH could not talk to this device")
+        said = f"logged in through {device['ssh_client']}: {why}"
         note = f"{note}; {said}" if note else said
+    access = device.get("access") or {}
+    more = []
+    if access.get("privilege") == "user-exec":
+        gaps = sum(1 for command in device.get("commands", []) if command.get("privilege_gap") is True)
+        more.append(f"collected in user EXEC (enable was refused): {gaps} command(s) need privilege")
+    if access.get("setup_refused"):
+        more.append(f"the device refused {', '.join(access['setup_refused'])}")
+    if str(access.get("host_key_trust") or "").startswith("accepted-new"):
+        where = " on the jump host" if access.get("jump_hosts") else ""
+        more.append(f"host key accepted on first use{where}")
+    for text in more:
+        note = f"{note}; {text}" if note else text
     return note
 
 
@@ -249,11 +277,13 @@ def collect_table(manifest: dict) -> list[str]:
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
+    from netstate import hostkeys
     from netstate.collector import (
         CollectionError,
         CommandNotAllowed,
         CommandPolicy,
         feature_label,
+        missing_clients,
         run_collect,
     )
 
@@ -268,8 +298,22 @@ def cmd_collect(args: argparse.Namespace) -> int:
     features = list(policy.available_features) if args.features is None else \
         [key for key in args.features if key in policy.available_features]
     crawl_scope = [part for group in (args.crawl_scope or []) for part in group]
+    strict = bool(args.strict_host_keys)
     _out(f"Collecting: {', '.join(feature_label(key) for key in features) or 'base state only'}")
     _out(f"Mode:       {args.mode}")
+    ways = ["ssh"]
+    if not args.no_legacy_ssh:
+        ways.append("ssh with legacy algorithms")
+    ways.append("the Collector's own ssh client")
+    if not args.no_telnet:
+        ways.append("telnet (in clear)")
+    _out(f"Access:     {', then '.join(ways)}; what each device needed is recorded in the manifest")
+    _out("Host keys:  " + (
+        "asked about at the terminal on first use (--strict-host-keys)" if strict and sys.stdin.isatty()
+        else "strict, and nobody is at a terminal to ask: a key that is not pinned is refused" if strict
+        else "a new key is accepted on first use and pinned; a changed key is refused"))
+    for note in missing_clients():
+        _out(f"Note:       {note}")
     if args.crawl:
         _out(f"Crawl:      up to {args.crawl_limit} switch(es), {args.crawl_depth} hop(s), "
              f"inside {', '.join(crawl_scope) or 'no subnet (nothing will be entered)'}")
@@ -293,9 +337,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
             crawl_depth=args.crawl_depth,
             crawl_limit=args.crawl_limit,
             crawl_scope=crawl_scope,
-            allow_legacy_ssh=args.allow_legacy_ssh,
-            allow_telnet=args.allow_telnet,
-            confirm_host_key=_confirm_host_key if sys.stdin.isatty() else None,
+            # The Collector's own position, passed explicitly: the engine's
+            # defaults are the stricter ones another product relies on.
+            allow_legacy_ssh=not args.no_legacy_ssh,
+            allow_telnet=not args.no_telnet,
+            host_keys=hostkeys.STRICT if strict else hostkeys.ACCEPT_NEW,
+            confirm_host_key=_confirm_host_key if strict and sys.stdin.isatty() else None,
+            tolerate_unprivileged=True,
         )
     except CommandNotAllowed as exc:
         _out(f"Refused: {exc}")
@@ -333,9 +381,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
         _out("No device was reachable; nothing was collected.")
         return 1
     unreachable = summary["devices_total"] - summary["devices_connected"]
-    if unreachable or summary["commands_failed"]:
-        _out(f"Incomplete: {unreachable} device(s) unreachable, {summary['commands_failed']} "
-             f"command(s) failed. The snapshot is usable but partial.")
+    # A command a user-EXEC session was refused is a privilege gap, said
+    # apart from the commands that failed; the run is partial either way.
+    refused = sum(
+        1 for device in manifest["devices"].values() for command in device["commands"]
+        if command.get("privilege_gap") is True and command.get("status") == "failed"
+    )
+    failed = max(0, summary["commands_failed"] - refused)
+    gaps = summary.get("commands_privilege_gap", 0)
+    if unreachable or failed or gaps:
+        _out(f"Incomplete: {unreachable} device(s) unreachable, {failed} "
+             f"command(s) failed"
+             + (f", {gaps} command(s) not answered without privilege (user EXEC)" if gaps else "")
+             + ". The snapshot is usable but partial.")
         return 1
     return 0
 

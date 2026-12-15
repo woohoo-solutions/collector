@@ -2,12 +2,15 @@
 
 Four gaps, each with its own tests:
 
-a) Legacy SSH and telnet are opt-in. A refused negotiation is reported with
-   the flag that would try it; nothing is retried, no TCP/23 probe is made
-   and no telnet login is attempted without --allow-telnet.
-b) Host keys are strict: every ssh session spawned here runs against the
-   estate's own known_hosts, a first-use prompt pins only what an engineer
-   confirmed, and unicon is never let answer "yes" to an unknown key.
+a) Legacy SSH and telnet are off in the engine unless the caller asks (the
+   Collector's command line does, since 0.5; the access-policy tests hold that).
+   Off, a refused negotiation is reported with how to switch it back on;
+   nothing is retried, no TCP/23 probe is made and no telnet login is
+   attempted.
+b) Host keys, under the engine's strict policy: every ssh session spawned
+   here runs against the estate's own known_hosts, a first-use prompt pins
+   only what an engineer confirmed, and unicon is never let answer "yes" to
+   an unknown key. (The accept-new policy is held by the access-policy tests.)
 c) Redaction: -v echoes the login dialog redacted instead of unicon's raw
    stream, the testbed's own and its servers' credentials are scrubbed, and
    connect.log.tmp is created 600 and removed on every exit path.
@@ -110,7 +113,7 @@ class TestNoTelnetWithoutTheFlag(OptInTestCase):
         self.assertNotIn("port", device.connections["cli"])
         self.assertIsNone(outcome.protocol)
         self.assertIn("telnet was not tried", outcome.error)
-        self.assertIn("--allow-telnet", outcome.error)
+        self.assertIn("--no-telnet", outcome.error)
         self.assertIn("allow_telnet: true", outcome.error)
 
     def test_a_recorded_kex_refusal_is_not_retried_and_names_both_flags(self):
@@ -123,8 +126,9 @@ class TestNoTelnetWithoutTheFlag(OptInTestCase):
         self.assertIsNone(outcome.ssh_options)
         self.assertIn("share no algorithm", outcome.error)
         self.assertIn(f"not logged in again with {KEX_OPTION}", outcome.error)
-        self.assertIn("--allow-legacy-ssh", outcome.error)
-        self.assertIn("--allow-telnet", outcome.error)
+        self.assertIn("--no-legacy-ssh", outcome.error)
+        self.assertIn("allow_legacy_ssh: true", outcome.error)
+        self.assertIn("--no-telnet", outcome.error)
 
     def test_the_legacy_flag_alone_still_tries_no_telnet(self):
         device = self.device(KEX_REFUSED, SHORT_HOST_KEY, errors=[CONNECT_FAILED, CONNECT_FAILED])
@@ -176,7 +180,7 @@ class TestTheTestbedKeys(OptInTestCase):
                 self.assertFalse(collector.opted_in(device, collector.ALLOW_LEGACY_SSH_KEY))
                 outcome = self.collect(device)
                 self.assertEqual(device.commands, ["<connect>"])
-                self.assertIn("--allow-legacy-ssh", outcome.error)
+                self.assertIn("allow_legacy_ssh: true", outcome.error)
 
 
 # --------------------------------------------------------------------------

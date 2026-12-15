@@ -38,8 +38,13 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from netstate import __version__
+from netstate.resilience import Resilience
 
 DEFAULT_BASE_DIR = "snapshots"
+# What `collect` runs with where a flag does not say otherwise.
+DEFAULT_LOGIN_INTERVAL = Resilience.collector().login_interval
+DEFAULT_CONNECT_RETRIES = Resilience.collector().connect_retries
+DEFAULT_JUMP_HOST_SESSIONS = Resilience.collector().jump_host_sessions
 STATUSES = ("parsed", "empty", "unparsed", "raw", "failed")
 PYATS_MODULES = {"pyats", "genie", "unicon"}
 
@@ -128,6 +133,17 @@ def build_parser() -> argparse.ArgumentParser:
                          help=f"seconds for one command (default: {DEFAULT_COMMAND_TIMEOUT})")
     collect.add_argument("--workers", type=int, default=DEFAULT_WORKERS, metavar="N",
                          help=f"devices collected in parallel (default: {DEFAULT_WORKERS})")
+    collect.add_argument("--login-interval", type=_pause, default=DEFAULT_LOGIN_INTERVAL, metavar="SEC",
+                         help="least time between two login starts, across all workers "
+                              f"(default: {DEFAULT_LOGIN_INTERVAL:g}; 0 starts them as workers are free)")
+    collect.add_argument("--connect-retries", type=int, default=DEFAULT_CONNECT_RETRIES, metavar="N",
+                         help="further attempts at a device whose connect failed in a transient way "
+                              "(refused, closed before a prompt, timed out), made after the others; "
+                              f"a refused login is never made again (default: {DEFAULT_CONNECT_RETRIES})")
+    collect.add_argument("--jump-host-sessions", type=_at_least_one, default=DEFAULT_JUMP_HOST_SESSIONS,
+                         metavar="N",
+                         help="sessions open at once through one jump host "
+                              f"(default: {DEFAULT_JUMP_HOST_SESSIONS})")
     collect.add_argument("--session-log", action="store_true",
                          help="write the SSH dialog to session.log in the snapshot, credentials replaced")
     collect.add_argument("--double-enable", action="store_true",
@@ -216,6 +232,16 @@ def _seconds(value: str) -> float:
         seconds = 0.0
     if not 0 < seconds < float("inf"):
         raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {value!r}")
+    return seconds
+
+
+def _pause(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if not 0 <= seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds, 0 or more, not {value!r}")
     return seconds
 
 
@@ -591,6 +617,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
             host_keys=hostkeys.STRICT if strict else hostkeys.ACCEPT_NEW,
             confirm_host_key=_confirm_host_key if strict and sys.stdin.isatty() else None,
             tolerate_unprivileged=True,
+            # What a run owes fragile devices and the account it logs in
+            # with: one device alone first, logins stopped after two
+            # refusals in a row, transient failures tried again, logins
+            # paced, a TCP probe before a login, a session looked after.
+            resilience=Resilience.collector(
+                login_interval=max(0.0, args.login_interval),
+                connect_retries=max(0, args.connect_retries),
+                jump_host_sessions=args.jump_host_sessions,
+            ),
         )
     except CommandNotAllowed as exc:
         _out(f"Refused: {exc}")
@@ -620,6 +655,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if crawl.get("enabled"):
         _out(f"  Crawl:    {len(crawl.get('visited') or [])} device(s) visited, "
              f"{len(crawl.get('refused') or [])} declined")
+    for line in manifest.get("logins_stopped") or []:
+        _out(f"  Stopped:  {line}")
     for device in sorted(manifest["devices"].values(), key=lambda entry: entry["name"]):
         if not device["connected"] and device.get("connect_log"):
             _out(f"  {device['name']}: SSH dialog in {root / device['connect_log']} (redacted)")
@@ -747,10 +784,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _setup_logging(verbose: bool) -> None:
+    terminal = logging.INFO if verbose else logging.WARNING
     logging.basicConfig(
-        level=logging.INFO if verbose else logging.WARNING,
+        level=terminal,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # The Collector's own logger records everything, so a run's collect.log
+    # says which way in was used, what was tried again and what timed out
+    # without -v. A record goes to every handler above its logger whatever
+    # the root logger's level is, so the terminal is kept as it was by its
+    # handler's level: warnings, and with -v the rest.
+    for handler in logging.getLogger().handlers:
+        if handler.level == logging.NOTSET:
+            handler.setLevel(terminal)
+    logging.getLogger("netstate").setLevel(logging.DEBUG)
     # The terminal also gets what pyATS, unicon and Genie log, and a library
     # that warns about device output quotes it: every record printed here
     # goes through the redaction of failure text first.

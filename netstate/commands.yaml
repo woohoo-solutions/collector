@@ -42,6 +42,17 @@
 #                all-VRFs form: IOS-XE and IOS-XR. NX-OS says `vrf all` and
 #                Junos prints every instance in one table, so neither lists
 #                one.
+#     timeouts:  seconds a command known for a long answer may take, by
+#                command: the configuration, the full interface tables, the
+#                MAC table, a link-state database, the multicast routing
+#                table, a BGP table. It sends nothing and allows nothing: a
+#                command named here must be one this OS lists, or a per_vrf
+#                template. unicon's timeout is for the whole answer, not for
+#                silence, so a long table still arriving over a slow telnet
+#                line is cut at the run's --command-timeout unless it is
+#                named here. The longer of the two is used. Honoured only by
+#                a run that asks for it (Resilience.command_timeouts), which
+#                the Collector's command line does.
 #
 # Feature keys are shared by every platform and are what the collect-time menus
 # offer. Protocols: ospf, isis, bgp, vpnv4, ldp, sr, srv6, ptp, bfd, lsdb,
@@ -89,6 +100,19 @@ iosxe:
     - show ipv6 neighbors
   raw_only:
     - show running-config
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show ip interface: 300
+    show ipv6 interface: 300
+    show interfaces: 300
+    show running-config: 600
+    show isis database detail: 300
+    show ip ospf database router: 300
+    show ip ospf database network: 300
+    show ip mroute: 300
+    show bgp ipv4 mvpn all: 300
+    show mpls mldp database: 300
+    show mac address-table: 300
   per_vrf:
     - show ip arp vrf {vrf}
   features:
@@ -367,6 +391,19 @@ ios:
     - show ipv6 neighbors
   raw_only:
     - show running-config
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show ip interface: 300
+    show ipv6 interface: 300
+    show interfaces: 300
+    show running-config: 600
+    show isis database detail: 300
+    show ip ospf database router: 300
+    show ip ospf database network: 300
+    show ip mroute: 300
+    show bgp ipv4 mvpn all: 300
+    show mpls mldp database: 300
+    show mac address-table: 300
   per_vrf:
     - show ip arp vrf {vrf}
   features:
@@ -631,6 +668,16 @@ iosxr:
     - show ipv6 neighbors
   raw_only:
     - show running-config
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show ipv6 interface: 300
+    show interfaces: 300
+    show running-config: 600
+    show isis database detail: 300
+    show ospf database router: 300
+    show ospf database network: 300
+    show bgp ipv4 mvpn: 300
+    show mpls mldp database: 300
   per_vrf:
     - show arp vrf {vrf} detail
   features:
@@ -807,6 +854,14 @@ nxos:
     - show ipv6 neighbor detail vrf all
   raw_only:
     - show running-config
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show interface: 300
+    show running-config: 600
+    show isis database detail vrf all: 300
+    show ip ospf database router detail vrf all: 300
+    show ip ospf database network detail vrf all: 300
+    show mac address-table: 300
   features:
     ospf:
       parse:
@@ -956,6 +1011,15 @@ junos:
     # Redacted like every raw output: `encrypted-password`, `authentication-key`
     # and `pre-shared-key` lines lose their value before the file is written.
     - show configuration
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show interfaces: 300
+    show interfaces extensive: 300
+    show configuration: 600
+    show isis database extensive: 300
+    show ospf database router extensive: 300
+    show ospf database network extensive: 300
+    show ethernet-switching table: 300
   features:
     ospf:
       parse:
@@ -1081,6 +1145,9 @@ asa:
     - show ipv6 neighbor
   raw_only:
     - show running-config
+  # Honoured where the run asks for it (the Collector does); see `timeouts` above.
+  timeouts:
+    show running-config: 600
   features:
     routing:
       parse:

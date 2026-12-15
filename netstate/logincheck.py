@@ -37,6 +37,16 @@ from typing import Any
 
 from netstate import testbedgen
 from netstate.collector import RedactingFilter
+
+# The refusal count and what a refused password looks like are the
+# collection's too, and live with it; the names stay importable from here.
+from netstate.resilience import (  # noqa: F401 - re-exported
+    MAX_PASSWORD_REFUSALS,
+    PASSWORD_REFUSAL_IN_DIALOG,
+    PASSWORD_REFUSAL_IN_ERROR,
+    RefusalCount,
+    password_refused,
+)
 from netstate.testbed import (
     ENV_JUMP_PASSWORD,
     ENV_JUMP_USERNAME,
@@ -51,44 +61,6 @@ log.addFilter(RedactingFilter())
 
 LOGIN_TIMEOUT = 45
 JUMP_LOGIN_TIMEOUT = 60
-
-# How many devices in a row may refuse one credential's password before the
-# check stops using it. Two: one refusal can be one device's own local
-# account; a second straight after it is the credential, and a third attempt
-# is how an account gets locked.
-MAX_PASSWORD_REFUSALS = 2
-
-# What a refused password looks like. The first group is read from the login
-# dialog and is what the ssh client and the devices themselves say; the
-# second from the exception unicon raises once the password it was given has
-# been asked for again.
-PASSWORD_REFUSAL_IN_DIALOG = (
-    "permission denied, please try again",
-    "permission denied (",
-    "% authentication failed",
-    "% login invalid",
-    "login invalid",
-    "login incorrect",
-    "% bad passwords",
-    "% access denied",
-    "authentication failed",
-)
-PASSWORD_REFUSAL_IN_ERROR = ("credentialsexhausted", "bad password", "authentication failed")
-
-
-def password_refused(error: str, dialog: str = "") -> bool:
-    """Whether a failed login was the device refusing the password it was given.
-
-    Read generously: a failure wrongly counted as a refusal stops the check
-    one device early, and one wrongly not counted is one more attempt
-    against an account that may be about to lock.
-    """
-    said = dialog.lower()
-    raised = error.lower()
-    return any(marker in said for marker in PASSWORD_REFUSAL_IN_DIALOG) or any(
-        marker in raised for marker in PASSWORD_REFUSAL_IN_ERROR + PASSWORD_REFUSAL_IN_DIALOG
-    )
-
 
 def credential_variable(number: str) -> str:
     """The username variable of a credential set: "1" is the testbed's own."""
@@ -234,11 +206,11 @@ def check_logins(
         hostkeys.confirm_first_use(reached, pins, confirm_host_key)
 
     report = LoginReport()
-    refusals: dict[str, int] = {}
+    refusals = RefusalCount(MAX_PASSWORD_REFUSALS)
     with tempfile.TemporaryDirectory(prefix="disconet-login-") as workdir:
         for name in names:
             credential = sets.get(name, "1")
-            if refusals.get(credential, 0) >= MAX_PASSWORD_REFUSALS:
+            if refusals.reached(credential):
                 report.not_tried.setdefault(credential, []).append(name)
                 continue
             device = testbed.devices[name]
@@ -311,9 +283,9 @@ def check_logins(
                 except Exception:  # noqa: BLE001 - cosmetic
                     log.debug("disconnect from %s failed", name, exc_info=True)
             if check.ok:
-                refusals[credential] = 0
+                refusals.accepted(credential)
             elif check.refused:
-                refusals[credential] = refusals.get(credential, 0) + 1
+                refusals.refused(credential, name)
             report.checks.append(check)
             if progress:
                 progress(check)

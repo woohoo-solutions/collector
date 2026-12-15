@@ -51,6 +51,7 @@ from netstate.probe import TELNET, TELNET_PORT
 # The testbed's block reader and the hostname reader live with the engine,
 # which reads the same file and the same output while it collects.
 from netstate.readers import HOSTNAME_IN_CONFIG, VERSION_COMMAND, _hostname_from  # noqa: F401 - re-exported: callers read them from here
+from netstate.resilience import FAILURE_NOT_ATTEMPTED as NOT_ATTEMPTED
 from netstate.testbed import (  # noqa: F401 - re-exported: callers read them from here
     _DEVICE_LINE,
     _DEVICES_KEY,
@@ -882,6 +883,12 @@ def learn_outcomes(snapshot: Any) -> dict[str, Outcome]:
     """
     outcomes: dict[str, Outcome] = {}
     for name, entry in (snapshot.devices or {}).items():
+        if entry.get("failure_kind") == NOT_ATTEMPTED:
+            # The run stopped logging in before this device's turn (its
+            # credential had been refused elsewhere). Nothing was asked of
+            # it, so the run is no evidence about it: its block is left as
+            # it is, like that of a device the run did not name.
+            continue
         # What the testbed declared, and what the device was collected as. They
         # differ only where the collector logged in again as the OS the login
         # proved; an entry without `declared_os` was collected as declared,

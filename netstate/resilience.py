@@ -1,0 +1,442 @@
+"""How a run treats fragile devices and the account it logs in with.
+
+A customer runs the Collector against old equipment: few VTY lines, slow
+CPUs, central AAA that locks an account after a handful of refusals. This
+module holds the rules that keep a run from hammering such devices or
+locking that account, and nothing that talks to a device itself:
+
+* :class:`Resilience` is the set of switches. Its defaults switch everything
+  off, so the engine behaves as it always did for a product that imports
+  it; the Collector's command line passes :meth:`Resilience.collector`.
+* :class:`RefusalCount` counts password refusals in a row per credential,
+  for the collection and for `init --check` alike.
+* :class:`LoginGovernor` decides when a login may start: one at a time per
+  credential until that login's verdict is in, one at a time through a jump
+  host, a minimum interval between starts, and not at all once a credential
+  has been refused too often.
+
+Clock, sleep and random numbers are parameters, so tests wait for nothing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import random
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+# How many devices in a row may refuse one credential's password before the
+# run stops using it. Two: one refusal can be one device's own local
+# account; a second straight after it is the credential, and a third attempt
+# is how an account gets locked.
+MAX_PASSWORD_REFUSALS = 2
+
+# What a refused password looks like. The first group is read from the login
+# dialog and is what the ssh client and the devices themselves say; the
+# second from the exception unicon raises once the password it was given has
+# been asked for again.
+PASSWORD_REFUSAL_IN_DIALOG = (
+    "permission denied, please try again",
+    "permission denied (",
+    "% authentication failed",
+    "% login invalid",
+    "login invalid",
+    "login incorrect",
+    "% bad passwords",
+    "% access denied",
+    "authentication failed",
+)
+PASSWORD_REFUSAL_IN_ERROR = ("credentialsexhausted", "bad password", "authentication failed")
+
+
+def password_refused(error: str, dialog: str = "") -> bool:
+    """Whether a failed login was the device refusing the password it was given.
+
+    Read generously: a failure wrongly counted as a refusal stops the logins
+    one device early, and one wrongly not counted is one more attempt
+    against an account that may be about to lock.
+    """
+    said = dialog.lower()
+    raised = error.lower()
+    return any(marker in said for marker in PASSWORD_REFUSAL_IN_DIALOG) or any(
+        marker in raised for marker in PASSWORD_REFUSAL_IN_ERROR + PASSWORD_REFUSAL_IN_DIALOG
+    )
+
+
+class RefusalCount:
+    """Password refusals in a row, per credential. A login that worked starts the count again."""
+
+    def __init__(self, limit: int = MAX_PASSWORD_REFUSALS):
+        self.limit = limit
+        self._row: dict[str, list[str]] = {}
+
+    def refused(self, credential: str, device: str = "") -> bool:
+        """Count one refusal; True once the limit is reached."""
+        self._row.setdefault(credential, []).append(device)
+        return self.reached(credential)
+
+    def accepted(self, credential: str) -> None:
+        self._row.pop(credential, None)
+
+    def count(self, credential: str) -> int:
+        return len(self._row.get(credential, ()))
+
+    def devices(self, credential: str) -> list[str]:
+        return [name for name in self._row.get(credential, ()) if name]
+
+    def reached(self, credential: str) -> bool:
+        return self.limit > 0 and self.count(credential) >= self.limit
+
+
+# The kinds of connect failure worth another attempt later: the device or
+# the path to it was busy, not wrong. Nothing here is ever a refused
+# credential, a changed host key or the wrong `os:`.
+TRANSIENT_REFUSED = "refused"   # TCP refused: every VTY line is taken
+TRANSIENT_CLOSED = "closed"     # reset or closed before a prompt; MaxStartups
+TRANSIENT_TIMEOUT = "timeout"   # nothing, or not enough, within the timeout
+TRANSIENT_LABELS = {
+    TRANSIENT_REFUSED: "the connection was refused (every VTY line may be in use)",
+    TRANSIENT_CLOSED: "the connection was closed or reset before a prompt",
+    TRANSIENT_TIMEOUT: "the login did not finish within the connect timeout",
+}
+
+# Why a device has no session, where that is not a failed login.
+FAILURE_NO_ANSWER = "no-answer"          # the TCP probe: nothing listens
+FAILURE_NOT_ATTEMPTED = "not-attempted"  # logins were stopped before this device
+
+
+class LoginsStopped(RuntimeError):
+    """No further login is started with a credential: it was refused too often."""
+
+
+def _random_fraction() -> float:
+    return random.random()
+
+
+@dataclass(frozen=True)
+class Resilience:
+    """The switches of a robust run. The defaults are the engine's behaviour before them."""
+
+    # Log in to one device alone first; a refused credential stops the run
+    # there, before any other device is touched.
+    canary: bool = False
+    # Stop starting logins with a credential after this many devices in a
+    # row refused it. 0: never stop.
+    refusal_limit: int = 0
+    # Further attempts at a device whose connect failed in a transient way,
+    # made at the end of the wave. 0: one attempt, as before.
+    connect_retries: int = 0
+    # Seconds before the first further attempt; each one after waits three
+    # times as long, and every wait is stretched by up to `retry_jitter`.
+    retry_delay: float = 10.0
+    retry_jitter: float = 0.25
+    # Minimum seconds between two login starts, across the whole pool.
+    login_interval: float = 0.0
+    # Sessions open at once through one jump host. 0: as many as workers.
+    jump_host_sessions: int = 0
+    # How long a login in progress holds back the next one through the same
+    # jump host, or with the same credential. 0: a jump host's logins wait
+    # for the whole connect, as before, and a credential's do not wait.
+    login_hold: float = 0.0
+    # Seconds for one TCP connect to the port of a directly reached device
+    # before a login is spawned for it. 0: no probe.
+    tcp_probe: float = 0.0
+    # Honour the per-command `timeouts:` of the allowlist.
+    command_timeouts: bool = False
+    # After a command timed out, first wait for the prompt on the session
+    # there is, for at most `recover_wait` seconds, before logging in again.
+    recover_in_place: bool = False
+    recover_wait: float = 30.0
+    # Fresh logins one device gets after timeouts and drops. Once used up,
+    # the optional feature groups not yet sent are not sent. 0: no limit.
+    relogin_limit: int = 0
+    # After a device's first timeout, its remaining commands get this many
+    # times their timeout. 1: unchanged.
+    timeout_growth: float = 1.0
+    # Send the configuration command right after the identification commands.
+    config_first: bool = False
+    # A session found closed is reopened once by the engine, through the
+    # login gate and counted, instead of by unicon, silently.
+    reopen_dead_session: bool = False
+    # After a connect that failed for good, drop the connection object and
+    # whatever it spawned at once, not when the run ends.
+    close_failed_connect: bool = False
+    # '% Ambiguous command' and Junos 'syntax error' are a command the
+    # platform lacks, and a timeout is a timeout whatever its buffer says.
+    classify_rejections: bool = False
+
+    clock: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False, compare=False)
+    jitter: Callable[[], float] = field(default=_random_fraction, repr=False, compare=False)
+
+    @classmethod
+    def collector(cls, **overrides: Any) -> Resilience:
+        """What the Collector's command line runs with."""
+        return replace(cls(
+            canary=True,
+            refusal_limit=MAX_PASSWORD_REFUSALS,
+            connect_retries=2,
+            login_interval=1.0,
+            jump_host_sessions=3,
+            login_hold=20.0,
+            tcp_probe=2.5,
+            command_timeouts=True,
+            recover_in_place=True,
+            relogin_limit=3,
+            timeout_growth=2.0,
+            config_first=True,
+            reopen_dead_session=True,
+            close_failed_connect=True,
+            classify_rejections=True,
+        ), **overrides)
+
+    @property
+    def active(self) -> bool:
+        """Does any switch ask the run's scheduling for something it did not do before?"""
+        return bool(
+            self.canary or self.refusal_limit or self.connect_retries or self.login_interval
+            or self.jump_host_sessions or self.login_hold
+        )
+
+    @property
+    def cares(self) -> bool:
+        """Does any switch ask for something of the way commands are sent to an open session?"""
+        return bool(
+            self.command_timeouts or self.recover_in_place or self.relogin_limit
+            or self.timeout_growth > 1.0 or self.reopen_dead_session or self.classify_rejections
+        )
+
+    def retries_for(self, kind: str | None) -> int:
+        """How many further attempts a failure of ``kind`` gets.
+
+        A login that timed out gets one at most: an address that answers
+        nothing costs the whole connect timeout each time it is asked.
+        """
+        if not kind or self.connect_retries <= 0:
+            return 0
+        return min(1, self.connect_retries) if kind == TRANSIENT_TIMEOUT else self.connect_retries
+
+    def retry_wait(self, round_number: int) -> float:
+        """Seconds before further attempt ``round_number`` (1 is the first)."""
+        base = self.retry_delay * (3 ** max(0, round_number - 1))
+        return base * (1.0 + self.retry_jitter * min(1.0, max(0.0, self.jitter())))
+
+    def command_timeout(self, base: int, listed: int | None, slowed: bool) -> int:
+        """The timeout one command gets: the allowlist's where it is longer, grown after a timeout."""
+        timeout = max(base, listed or 0) if self.command_timeouts else base
+        if slowed and self.timeout_growth > 1.0:
+            timeout = int(round(timeout * self.timeout_growth))
+        return timeout
+
+
+class TimedGate:
+    """One login at a time, and never held back longer than ``hold`` seconds.
+
+    A login enters, and the next one waits until it leaves or until it has
+    been inside for ``hold`` seconds, whichever comes first: a dead address
+    behind a jump host then delays the others by the hold, not by the whole
+    connect timeout, and the logins still start one after another. With no
+    hold the wait is for the leave alone.
+    """
+
+    def __init__(self, hold: float = 0.0, clock: Callable[[], float] = time.monotonic):
+        self.hold = hold
+        self.clock = clock
+        self._changed = threading.Condition()
+        self._owner: object | None = None
+        self._since = 0.0
+
+    def _remaining(self) -> float | None:
+        """Seconds the owner may still hold everyone back; None for no limit, 0 for none."""
+        if self._owner is None:
+            return 0.0
+        if self.hold <= 0:
+            return None
+        return max(0.0, self.hold - (self.clock() - self._since))
+
+    def enter(self) -> object:
+        token = object()
+        with self._changed:
+            while True:
+                remaining = self._remaining()
+                if remaining == 0.0:
+                    break
+                self._changed.wait(remaining)
+            self._owner = token
+            self._since = self.clock()
+        return token
+
+    def leave(self, token: object) -> None:
+        with self._changed:
+            if self._owner is token:
+                self._owner = None
+                self._changed.notify_all()
+
+
+class LoginGate:
+    """What one device's logins pass through: a context manager around each connect.
+
+    ``verdict`` is told what the login came to, while the gate is still
+    held: True for a refused credential, False for a session, None for
+    anything else. The next login with the same credential starts knowing it.
+    """
+
+    def __init__(self, governor: LoginGovernor, credential: str, jump: tuple[str, ...], device: str):
+        self.governor = governor
+        self.credential = credential
+        self.jump = jump
+        self.device = device
+        self._held: list[tuple[TimedGate, object]] = []
+
+    def __enter__(self) -> LoginGate:
+        governor = self.governor
+        try:
+            for gate in governor.gates_for(self.credential, self.jump):
+                self._held.append((gate, gate.enter()))
+            governor.pace()
+            reason = governor.stopped(self.credential)
+            if reason:
+                raise LoginsStopped(reason)
+        except BaseException:
+            self._release()
+            raise
+        return self
+
+    def verdict(self, refused: bool | None, where: str = "") -> None:
+        if refused is True:
+            self.governor.refused(self.credential, self.device, where)
+        elif refused is False:
+            self.governor.accepted(self.credential)
+
+    def _release(self) -> None:
+        while self._held:
+            gate, token = self._held.pop()
+            gate.leave(token)
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._release()
+
+
+class LoginGovernor:
+    """When a login may start, for one run."""
+
+    def __init__(
+        self, resilience: Resilience, labels: Callable[[str], str] | None = None,
+        announce: Callable[[str], None] | None = None,
+    ):
+        self.resilience = resilience
+        # How a credential is named in a message, and where the one line
+        # that says logins stopped goes.
+        self.labels = labels or (lambda credential: f"credential set {credential}")
+        self.announce = announce or (lambda _line: None)
+        self._lock = threading.Lock()
+        self._count = RefusalCount(resilience.refusal_limit)
+        self._stopped: dict[str, str] = {}
+        self._proven: set[str] = set()
+        self._next_start: float | None = None
+        self._credential_gates: dict[str, TimedGate] = {}
+        self._jump_gates: dict[tuple[str, ...], TimedGate] = {}
+        self._jump_slots: dict[tuple[str, ...], threading.BoundedSemaphore] = {}
+
+    # -- the credential ----------------------------------------------------
+
+    def stopped(self, credential: str) -> str | None:
+        """Why no login is started with this credential any more, or None."""
+        with self._lock:
+            return self._stopped.get(credential)
+
+    def proven(self, credential: str) -> bool:
+        """Has a device accepted this credential in this run?"""
+        with self._lock:
+            return credential in self._proven
+
+    def refusals(self, credential: str) -> int:
+        with self._lock:
+            return self._count.count(credential)
+
+    def accepted(self, credential: str) -> None:
+        with self._lock:
+            self._count.accepted(credential)
+            self._proven.add(credential)
+
+    def refused(self, credential: str, device: str, where: str = "") -> None:
+        with self._lock:
+            reached = self._count.refused(credential, device)
+            names = self._count.devices(credential)
+        if reached:
+            self.stop(credential, (
+                f"{len(names)} devices in a row ({', '.join(names)}) refused the login of "
+                f"{self.labels(credential)}{where}"
+            ))
+
+    def stop(self, credential: str, why: str) -> str:
+        """Stop starting logins with ``credential``; says so once. Returns the reason."""
+        reason = (
+            f"logins stopped: {why}. No further login was attempted with it, so this run does "
+            f"not lock the account. Check the username and password, then run collect again"
+        )
+        with self._lock:
+            if credential in self._stopped:
+                return self._stopped[credential]
+            self._stopped[credential] = reason
+        self.announce(reason)
+        return reason
+
+    def stop_after_canary(self, credential: str, device: str) -> str:
+        return self.stop(credential, (
+            f"{device}, the one device logged in to before the others, refused the login of "
+            f"{self.labels(credential)}, and no other device was touched with it"
+        ))
+
+    # -- the gates ---------------------------------------------------------
+
+    def gates_for(self, credential: str, jump: tuple[str, ...]) -> list[TimedGate]:
+        """The gates one login passes, always in the same order."""
+        resilience = self.resilience
+        gates: list[TimedGate] = []
+        with self._lock:
+            if jump:
+                if jump not in self._jump_gates:
+                    self._jump_gates[jump] = TimedGate(resilience.login_hold, resilience.clock)
+                gates.append(self._jump_gates[jump])
+            # One login per credential until its verdict is in: a password
+            # that stopped working is then met by one device at a time, and
+            # the count is exact. Without a hold a dead address would stop
+            # every login for the whole connect timeout, so none is kept.
+            if resilience.refusal_limit > 0 and resilience.login_hold > 0:
+                if credential not in self._credential_gates:
+                    self._credential_gates[credential] = TimedGate(resilience.login_hold, resilience.clock)
+                gates.append(self._credential_gates[credential])
+        return gates
+
+    def gate(self, credential: str, jump: tuple[str, ...], device: str) -> LoginGate:
+        return LoginGate(self, credential, jump, device)
+
+    def pace(self) -> None:
+        """Wait until this login's turn: no two start within ``login_interval`` seconds."""
+        interval = self.resilience.login_interval
+        if interval <= 0:
+            return
+        with self._lock:
+            now = self.resilience.clock()
+            start = now if self._next_start is None else max(now, self._next_start)
+            self._next_start = start + interval
+        if start > now:
+            self.resilience.sleep(start - now)
+
+    @contextlib.contextmanager
+    def session(self, jump: tuple[str, ...]) -> Iterator[None]:
+        """Held for one device's whole session: at most ``jump_host_sessions`` through a jump host."""
+        limit = self.resilience.jump_host_sessions
+        if not jump or limit <= 0:
+            yield
+            return
+        with self._lock:
+            if jump not in self._jump_slots:
+                self._jump_slots[jump] = threading.BoundedSemaphore(limit)
+            slot = self._jump_slots[jump]
+        with slot:
+            yield

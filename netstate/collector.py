@@ -68,8 +68,23 @@ from netstate.crawl import (
 from netstate.inheritance import effective_lines
 from netstate.ledger import ConfigLine, numbered_lines
 from netstate.naming import hostname_key, is_interface_name, normalise_interface
-from netstate.probe import TELNET, TELNET_PORT, probe_address
+from netstate.probe import ERROR as PROBE_ERROR
+from netstate.probe import OPEN as PROBE_OPEN
+from netstate.probe import REFUSED as PROBE_REFUSED
+from netstate.probe import TELNET, TELNET_PORT, ProbeError, probe_address, probe_outcome
 from netstate.readers import _hostname_from, device_serials, device_version
+from netstate.resilience import (
+    FAILURE_NO_ANSWER,
+    FAILURE_NOT_ATTEMPTED,
+    TRANSIENT_CLOSED,
+    TRANSIENT_LABELS,
+    TRANSIENT_REFUSED,
+    TRANSIENT_TIMEOUT,
+    LoginGovernor,
+    LoginsStopped,
+    Resilience,
+    password_refused,
+)
 from netstate.testbed import ENV_USERNAME, credential_sets, disabled_devices
 
 log = logging.getLogger(__name__)
@@ -158,6 +173,8 @@ DEFAULT_WORKERS = 5
 # logging while the session is still settling. One retry of the same
 # allowlisted show command recovers it without weakening anything.
 TIMEOUT_ATTEMPTS = 2
+# The longest an allowlist's `timeouts:` may give one command.
+MAX_COMMAND_TIMEOUT = 3600
 RETRY_PAUSE = 2.0
 # What a command left unsent reads as, once a timed-out answer could not be
 # cleared by a fresh session. It is a gap, never a guess at what it would say.
@@ -338,6 +355,9 @@ class OsPlan:
     features: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # Templates rendered once per VRF the collection read; see PER_VRF_TEMPLATES.
     per_vrf: tuple[str, ...] = ()
+    # Seconds a command known for a long answer may take, by command; see
+    # CommandPolicy.timeout_for. Honoured only where a run asks for it.
+    timeouts: tuple[tuple[str, int], ...] = ()
 
     @property
     def feature_commands(self) -> dict[str, tuple[str, ...]]:
@@ -403,9 +423,68 @@ class CommandPolicy:
             per_vrf = self._validated_per_vrf_list(os_name, spec.get("per_vrf"))
             if not parse and not raw_only and not features:
                 raise CollectionError(f"{self.source}: OS '{os_name}' lists no commands")
+            listed = parse + raw_only + tuple(c for _, group in features for c in group)
+            timeouts = self._validated_timeouts(os_name, spec.get("timeouts"), listed, per_vrf)
             self._plans[str(os_name)] = OsPlan(
-                str(os_name), parse, raw_only, probe, features, per_vrf=per_vrf
+                str(os_name), parse, raw_only, probe, features, per_vrf=per_vrf, timeouts=timeouts
             )
+
+    def _validated_timeouts(
+        self, os_name: str, value: Any, listed: tuple[str, ...], per_vrf: tuple[str, ...]
+    ) -> tuple[tuple[str, int], ...]:
+        """`timeouts:` names only commands this OS lists, each with whole seconds.
+
+        A timeout is how long an answer is waited for and sends nothing, but
+        an entry for a command that is not on the list is a typing error
+        that would silently never apply, so it is refused like one.
+        """
+        if value is None:
+            return ()
+        if not isinstance(value, dict):
+            raise CollectionError(
+                f"{self.source}: {os_name}.timeouts must be a mapping of command -> seconds"
+            )
+        known = set(listed)
+        found: list[tuple[str, int]] = []
+        for command, seconds in value.items():
+            if command in per_vrf:
+                key = str(command)
+            else:
+                key = self.normalise(command)
+                if key not in known:
+                    raise CollectionError(
+                        f"{self.source}: {os_name}.timeouts: {command!r} is not a command "
+                        f"this OS lists"
+                    )
+            if isinstance(seconds, bool) or not isinstance(seconds, int) or not (
+                1 <= seconds <= MAX_COMMAND_TIMEOUT
+            ):
+                raise CollectionError(
+                    f"{self.source}: {os_name}.timeouts: {command!r} needs whole seconds "
+                    f"between 1 and {MAX_COMMAND_TIMEOUT}, not {seconds!r}"
+                )
+            found.append((key, seconds))
+        return tuple(found)
+
+    def timeout_for(self, os_name: str, command: str) -> int | None:
+        """The seconds the allowlist gives ``command`` on this OS, or None.
+
+        A per-VRF command is given its template's: the rendered command is
+        matched against each template with the VRF name left open.
+        """
+        plan = self._plans.get(os_name)
+        if plan is None or not plan.timeouts:
+            return None
+        listed = dict(plan.timeouts)
+        key = self.normalise(command)
+        if key in listed:
+            return listed[key]
+        for template in plan.per_vrf:
+            if template in listed:
+                shape = re.escape(self.normalise(template)).replace(r"\{vrf\}", r"\S+")
+                if re.fullmatch(shape, key):
+                    return listed[template]
+        return None
 
     def _validated_per_vrf_list(self, os_name: str, value: Any) -> tuple[str, ...]:
         """The per-VRF templates, each one of the fixed forms and nothing else."""
@@ -579,6 +658,14 @@ class CommandPolicy:
             probe=(),  # probes are opt-in per run, never implied by a re-collect
             features=tuple((key, keep(group)) for key, group in plan.features if keep(group)),
         )
+
+    def optional_commands(self, os_name: str) -> frozenset[str]:
+        """The commands of this OS's optional feature groups that are in no base list."""
+        plan = self._plans.get(os_name)
+        if plan is None:
+            return frozenset()
+        base = set(plan.parse) | set(plan.raw_only)
+        return frozenset(c for _, group in plan.features for c in group if c not in base)
 
     def allowed_commands(self, os_name: str) -> set[str]:
         return set(self.plan_for(os_name).commands)
@@ -2183,6 +2270,22 @@ class DeviceResult:
     # VRFs whose per-VRF tables were not asked for, each with the reason:
     # past the limit, or named with a character no command is rendered with.
     vrfs_not_read: dict[str, str] = field(default_factory=dict)
+    # How many times the run tried to connect to the device, where a
+    # transient failure earned it another attempt, and what each attempt
+    # before the last one came to.
+    attempts: int = 1
+    earlier_errors: list[str] = field(default_factory=list)
+    # Why there is no session, where that is not a failed login: the TCP
+    # probe found nothing listening ("no-answer"), or logins had been stopped
+    # before this device's turn ("not-attempted").
+    failure_kind: str | None = None
+    # Set on a connect failure another attempt may cure (netstate.resilience
+    # TRANSIENT_*). For the run's scheduling; not written to the manifest.
+    transient: str | None = None
+    # Fresh logins this device's collection needed after its first: a
+    # command that timed out and left the session unusable, a session that
+    # dropped.
+    relogins: int = 0
     commands: list[CommandResult] = field(default_factory=list)
 
     @property
@@ -2244,6 +2347,13 @@ class DeviceResult:
             entry["access"] = self.access()
         if self.vrfs_not_read:
             entry["vrfs_not_read"] = dict(self.vrfs_not_read)
+        if self.attempts > 1:
+            entry["connect_attempts"] = self.attempts
+            entry["earlier_errors"] = list(self.earlier_errors)
+        if self.failure_kind:
+            entry["failure_kind"] = self.failure_kind
+        if self.relogins:
+            entry["relogins"] = self.relogins
         return entry
 
 
@@ -2292,7 +2402,36 @@ UNSUPPORTED_MARKERS = (
     "unknown command",
 )
 
+# More of the same, read only where a run asks for it
+# (Resilience.classify_rejections): the engine's own list above decides what
+# a manifest says for every product that imports it, so it is not widened
+# under them. IOS answers an abbreviation two commands share with
+# `% Ambiguous command`, and a word it does not know with `% Unrecognized
+# command`; NX-OS has `% Syntax error while parsing` and `% Invalid
+# parameter detected`; Junos `syntax error` and `unknown command`.
+REJECTION_MARKERS = UNSUPPORTED_MARKERS + (
+    "ambiguous command",
+    "ambiguous input",
+    "unrecognized command",
+    "unrecognised command",
+    "syntax error while parsing",
+    "invalid parameter detected",
+)
+
 TIMEOUT_MARKERS = ("timeout occurred", "timeout value:")
+
+# unicon's Junos plugin has no error pattern, so a command Junos rejects
+# comes back as an ordinary answer: a caret under the word and one of these
+# lines. Read only from a short answer, at the start of a line: a
+# configuration that quotes "syntax error" in a description is not one.
+_JUNOS_REJECTION = re.compile(r"(?im)^[ \t]*(?:error:[ \t]*)?(?:syntax error\b|unknown command\b)")
+JUNOS_REJECTION_LINES = 6
+
+
+def junos_rejected(text: str | None) -> bool:
+    """Is this whole answer Junos refusing the command it was sent?"""
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return 0 < len(lines) <= JUNOS_REJECTION_LINES and bool(_JUNOS_REJECTION.search(text or ""))
 
 # A device's whole answer that the protocol a command shows is not running:
 # IOS and IOS-XE `% BGP not active`, IOS-XR `% BGP instance 'default' not
@@ -2355,14 +2494,23 @@ def is_timeout(exc: BaseException) -> bool:
     )
 
 
-def describe_failure(exc: BaseException, timeout: int, everywhere: bool = False) -> tuple[str, str]:
+def describe_failure(
+    exc: BaseException, timeout: int, everywhere: bool = False, extended: bool = False
+) -> tuple[str, str]:
     """Classify a failed execution as (status, one-line detail).
 
     ``everywhere`` says the command is one no device of its OS lacks, so a
     refusal of it is about privilege rather than the platform.
+
+    ``extended`` reads the longer list of rejections (REJECTION_MARKERS), and
+    asks about the timeout first: unicon puts the buffer in a timeout's
+    message, and a buffer that holds "invalid command" somewhere in a long
+    answer is still a timeout.
     """
     message = str(exc).lower()
-    if any(marker in message for marker in UNSUPPORTED_MARKERS):
+    if extended and is_timeout(exc):
+        return "failed", f"no prompt within {timeout}s — the device did not finish answering"
+    if any(marker in message for marker in (REJECTION_MARKERS if extended else UNSUPPORTED_MARKERS)):
         if everywhere:
             return "failed", PRIVILEGE_REFUSAL_DETAIL
         return "unsupported", "the platform rejected the command as invalid input"
@@ -2709,6 +2857,250 @@ def guarded_parse(device: Any, os_name: str, command: str, output: str | None) -
     return parsed
 
 
+# What a device says in the manifest where logins with its credential had
+# been stopped before its turn. The reason is said once for the run, in
+# collect.log and under `logins_stopped` in the manifest.
+NOT_ATTEMPTED_ERROR = (
+    "not attempted: logins with this device's credential had been stopped, after other "
+    "devices refused it; no login was made here"
+)
+# How many devices in turn are logged in to alone, per credential, while
+# none of them got as far as an answer about the credential.
+CANARY_TRIES = 3
+
+
+def credential_key(device, label: str | None = None) -> str:
+    """What tells one login account from another: the username and password a device resolves.
+
+    Two credential sets of a testbed that name the same account are one
+    account to the server that counts refusals, and are counted as one. A
+    digest, so the password itself is held nowhere new; ``label`` (the
+    testbed's set number) stands in where the device declares no credential.
+    """
+    username = login_username(device)
+    try:
+        password = _plaintext((getattr(device, "credentials", None) or {})["default"].get("password"))
+    except (KeyError, TypeError, AttributeError):
+        password = ""
+    if not username and not password:
+        return f"set:{label or '1'}"
+    return hashlib.sha256(f"{username}\x00{password}".encode()).hexdigest()[:16]
+
+
+# What is typed to stop an answer that is still arriving. IOS takes its
+# escape character, Ctrl-^; every other platform here takes Ctrl-C. Neither
+# is a command, and at a prompt neither does anything.
+BREAK_KEYS = {"ios": "\x1e", "iosxe": "\x1e"}
+DEFAULT_BREAK_KEY = "\x03"
+# In-place recovery: how often the session is read, how long it has to stay
+# silent before the prompt is asked for, and how long the prompt gets.
+RECOVER_POLL = 0.25
+RECOVER_QUIET = 1.5
+RECOVER_PROMPT_TIMEOUT = 10
+
+RELOGIN_CAP_DETAIL = (
+    "not sent: this device needed {limit} fresh login(s) after commands that timed out or "
+    "a session that dropped, so its remaining optional feature groups were left out to spare it"
+)
+SESSION_GONE_DETAIL = (
+    "not sent: the session was lost and this device had already been logged in to again "
+    "{limit} time(s)"
+)
+
+
+def recover_in_place(
+    device, os_name: str, wait: float,
+    clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """After a timeout: get the session there is back to a clean prompt. True once it is.
+
+    The answer that timed out may still be arriving. It is stopped with the
+    platform's break key, read to its end, and thrown away; then one empty
+    line is sent and the prompt has to come back. Only then is the session
+    one the next command can be read from. Anything else (the device still
+    printing after ``wait`` seconds, no prompt, a session that closed) is
+    False, and the caller logs in again as it always did. No command is
+    sent here: a break key and an empty line are not one.
+    """
+    try:
+        connection = device.default
+        spawn = connection.spawn
+        machine = connection.state_machine
+        pattern = machine.get_state(machine.current_state).pattern
+        if spawn is None or not pattern:
+            return False
+        spawn.send(BREAK_KEYS.get(os_name, DEFAULT_BREAK_KEY))
+
+        def settle(limit: float) -> bool:
+            """Read until nothing has arrived for RECOVER_QUIET seconds; False past ``limit``."""
+            deadline = clock() + limit
+            size, quiet_since = -1, clock()
+            while True:
+                spawn.read_update_buffer()
+                now = clock()
+                if len(spawn.buffer or "") != size:
+                    size, quiet_since = len(spawn.buffer or ""), now
+                elif now - quiet_since >= RECOVER_QUIET:
+                    return True
+                if now >= deadline:
+                    return False
+                sleep(RECOVER_POLL)
+
+        if not settle(wait):
+            return False
+        spawn.buffer = ""
+        spawn.send("\r")
+        spawn.expect([pattern], timeout=RECOVER_PROMPT_TIMEOUT)
+        # A device that only paused is still printing: its own last prompt
+        # and the one the empty line asked for both arrive, and the second
+        # must not be the first thing the next command reads.
+        if not settle(RECOVER_PROMPT_TIMEOUT):
+            return False
+        spawn.buffer = ""
+        return True
+    except Exception:  # noqa: BLE001 - whatever went wrong, the caller logs in again
+        log.debug("in-place recovery failed on %s", getattr(device, "name", "?"), exc_info=True)
+        return False
+
+
+class SessionCare:
+    """What one device's open session has been through, and what it is still owed.
+
+    One per device, shared by everything that sends to it, so a timeout in
+    a per-VRF table counts with one in a feature group: the same recovery,
+    the same number of fresh logins, the same longer timeout afterwards.
+    Used only where a run's :class:`~netstate.resilience.Resilience` asks
+    for any of it; without one the senders behave as they always did.
+    """
+
+    def __init__(
+        self, device, os_name: str, policy: CommandPolicy, resilience: Resilience,
+        reopen: Callable[[], bool],
+    ):
+        self.device = device
+        self.name = str(getattr(device, "name", ""))
+        self.os_name = os_name
+        self.policy = policy
+        self.resilience = resilience
+        self._reopen = reopen
+        self.relogins = 0
+        # A command has timed out on this device: the rest wait longer.
+        self.slowed = False
+        # The fresh logins are used up: optional groups are no longer sent.
+        self.capped = False
+        # No usable session and none to be had: nothing more is sent.
+        self.lost = False
+        self.recovered_in_place = 0
+
+    @property
+    def extended(self) -> bool:
+        return self.resilience.classify_rejections
+
+    def timeout_for(self, command: str, base: int) -> int:
+        return self.resilience.command_timeout(
+            base, self.policy.timeout_for(self.os_name, command), self.slowed
+        )
+
+    def gone_detail(self) -> str:
+        return SESSION_GONE_DETAIL.format(limit=self.resilience.relogin_limit) if self.capped else NOT_SENT_DETAIL
+
+    def alive(self) -> bool:
+        return getattr(self.device, "connected", True) is not False
+
+    def relogin(self, why: str) -> bool:
+        """One fresh login, if this device still has one. False where the session is gone for good."""
+        limit = self.resilience.relogin_limit
+        if limit and self.relogins >= limit:
+            self.lost = True
+            log.warning(
+                "%s: %s, and this device has already been logged in to again %d time(s); "
+                "nothing more is sent to it", self.name, why, limit,
+            )
+            return False
+        self.relogins += 1
+        log.info("%s: %s; logging in again (fresh login %d%s)", self.name, why, self.relogins,
+                 f" of {limit}" if limit else "")
+        usable = self._reopen()
+        if not usable:
+            self.lost = True
+        if limit and self.relogins >= limit and not self.capped:
+            self.capped = True
+            log.warning(
+                "%s: %d fresh login(s) used; the optional feature groups not yet sent are "
+                "left out, the base commands are still sent", self.name, limit,
+            )
+        return usable
+
+    def ensure_open(self) -> bool:
+        """Before a send: a session found closed is opened again here, counted, not by unicon.
+
+        unicon logs in again by itself when asked to execute on a closed
+        connection: outside the login gate, uncounted, and with its own
+        idea of the session's setup. Asked first, it never has to.
+        """
+        if self.lost:
+            return False
+        if not self.resilience.reopen_dead_session or self.alive():
+            return True
+        return self.relogin("the session was found closed (an idle timeout or a cleared line)")
+
+    def after_timeout(self, command: str, timeout: int) -> bool:
+        """A command timed out: is there a clean session to go on with?"""
+        resilience = self.resilience
+        if not self.slowed and resilience.timeout_growth > 1.0:
+            log.warning(
+                "%s: %s timed out after %ds; the remaining commands on this device get %gx "
+                "their timeout", self.name, command, timeout, resilience.timeout_growth,
+            )
+        else:
+            log.warning("%s: %s timed out after %ds", self.name, command, timeout)
+        self.slowed = True
+        if resilience.recover_in_place:
+            if self.alive() and recover_in_place(
+                self.device, self.os_name, resilience.recover_wait, resilience.clock, resilience.sleep
+            ):
+                self.recovered_in_place += 1
+                log.info("%s: the session was recovered in place, without a new login", self.name)
+                return True
+            log.info("%s: the session could not be recovered in place", self.name)
+        return self.relogin(f"{command} timed out and left the session unusable")
+
+    def execute(
+        self, send: Callable[[int], str], command: str, base_timeout: int, everywhere: bool = False,
+        attempts: int = TIMEOUT_ATTEMPTS, on_send: Callable[[], None] | None = None,
+    ) -> tuple[str | None, str, str | None]:
+        """Send one command with everything a fragile session is owed.
+
+        Returns ``(answer, status, detail)``; the answer is None where there
+        is none, and status and detail then say why. ``send`` is given the
+        timeout to use and does the sending, so the allowlist stays where
+        the caller put it.
+        """
+        for attempt in range(1, attempts + 1):
+            if not self.ensure_open():
+                return None, "failed", self.gone_detail()
+            timeout = self.timeout_for(command, base_timeout)
+            if on_send is not None:
+                on_send()
+            try:
+                return send(timeout), "", None
+            except CommandNotAllowed:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a dead command is not fatal
+                status, detail = describe_failure(exc, timeout, everywhere, self.extended)
+                if status == "failed" and is_timeout(exc):
+                    usable = self.after_timeout(command, timeout)
+                elif status == "failed" and self.resilience.reopen_dead_session and not self.alive():
+                    usable = self.relogin(f"the session dropped during {command}")
+                else:
+                    return None, status, detail
+                if not usable:
+                    return None, status, f"{detail}; {self.gone_detail().removeprefix('not sent: ')}"
+                if attempt >= attempts:
+                    return None, status, detail
+        return None, "failed", NOT_SENT_DETAIL  # pragma: no cover - attempts is at least 1
+
+
 def _collect_command(
     device,
     os_name: str,
@@ -2721,11 +3113,16 @@ def _collect_command(
     reopen_session: Callable[[], bool] | None = None,
     slug: str | None = None,
     answer: str | None = None,
+    care: SessionCare | None = None,
 ) -> CommandResult:
     """Collect one command. Paths recorded are relative to ``snapshot_root``.
 
     ``answer`` is what this session already said to the command, asked to
     identify the device; it is kept as the command's sample, not asked again.
+
+    ``care`` is the device's :class:`SessionCare`, where the run asked for
+    one: the command is then sent through it, and ``reopen_session`` is not
+    used here.
     """
     device_dir = snapshot_root / device_name
     if not device_dir.resolve().is_relative_to(snapshot_root.resolve()) or device_dir.resolve() == snapshot_root.resolve():
@@ -2739,6 +3136,25 @@ def _collect_command(
     # An answer asked for earlier, to identify the device, was read moments
     # ago in this session; the moment it is kept is the nearest one known.
     result.started_at = started.isoformat()
+    if care is not None and attempts:
+        attempts = 0
+
+        def sending() -> None:
+            # Each attempt's own moment: a retry after a timeout answered later.
+            result.started_at = datetime.now(UTC).isoformat()
+
+        raw, status, detail = care.execute(
+            lambda timeout: _execute(device, policy, os_name, command, timeout),
+            command, command_timeout, _every_device_has(os_name, command), on_send=sending,
+        )
+        if raw is not None and care.extended and os_name == "junos" and junos_rejected(raw):
+            raw, status, detail = None, "unsupported", "the platform rejected the command as invalid input"
+        if raw is None:
+            result.status = status
+            result.detail = detail
+            log.warning("%s: %s %s: %s", device_name, command, status, detail)
+            result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
+            return result
     for attempt in range(1, attempts + 1):
         try:
             # Each attempt's own moment: a retry after a timeout answered later.
@@ -3130,6 +3546,7 @@ def _collect_per_vrf(
     vrf_limit: int = DEFAULT_VRF_LIMIT,
     reopen_session: Callable[[], bool] | None = None,
     not_read: dict[str, str] | None = None,
+    care: SessionCare | None = None,
 ) -> list[CommandResult]:
     """Read each VRF's own tables, for every VRF the device's own output named.
 
@@ -3174,8 +3591,26 @@ def _collect_per_vrf(
     for index, command in enumerate(commands):
         result = CommandResult(command=command)
         started = datetime.now(UTC)
+        if care is not None:
+            # The same handling as a listed command: the allowlist's timeout
+            # for the template, recovery in place, a counted fresh login.
+            raw, status, detail = care.execute(
+                lambda timeout: device.execute(command, timeout=timeout), command, command_timeout,
+            )
+            if raw is None:
+                result.status, result.detail = status, detail
+                log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
+                result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
+                results.append(result)
+                if care.lost:
+                    results.extend(
+                        CommandResult(command=rest, detail=care.gone_detail()) for rest in commands[index + 1:]
+                    )
+                    break
+                continue
         try:
-            raw = device.execute(command, timeout=command_timeout)
+            if care is None:
+                raw = device.execute(command, timeout=command_timeout)
         except Exception as exc:  # noqa: BLE001 - one VRF's table failing is a result
             result.status, result.detail = describe_failure(exc, command_timeout)
             log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
@@ -4742,6 +5177,101 @@ def _recent_unicon_log(name: str, max_age: float = UNICON_LOG_MAX_AGE) -> str | 
     return str(max(candidates, key=lambda path: path.stat().st_mtime))
 
 
+# The ssh or telnet client's own line for a TCP connection the device
+# refused, and telnet's for one closed before a prompt. Read like the lines
+# above: alone at the start of a line, never out of a device's banner.
+CONNECT_REFUSED_LINE = re.compile(
+    _CLIENT_LINE + r"(?:ssh: connect to host \S+ port \d+: connection refused\b|"
+    r"telnet: (?:unable to connect to remote host|connect to address \S+): connection refused\b)"
+)
+CONNECT_SILENT_LINE = re.compile(
+    _CLIENT_LINE + r"(?:ssh: connect to host \S+ port \d+: (?:connection|operation) timed out\b|"
+    r"telnet: (?:unable to connect to remote host|connect to address \S+): connection timed out\b)"
+)
+TELNET_CLOSED_LINE = re.compile(_CLIENT_LINE + r"connection closed by foreign host\b")
+
+
+def transient_connect_failure(
+    exc: BaseException, dialog: str, credential_sent: bool, hops: int = 0
+) -> str | None:
+    """Is this failed connect one that another attempt, later, may cure? Its kind, or None.
+
+    Only a failure before any credential: once a username or password was
+    asked for, another attempt is another login against the account, and a
+    refused one is never made twice. A host key the client refused, an
+    algorithm the two sides do not share and a missing client program are
+    as true the second time as the first. What is left is a device, or a
+    jump host on the way, that was busy: the connection refused (every VTY
+    line in use), closed or reset before a prompt (an old stack under load,
+    sshd's MaxStartups), or nothing within the timeout.
+    """
+    words = _chain_text(exc)
+    if credential_sent or host_key_refused(dialog) or password_refused(words, dialog):
+        return None
+    if SPAWN_MISSING.search(words) or credentials_reached(dialog) or login_accepted(dialog):
+        return None
+    if ssh_failure_kind(dialog, hops) in (NOSSH_SHORT_KEY, NOSSH_NEGOTIATION, NOSSH_PROTOCOL_ONE, NOSSH_CRYPTO):
+        return None
+    if CONNECT_REFUSED_LINE.search(dialog):
+        return TRANSIENT_REFUSED
+    if SSH_CLOSED_LINE.search(dialog) or TELNET_CLOSED_LINE.search(dialog):
+        return TRANSIENT_CLOSED
+    timed_out = CONNECT_SILENT_LINE.search(dialog) or any(
+        marker in words.lower() for marker in TIMEOUT_MARKERS
+    )
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while not timed_out and current is not None and id(current) not in seen:
+        seen.add(id(current))
+        timed_out = "timeout" in type(current).__name__.lower()
+        current = current.__cause__
+    return TRANSIENT_TIMEOUT if timed_out else None
+
+
+def no_listener(device, telnet_allowed: bool, timeout: float) -> tuple[str, bool] | None:
+    """Does nothing listen for a login at this device's address? (what to report, refused?) or None.
+
+    One TCP connect to the port the testbed names, and to TCP/23 where the
+    login could fall back to telnet. None means go on and log in: a port
+    answered, or the question cannot be put from here (a jump host is on
+    the way, the session is a command of the testbed's own, the address is
+    not known) or was not answered for a reason that is this machine's.
+    The second value says a port refused, which is a device that is there.
+    """
+    connection = _cli_connection(device)
+    if connection is None or not hasattr(connection, "get") or proxy_names(device):
+        return None
+    if connection.get("command") or connection.get("proxy"):
+        return None
+    protocol = str(connection.get("protocol") or "ssh").lower()
+    address = _connection_ip(device)
+    if protocol not in ("ssh", TELNET) or not address:
+        return None
+    try:
+        port = int(connection.get("port") or (hostkeys.SSH_PORT if protocol == "ssh" else TELNET_PORT))
+    except (TypeError, ValueError):
+        return None
+    ports = [port]
+    if protocol == "ssh" and telnet_allowed and TELNET_PORT not in ports:
+        ports.append(TELNET_PORT)
+    states: dict[int, str] = {}
+    for number in ports:
+        try:
+            state, _said = probe_outcome(address, number, timeout)
+        except ProbeError:
+            return None
+        if state in (PROBE_OPEN, PROBE_ERROR):
+            return None
+        states[number] = state
+    asked = " or ".join(f"TCP/{number}" for number in ports)
+    detail = ", ".join(f"{number} {state}" for number, state in states.items())
+    return (
+        f"no answer on {asked} ({detail}): nothing listens for a login at {address}, "
+        f"so none was started",
+        PROBE_REFUSED in states.values(),
+    )
+
+
 def _session_steps(device, platform: platforms.Platform, asked: bool) -> tuple[list[str], bool]:
     """A platform's session setup, and whether its session gets the second enable.
 
@@ -4781,6 +5311,7 @@ def _collect_device(
     tolerate_unprivileged: bool = False,
     no_legacy_ssh: bool = False,
     no_telnet: bool = False,
+    resilience: Resilience | None = None,
 ) -> DeviceResult:
     """Connect, run the allowlist, disconnect. Never raises for one device.
 
@@ -4806,8 +5337,14 @@ def _collect_device(
                 allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
                 known_hosts=known_hosts, commands=commands,
                 host_keys=host_keys, tolerate_unprivileged=tolerate_unprivileged,
-                no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet,
+                no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet, resilience=resilience,
             )
+        except LoginsStopped:
+            # Not a failure of this device: its credential was refused
+            # elsewhere too often, and it was not logged in to.
+            outcome.error = NOT_ATTEMPTED_ERROR
+            outcome.failure_kind = FAILURE_NOT_ATTEMPTED
+            log.info("%s: no login was attempted, logins had been stopped", device.name)
         except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
             # The traceback goes to the log through RedactingFilter, as every
             # record of this logger does: what the exception says is redacted,
@@ -4979,15 +5516,19 @@ def _run_device(
     tolerate_unprivileged: bool = False,
     no_legacy_ssh: bool = False,
     no_telnet: bool = False,
+    resilience: Resilience | None = None,
 ) -> DeviceResult:
     # ``host_keys`` is the run's host-key policy (netstate.hostkeys).
     # ``tolerate_unprivileged`` keeps a session the device would not enable,
     # or whose terminal setup it refused, instead of reporting it unreachable.
     # ``no_legacy_ssh`` and ``no_telnet`` are the run's final no to each way
     # in, which no `custom:` overrides; the allow_ flags only ask for them.
+    # ``resilience`` switches on what a fragile device is owed
+    # (netstate.resilience); None is the engine as it was before any of it.
     # Filled in place where the caller hands one in, so what was collected
     # survives an error that escapes from here.
     outcome = outcome if outcome is not None else DeviceResult(name=device.name, credential_set=credential_set)
+    resilience = resilience if resilience is not None else Resilience()
     _warn_about_overridden_arguments(device)
     asked_for_second_enable = bool(double_enable) or wants_double_enable(device)
     legacy_allowed = opted_in(device, ALLOW_LEGACY_SSH_KEY, allow_legacy_ssh, never=no_legacy_ssh)
@@ -5112,6 +5653,24 @@ def _run_device(
                     "goes on without it", device.name, command,
                 )
 
+    def judge(verdict: Callable[..., None], refusal: Exception, start: int) -> None:
+        """Tell the login gate whether this failed login was a refused credential.
+
+        A login unicon got a session from is not one, whatever failed after
+        it (`enable`, a setup command): the account was accepted. A refusal
+        on the way, at a jump host, counts all the same: every device
+        behind it would repeat it against the same account.
+        """
+        path = _unicon_log_path(device, transcript_path)
+        whole = connect_dialog_tail(path, start if str(path) == str(transcript_path) else 0, limit=None)
+        if login_accepted(whole):
+            verdict(False)
+        elif password_refused(_chain_text(refusal), whole):
+            on_the_way = hop_not_typed(whole, len(proxy_names(device)))
+            verdict(True, " on the way, at a jump host" if on_the_way else "")
+        else:
+            verdict(None)
+
     def open_session() -> None:
         extra = {"connect_reply": dialog} if dialog is not None else {}
         # `mit` is unicon's "maintain initial state": the session is left
@@ -5145,21 +5704,34 @@ def _run_device(
                 held.callback(hop_connection.__setitem__, "proxy", declared_proxy)
             held.enter_context(gate)
             held.enter_context(echo)
-            device.connect(
-                # Never unicon's own: it prints the session unredacted. -v is
-                # the DialogEcho above.
-                log_stdout=False,
-                learn_hostname=True,
-                connection_timeout=connect_timeout,
-                # unicon's transcript goes into the snapshot rather than the
-                # system temp directory, so its whole life is in one place;
-                # store_connect_log redacts it the moment the session ends.
-                logfile=str(transcript_path),
-                init_exec_commands=[] if typed_here else session_setup,
-                init_config_commands=SESSION_CONFIG_SETUP,
-                **QUIET_CONNECT_ARGUMENTS,
-                **extra,
-            )
+            # A gate that counts refusals is told what this login came to
+            # while it is still held, so the next login with the same
+            # credential starts knowing it.
+            verdict = getattr(gate, "verdict", None)
+            dialog_start = _dialog_size(str(transcript_path)) if verdict is not None else 0
+            session["logins"] = session.get("logins", 0) + 1
+            try:
+                device.connect(
+                    # Never unicon's own: it prints the session unredacted. -v is
+                    # the DialogEcho above.
+                    log_stdout=False,
+                    learn_hostname=True,
+                    connection_timeout=connect_timeout,
+                    # unicon's transcript goes into the snapshot rather than the
+                    # system temp directory, so its whole life is in one place;
+                    # store_connect_log redacts it the moment the session ends.
+                    logfile=str(transcript_path),
+                    init_exec_commands=[] if typed_here else session_setup,
+                    init_config_commands=SESSION_CONFIG_SETUP,
+                    **QUIET_CONNECT_ARGUMENTS,
+                    **extra,
+                )
+            except Exception as refusal:
+                if verdict is not None:
+                    judge(verdict, refusal, dialog_start)
+                raise
+            if verdict is not None:
+                verdict(False)
             # From here the login has worked: a session is open on the device,
             # and through a jump host one on that too. If what follows fails,
             # the session is closed here rather than left holding a VTY line,
@@ -5465,6 +6037,8 @@ def _run_device(
             start = _dialog_size(connect_log)
             try:
                 open_session()
+            except LoginsStopped:
+                raise
             except Exception as failure:  # noqa: BLE001 - read the dialog and decide
                 path = _unicon_log_path(device, transcript_path)
                 offset = start if path == connect_log else 0
@@ -5717,6 +6291,18 @@ def _run_device(
     legacy_notes: list[str] = []
     transcript = ""
     failure: Exception | None
+    if resilience.tcp_probe > 0:
+        # Before anything is spawned: an address where nothing listens is
+        # known in seconds, and costs no login and no connect timeout.
+        silent = no_listener(device, telnet_allowed, resilience.tcp_probe)
+        if silent is not None:
+            outcome.error, refused = silent
+            outcome.failure_kind = FAILURE_NO_ANSWER
+            # A port that refuses is a device that is there: on old IOS,
+            # that is what every VTY line being in use looks like.
+            outcome.transient = TRANSIENT_REFUSED if refused else None
+            log.warning("%s unreachable: %s", device.name, outcome.error)
+            return outcome
     failure, transcript, connect_log = attempt(None)
     if failure is not None:
         # The transcript, not the exception, is where the cause is. unicon
@@ -5798,8 +6384,28 @@ def _run_device(
             )
         for note in legacy_notes:
             outcome.error = f"{outcome.error}; {note}"
+        outcome.transient = transient_connect_failure(
+            exc, session["dialog"], bool(session["credential_sent"]), len(proxy_names(device)),
+        )
         log.warning("%s unreachable: %s", device.name, outcome.error)
+        log.info(
+            "%s: %d login(s) were started for this device%s", device.name, session.get("logins", 0),
+            f"; the failure is one another attempt may cure ({TRANSIENT_LABELS[outcome.transient]})"
+            if outcome.transient else "",
+        )
         _log_connect_dialog(device, outcome.connect_log, transcript, secrets)
+        if resilience.close_failed_connect:
+            # Whatever the failed logins spawned is closed here, not when the
+            # run ends: on a device with five VTY lines a half-open session
+            # left behind is a line nobody else can use, this run's next
+            # attempt included. unicon 26.10 closes its spawn itself when a
+            # connect times out or dies on a setup command; this does not
+            # rest on that. The transcript's path is known already, so
+            # nothing is lost with the connection object.
+            try:
+                device.destroy()
+            except Exception:  # noqa: BLE001 - nothing was open, or it is already gone
+                log.debug("could not drop the failed connection to %s", device.name, exc_info=True)
         return outcome
 
     # The session is open. Before anything is sent through it, the prompt is
@@ -5864,48 +6470,75 @@ def _run_device(
     outcome.connected = True
     _record_access(device, outcome, session, os_name, known_hosts)
     log.info("%s connected (%s)", device.name, os_name)
+    log.info(
+        "%s: reached over %s%s%s, privilege %s, after %d login(s)", device.name,
+        outcome.access_protocol or "the testbed's connection",
+        f" with {outcome.access_ssh_options}" if outcome.access_ssh_options else "",
+        f" through {outcome.ssh_client}" if outcome.ssh_client else "",
+        outcome.privilege or "unknown", session.get("logins", 0),
+    )
     try:
         device.default.settings.EXEC_TIMEOUT = command_timeout
     except Exception:  # noqa: BLE001 - the plugin's own timeout then stands
         log.debug("could not set EXEC_TIMEOUT on %s", device.name, exc_info=True)
 
+    # What a fragile session is owed while it is read; None where the run
+    # asked for none of it, and every sender then behaves as it always did.
+    care = SessionCare(device, os_name, policy, resilience, reopen_session) if resilience.cares else None
+    optional = policy.optional_commands(os_name) if care is not None else frozenset()
+
+    def lost() -> bool:
+        return session_lost or (care is not None and care.lost)
+
     try:
         slugs = unique_slugs(list(plan.selected_parse(features)) + list(plan.raw_only))
-        for command in plan.selected_parse(features):
-            outcome.commands.append(
-                CommandResult(command=command, detail=NOT_SENT_DETAIL) if session_lost else
-                _collect_command(
+        # (command, parsed?) in the order sent: the base list and the selected
+        # groups, then the configuration. With ``config_first`` the
+        # configuration follows the identification command instead: it is the
+        # one answer worth most, and a session lost on a heavy table further
+        # down no longer takes it along. Nothing reads the order: every
+        # reader finds a command by its name.
+        sending = [(command, True) for command in plan.selected_parse(features)]
+        sending += [(command, False) for command in plan.raw_only]
+        if resilience.config_first:
+            lead = [entry for entry in sending if entry[1] and CommandPolicy.normalise(entry[0]) == IDENTIFY_COMMAND]
+            config = [entry for entry in sending if not entry[1]]
+            sending = lead + config + [entry for entry in sending if entry not in lead and entry not in config]
+        for command, parsed_too in sending:
+            if lost():
+                outcome.commands.append(CommandResult(
+                    command=command, detail=care.gone_detail() if care is not None else NOT_SENT_DETAIL,
+                ))
+            elif care is not None and care.capped and command in optional:
+                outcome.commands.append(CommandResult(
+                    command=command, detail=RELOGIN_CAP_DETAIL.format(limit=resilience.relogin_limit),
+                ))
+            else:
+                outcome.commands.append(_collect_command(
                     device, os_name, command, policy, snapshot_root, device.name,
-                    True, command_timeout, reopen_session, slug=slugs[command],
-                    answer=answered.pop(command, None),
-                )
-            )
-        for command in plan.raw_only:
-            outcome.commands.append(
-                CommandResult(command=command, detail=NOT_SENT_DETAIL) if session_lost else
-                _collect_command(
-                    device, os_name, command, policy, snapshot_root, device.name,
-                    False, command_timeout, reopen_session, slug=slugs[command],
-                )
-            )
+                    parsed_too, command_timeout, reopen_session, slug=slugs[command],
+                    answer=answered.pop(command, None) if parsed_too else None, care=care,
+                ))
         # After the configuration and the tables, because that is where the
         # VRF names come from.
-        if not session_lost:
+        if not lost():
             outcome.commands.extend(
                 _collect_per_vrf(
                     device, os_name, policy, snapshot_root, device.name, outcome.commands, command_timeout,
-                    reopen_session=reopen_session, not_read=outcome.vrfs_not_read,
+                    reopen_session=reopen_session, not_read=outcome.vrfs_not_read, care=care,
                 )
             )
         if verify_reachability:
             if plan.probe:
-                if not session_lost:
+                if not lost():
                     outcome.probed = True
                     outcome.commands.extend(
                         _probe_device(
                             device, os_name, policy, snapshot_root, device.name,
                             outcome.commands, probe_limit, DEFAULT_PROBE_TIMEOUT,
-                            reopen_session=reopen_session,
+                            # A probe's fresh session is counted with the rest.
+                            reopen_session=(lambda: care.relogin("a probe timed out")) if care is not None
+                            else reopen_session,
                         )
                     )
             else:
@@ -5930,6 +6563,13 @@ def _run_device(
         )
         raise
     finally:
+        if care is not None:
+            outcome.relogins = care.relogins
+            if care.relogins or care.recovered_in_place:
+                log.info(
+                    "%s: %d fresh login(s) and %d in-place recovery(ies) during the collection",
+                    device.name, care.relogins, care.recovered_in_place,
+                )
         try:
             device.disconnect()
         except Exception:  # noqa: BLE001 - disconnect failures are cosmetic
@@ -6553,6 +7193,7 @@ def run_collect(
     tolerate_unprivileged: bool = False,
     no_legacy_ssh: bool = False,
     no_telnet: bool = False,
+    resilience: Resilience | None = None,
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
 
@@ -6619,6 +7260,15 @@ def run_collect(
     ``tolerate_unprivileged`` keeps a device whose `enable` was refused, in
     user EXEC with what that allows, and one that refused a terminal setup
     command; without it both are reported as not connected, as before.
+
+    ``resilience`` is what a run does for fragile devices and for the account
+    it logs in with (:class:`netstate.resilience.Resilience`): one device
+    logged in to alone first, logins stopped after repeated refusals of one
+    credential, transient connect failures tried again at the end of a wave,
+    logins paced, a TCP probe before a login, and a session that is looked
+    after while it is read. None, the default, is none of it: one attempt
+    per device, every login started as a worker is free, as before. The
+    Collector's command line passes ``Resilience.collector()``.
 
     ``commands`` narrows every device's plan to the named commands, a
     targeted re-collect (:func:`run_recollect`): each is checked against
@@ -6735,12 +7385,19 @@ def run_collect(
     )
 
     pins = Path(known_hosts) if known_hosts is not None else hostkeys.known_hosts_path(testbed_path)
-    connection_policy = {
+    connection_policy: dict[str, Any] = {
         "allow_legacy_ssh": bool(allow_legacy_ssh) and not no_legacy_ssh,
         "allow_telnet": bool(allow_telnet) and not no_telnet,
         "host_keys": host_keys,
         "known_hosts": str(pins),
     }
+    if resilience is not None:
+        # Only where a run was given one: a manifest of a run without reads
+        # exactly as it did.
+        connection_policy["resilience"] = {
+            key: value for key, value in vars(resilience).items() if not callable(value)
+        }
+    resilient = resilience if resilience is not None else Resilience()
 
     started = datetime.now(UTC)
     snapshot_root = _new_snapshot_root(base_dir, started)
@@ -6755,6 +7412,8 @@ def run_collect(
     results: list[DeviceResult] = []
     manifest: dict[str, Any] | None = None
     secrets: set[str] = set()
+    # The one line per credential that says why logins with it were stopped.
+    logins_stopped: list[str] = []
     # The testbed's credentials, known to `redact_message` from the moment
     # they are read until the run is over: see `known_secrets`.
     known = contextlib.ExitStack()
@@ -6868,26 +7527,73 @@ def run_collect(
         # is reported under its own name.
         credential_sets = _credential_sets_of(testbed_path)
 
+        # When a login may start, where the run asked for any say in it.
+        credential_names: dict[str, str] = {}
+
+        def announce(line: str) -> None:
+            logins_stopped.append(line)
+            log.error("%s", line)
+
+        governor = (
+            LoginGovernor(
+                resilient, labels=lambda key: credential_names.get(key, "this credential"), announce=announce,
+            ) if resilient.active else None
+        )
+        # How often each device was connected to, and what the attempts
+        # before the last came to.
+        tries: dict[str, int] = {}
+        earlier: dict[str, list[str]] = {}
+        finishing = threading.Lock()
+
+        def credential_of(name: str) -> str:
+            number = credential_sets.get(name)
+            key = credential_key(testbed.devices[name], number)
+            credential_names.setdefault(
+                key, "the testbed's default credential" if number in (None, "", "1")
+                else f"credential set {number} ({ENV_USERNAME}_{number})",
+            )
+            return key
+
         def collect_one(
             name: str, arrived: Callable[[DeviceResult], None] | None = None
         ) -> DeviceResult:
             in_session.add(name)
             try:
+                device = testbed.devices[name]
                 # A crawled switch joins the testbed mid-run, after the pins
                 # were applied to the rest.
-                hold_to_pins(testbed.devices[name])
-                result = _collect_device(
-                    testbed.devices[name], policy, snapshot_root, log_stdout,
-                    connect_timeout, command_timeout, verify_reachability,
-                    probe_limit, chosen, logins[name],
-                    gates.get(proxy_names(testbed.devices[name])), double_enable,
-                    secrets, credential_sets.get(name),
-                    allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
-                    known_hosts=pins, commands=commands,
-                    host_keys=host_keys, tolerate_unprivileged=tolerate_unprivileged,
-                    no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet,
-                )
-                finished.append(result)
+                hold_to_pins(device)
+                jump = proxy_names(device)
+                credential = credential_of(name) if governor is not None else ""
+                if governor is not None and governor.stopped(credential):
+                    # Before anything is spawned for it, and without waiting
+                    # at any gate: the run no longer logs in with this.
+                    result = DeviceResult(
+                        name=name, os=getattr(device, "os", None) or None,
+                        credential_set=credential_sets.get(name),
+                        error=NOT_ATTEMPTED_ERROR, failure_kind=FAILURE_NOT_ATTEMPTED,
+                    )
+                    log.info("%s: no login was attempted, logins had been stopped", name)
+                else:
+                    with governor.session(jump) if governor is not None else contextlib.nullcontext():
+                        result = _collect_device(
+                            device, policy, snapshot_root, log_stdout,
+                            connect_timeout, command_timeout, verify_reachability,
+                            probe_limit, chosen, logins[name],
+                            governor.gate(credential, jump, name) if governor is not None else gates.get(jump),
+                            double_enable, secrets, credential_sets.get(name),
+                            allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,
+                            known_hosts=pins, commands=commands,
+                            host_keys=host_keys, tolerate_unprivileged=tolerate_unprivileged,
+                            no_legacy_ssh=no_legacy_ssh, no_telnet=no_telnet, resilience=resilience,
+                        )
+                with finishing:
+                    tries[name] = tries.get(name, 0) + 1
+                    result.attempts = tries[name]
+                    result.earlier_errors = list(earlier.get(name, ()))
+                    # A further attempt's result stands in for the one before.
+                    finished[:] = [kept for kept in finished if kept.name != name]
+                    finished.append(result)
             finally:
                 in_session.discard(name)
             if arrived is not None:
@@ -6899,9 +7605,94 @@ def run_collect(
         ) -> list[DeviceResult]:
             trust_first_use(names)
             pool = ThreadPoolExecutor(max_workers=max(1, workers))
+            if governor is not None or resilient.connect_retries:
+                return governed_wave(pool, names, arrived)
             futures = [pool.submit(collect_one, name, arrived) for name in names]
             try:
                 return [future.result() for future in futures]
+            except BaseException:
+                # Ctrl-C: a device not yet started is not started. One already
+                # in a session finishes it, so its transcript is redacted and
+                # its answers are kept; the drain below waits for it.
+                for future in futures:
+                    future.cancel()
+                raise
+            finally:
+                _drain(pool, futures, in_session)
+
+        def governed_wave(
+            pool: ThreadPoolExecutor, names: list[str],
+            arrived: Callable[[DeviceResult], None] | None,
+        ) -> list[DeviceResult]:
+            """One wave under the run's Resilience: canaries, the pool, then the further attempts."""
+            futures: list[Any] = []
+            latest: dict[str, DeviceResult] = {}
+
+            def run(batch: Sequence[str]) -> None:
+                submitted = [pool.submit(collect_one, name, arrived) for name in batch]
+                futures.extend(submitted)
+                for name, future in zip(batch, submitted, strict=True):
+                    latest[name] = future.result()
+
+            def canaries(pending: list[str]) -> list[str]:
+                """Log in to one device alone per credential nobody has accepted yet.
+
+                A credential the first device refuses is used for no other:
+                one refusal on one device, and the account is not locked. A
+                device that never got as far as its credential proves
+                nothing, so the next one is asked, CANARY_TRIES in all; after
+                that the pool starts and the count of refusals in a row
+                takes over.
+                """
+                assert governor is not None
+                rest = list(pending)
+                for credential in dict.fromkeys(credential_of(name) for name in pending):
+                    if governor.proven(credential) or governor.stopped(credential):
+                        continue
+                    for name in [n for n in pending if credential_of(n) == credential][:CANARY_TRIES]:
+                        rest.remove(name)
+                        log.info(
+                            "%s: logged in to alone, before the other devices, to try %s once",
+                            name, credential_names.get(credential, "its credential"),
+                        )
+                        run([name])
+                        if governor.refusals(credential):
+                            governor.stop_after_canary(credential, name)
+                        if governor.proven(credential) or governor.stopped(credential):
+                            break
+                return rest
+
+            try:
+                pending = list(names)
+                if resilient.canary and governor is not None:
+                    pending = canaries(pending)
+                run(pending)
+                # The further attempts, after everything else in the wave: a
+                # device whose lines were all taken is asked again when the
+                # rest are done, and no worker sleeps holding a place.
+                round_number = 0
+                while True:
+                    again = [
+                        name for name in names
+                        if not latest[name].connected
+                        and latest[name].attempts <= resilient.retries_for(latest[name].transient)
+                        and not (governor is not None and governor.stopped(credential_of(name)))
+                    ]
+                    if not again:
+                        break
+                    round_number += 1
+                    delay = resilient.retry_wait(round_number)
+                    log.warning(
+                        "%d device(s) failed to connect in a way another attempt may cure (%s); "
+                        "trying again in %.0fs: %s", len(again),
+                        "; ".join(sorted({TRANSIENT_LABELS[latest[name].transient or TRANSIENT_TIMEOUT] for name in again})),
+                        delay, ", ".join(again),
+                    )
+                    resilient.sleep(delay)
+                    for name in again:
+                        earlier.setdefault(name, []).append(latest[name].error or "")
+                    run(again)
+                return [latest[name] for name in names]
             except BaseException:
                 # Ctrl-C: a device not yet started is not started. One already
                 # in a session finishes it, so its transcript is redacted and
@@ -6930,6 +7721,8 @@ def run_collect(
             recollect_of=recollect_of,
         )
         manifest["connection_policy"] = connection_policy
+        if logins_stopped:
+            manifest["logins_stopped"] = list(logins_stopped)
         _write_json(snapshot_root / "manifest.json", manifest)
         record_snapshot(
             manifest,

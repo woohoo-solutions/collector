@@ -45,3 +45,39 @@ def probe_address(
             return True, banner.splitlines()[0] if banner else ""
     except (TimeoutError, OSError):
         return False, ""
+
+
+# What one TCP connect to one port came to. The last three are all "no
+# listener to log in to", and are told apart because they send an engineer to
+# different places: a refusal is a live host with the port closed or an ACL
+# answering for it, a timeout is nothing there or a filter dropping the SYN,
+# and unreachable is this machine's own routing saying it has no way there.
+OPEN = "open"
+REFUSED = "refused"
+TIMED_OUT = "timed out"
+UNREACHABLE = "unreachable"
+
+
+def probe_outcome(
+    address: str, port: int = SSH_PORT, timeout: float = DEFAULT_SWEEP_TIMEOUT
+) -> tuple[str, str]:
+    """One TCP connect, with the reason kept: (state, banner).
+
+    :func:`probe_address` answers yes or no. `init` builds a testbed from a
+    sweep and reports what did not answer, and has to say which kind of no
+    each one was. Sends nothing, like it.
+    """
+    try:
+        with socket.create_connection((address, port), timeout=timeout) as connection:
+            connection.settimeout(timeout)
+            try:
+                banner = connection.recv(128).decode("utf-8", "replace").strip()
+            except (TimeoutError, OSError):
+                banner = ""
+            return OPEN, banner.splitlines()[0] if banner else ""
+    except ConnectionRefusedError:
+        return REFUSED, ""
+    except TimeoutError:
+        return TIMED_OUT, ""
+    except OSError:
+        return UNREACHABLE, ""

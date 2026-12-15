@@ -1,6 +1,8 @@
-"""The Collector's command line: collect, export and verify.
+"""The Collector's command line: init, collect, finalize, export and verify.
 
+    disconet-collector init --subnet 192.0.2.0/24
     disconet-collector collect --testbed testbed.yaml
+    disconet-collector finalize --testbed testbed.yaml
     disconet-collector export --snapshot snapshots/<id>
     disconet-collector verify <file>.export.tar.gz
 
@@ -11,6 +13,9 @@ pinned and a person is at the terminal. Exit codes are the same for every
 command: 0 when everything held, 1 when the work was done in part (some
 devices did not answer, an archive did not verify), 2 when nothing could be
 done (no testbed, an allowlist that will not load, a file that is no archive).
+
+`init` asks only for what its flags left out, and only at a terminal; with
+--subnet or --addresses given it asks nothing.
 
 This module imports nothing beyond netstate and the standard library at load
 time. `verify` never loads pyATS, so the recipient of an archive can check it
@@ -185,7 +190,213 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--allowlist", default=None, metavar="PATH",
                         help="the allowlist to compare with (default: the one installed with netstate)")
     verify.set_defaults(func=cmd_verify)
+    _add_testbed_commands(sub)
     return parser
+
+
+def _add_testbed_commands(sub: Any) -> None:
+    """`init` and `finalize`: the testbed written for you, and corrected from a run."""
+    from netstate.builder import DEFAULT_OUTPUT, SWEEP_FROM_JUMP, SWEEP_FROM_LOCAL
+    from netstate.inventory import DEFAULT_SWEEP_WORKERS
+    from netstate.platforms import DEFAULT_OS, platform_keys
+    from netstate.probe import DEFAULT_SWEEP_TIMEOUT
+
+    init = sub.add_parser(
+        "init",
+        help="write a testbed from a management range and/or a list of addresses",
+        description=(
+            "Ask every address on TCP/22, then on TCP/23 where 22 is silent, and write a pyATS "
+            "testbed of the ones that answer: protocol and port as each answered, os from the SSH "
+            "banner where it names one. Addresses in a file are probed like any other, and written "
+            "even when silent. No range is too large; the number of addresses is printed first. "
+            "IPv4 only. Given --subnet or --addresses, nothing is asked."
+        ),
+    )
+    init.add_argument("--subnet", action="append", type=_cidr, metavar="CIDR",
+                      help="management subnet to sweep (repeatable, or comma-separated)")
+    init.add_argument("--addresses", metavar="FILE",
+                      help="file of management addresses, one per line (or .csv, .xlsx); optional "
+                           "columns: name, os, protocol (ssh or telnet). A line that is a subnet is swept")
+    init.add_argument("--output", default=None, metavar="PATH",
+                      help=f"the testbed to write (default: {DEFAULT_OUTPUT})")
+    init.add_argument("--force", action="store_true",
+                      help="replace --output if it is there; the old file is kept as <output>.bak")
+    init.add_argument("--name", default="", metavar="NAME",
+                      help="the testbed's name (default: the output file's name)")
+    init.add_argument("--jump-host", default="", metavar="ADDRESS",
+                      help="Linux jump host the devices are reached through; the sweep runs from it "
+                           "(needs bash). Its password is read from DISCONET_JUMP_PASSWORD")
+    init.add_argument("--jump-user", default="", metavar="USER",
+                      help="the jump host account (default: read from DISCONET_JUMP_USERNAME)")
+    init.add_argument("--jump-port", type=int, default=22, metavar="N",
+                      help="the jump host's SSH port (default: 22)")
+    init.add_argument("--sweep-from", choices=[SWEEP_FROM_JUMP, SWEEP_FROM_LOCAL], default=SWEEP_FROM_JUMP,
+                      help="with --jump-host, where the probes are sent from (default: jump). A jump "
+                           "host that cannot run the sweep stops the command; it never becomes local by itself")
+    init.add_argument("--sweep-workers", type=int, default=DEFAULT_SWEEP_WORKERS, metavar="N",
+                      help=f"addresses probed at once from this machine (default: {DEFAULT_SWEEP_WORKERS})")
+    init.add_argument("--probe-timeout", type=float, default=DEFAULT_SWEEP_TIMEOUT, metavar="SEC",
+                      help=f"seconds one TCP connect may take (default: {DEFAULT_SWEEP_TIMEOUT})")
+    init.add_argument("--default-os", choices=list(platform_keys()), default=DEFAULT_OS,
+                      help=f"os written where the banner names none, marked as a guess (default: {DEFAULT_OS})")
+    init.add_argument("--allow-legacy-ssh", action="store_true",
+                      help="write allow_legacy_ssh into the testbed, as `collect --allow-legacy-ssh` on every run")
+    init.add_argument("--allow-telnet", action="store_true",
+                      help="write allow_telnet into the testbed, as `collect --allow-telnet` on every run")
+    init.add_argument("--check", action="store_true",
+                      help="then log in to each device once, in turn, to prove the credentials and the os. "
+                           "Stops after 2 password refusals in a row, so the account is not locked out")
+    init.add_argument("--check-limit", type=int, default=0, metavar="N",
+                      help="with --check, log in to only the first N devices (default: all)")
+    init.add_argument("-v", "--verbose", action="store_true", help="log the sweep to the terminal")
+    init.set_defaults(func=cmd_init)
+
+    finalize = sub.add_parser(
+        "finalize",
+        help="write back into the testbed what the last collect run proved",
+        description=(
+            "Read a collect run and correct the testbed from it: os as the device proved it, the "
+            "hostname and platform it gave, the protocol and ssh options the login needed, "
+            "double_enable where the run used it. A device that was not reached is commented out "
+            "with the reason, never deleted. The previous file is kept as <testbed>.bak."
+        ),
+    )
+    finalize.add_argument("--testbed", default=None, metavar="PATH",
+                          help="the testbed to correct (default: the one the run's manifest names)")
+    finalize.add_argument("--snapshot", default=None, metavar="DIR",
+                          help="the collect run to read (default: the newest under --base-dir)")
+    finalize.add_argument("--base-dir", default=DEFAULT_BASE_DIR, metavar="DIR",
+                          help=f"where to look for the newest run (default: {DEFAULT_BASE_DIR})")
+    finalize.add_argument("--dry-run", action="store_true",
+                          help="show what would change and write nothing")
+    finalize.set_defaults(func=cmd_finalize)
+
+
+# --- init --------------------------------------------------------------------
+
+
+def _ask(prompt: str) -> str:
+    """One line from the terminal; an empty answer where the input has ended."""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def _yes(prompt: str) -> bool:
+    return _ask(prompt).lower() in ("y", "yes")
+
+
+def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
+    """The flags as a request, with what they left out asked for at a terminal.
+
+    With --subnet or --addresses given, nothing is asked. Without either, a
+    terminal is asked for the one thing that has no default, and offered the
+    rest behind a single question whose default is no; no terminal, and the
+    missing flag is named.
+    """
+    from netstate.builder import DEFAULT_OUTPUT, InitRefused, InitRequest
+
+    request = InitRequest(
+        subnets=[part for group in (args.subnet or []) for part in group],
+        addresses_file=args.addresses or "",
+        output=args.output or DEFAULT_OUTPUT,
+        name=args.name,
+        replace=args.force,
+        jump_address=args.jump_host,
+        jump_user=args.jump_user,
+        jump_port=args.jump_port,
+        sweep_from=args.sweep_from,
+        workers=args.sweep_workers,
+        timeout=args.probe_timeout,
+        default_os=args.default_os,
+        allow_legacy_ssh=args.allow_legacy_ssh,
+        allow_telnet=args.allow_telnet,
+        check=args.check,
+        check_limit=args.check_limit,
+    )
+    if not request.subnets and not request.addresses_file:
+        if not interactive:
+            raise InitRefused("give --subnet CIDR (repeatable) or --addresses FILE; there is no terminal to ask at")
+        answer = _ask("Management subnet(s) to sweep, or a file of addresses: ")
+        if not answer:
+            raise InitRefused("give --subnet CIDR (repeatable) or --addresses FILE")
+        if Path(answer).expanduser().is_file():
+            request.addresses_file = str(Path(answer).expanduser())
+        else:
+            request.subnets = [part for part in answer.replace(",", " ").split() if part]
+        if _yes("Jump host, login check or another output file? (y/N) "):
+            request.output = _ask(f"Testbed to write [{request.output}]: ") or request.output
+            request.jump_address = request.jump_address or _ask("Linux jump host address (Enter: none): ")
+            if request.jump_address and not request.jump_user:
+                request.jump_user = _ask("Jump host user (Enter: read DISCONET_JUMP_USERNAME): ")
+            request.check = request.check or _yes("Log in to each device once to check the login and os? (y/N) ")
+    if interactive and not request.replace and Path(request.output).exists():
+        # Asked only where the answer would otherwise be a refusal.
+        request.replace = _yes(f"{request.output} is already there. Replace it, keeping it as "
+                               f"{request.output}.bak? (y/N) ")
+    return request
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    from netstate import builder
+
+    interactive = sys.stdin.isatty()
+
+    def progress(done: int, total: int) -> None:
+        if done < total:
+            _out(f"  {done} of {total} probed")
+
+    terminal = builder.Terminal(
+        say=_out, interactive=interactive,
+        confirm_host_key=_confirm_host_key if interactive else None,
+        progress=progress,
+    )
+    try:
+        result = builder.run_init(_init_request(args, interactive), terminal)
+    except builder.InitRefused as exc:
+        _out(f"Refused: {exc}.")
+        return 2
+    _out()
+    for line in builder.next_steps(result):
+        _out(line)
+    _out()
+    return 0 if result.complete else 1
+
+
+# --- finalize ----------------------------------------------------------------
+
+
+def cmd_finalize(args: argparse.Namespace) -> int:
+    from netstate import testbedgen
+
+    try:
+        done = testbedgen.finalize_run(
+            testbed_path=args.testbed, snapshot=args.snapshot, base_dir=args.base_dir,
+            write_file=not args.dry_run,
+        )
+    except (testbedgen.TestbedError, OSError) as exc:
+        _out(f"Finalize refused: {exc}")
+        _out("  Nothing was written.")
+        return 2
+    report = done.report
+    _out()
+    _out(f"Finalizing {done.testbed} from {done.snapshot}")
+    for line in testbedgen.report_lines(report):
+        _out(f"  {line}")
+    _out()
+    if not report.changed:
+        _out(f"  {done.testbed} already says everything the run proved; nothing was written.")
+    elif args.dry_run:
+        _out(f"  {report.changed} change(s) found; nothing was written (--dry-run).")
+    else:
+        _out(f"  {report.changed} change(s) written to {done.testbed}"
+             + (f"; the file as it was is kept as {report.backup}" if report.backup else ""))
+    if report.os_corrected and len(report.collected_as_corrected) < len(report.os_corrected):
+        _out("  Next: disconet-collector collect --testbed "
+             f"{done.testbed}, for the device(s) whose os was corrected")
+    _out()
+    return 0
 
 
 # --- collect -----------------------------------------------------------------

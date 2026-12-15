@@ -17,7 +17,7 @@ on a host of yours.
 
 | Question | Answer |
 |---|---|
-| Outbound network connections | `collect`: to the devices and jump hosts in your testbed, over SSH (Telnet only where the testbed says so or `--allow-telnet` is given), and to nothing else. `export`, `verify`: none. No listening ports |
+| Outbound network connections | `collect`: to the devices and jump hosts in your testbed, over SSH (Telnet only where the testbed says so or `--allow-telnet` is given), and to nothing else. `init`: one TCP connect to port 22, then 23, of every address in the subnets and the list you give it, from this machine or, with `--jump-host`, from that host over one SSH session; with `--check`, one login to each device found. `finalize`, `export`, `verify`: none. No listening ports |
 | Processes started | The system's `ssh`, `ssh-keyscan` and, for Telnet devices, `telnet`; its own SSH client (the same Python) for a device with a short host key. The libraries under it run a few local lookups (`git version`, `uname`, `lsb_release`, `file`); see "Network" |
 | Runs as | The engineer who runs the command. No root, no service, no daemon, no scheduled job |
 | Device credentials | Read by pyATS from the testbed you write, which should refer to environment variables (`%ENV{...}`); typed into the SSH session. The Collector's own code writes them to no snapshot, log, database or export; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
@@ -36,8 +36,10 @@ A command-line tool for a network engineer, in one Python package
 github.com/woohoo-solutions/collector). `disconet-collector collect` logs in
 to the devices named in a testbed file and records the output of an
 allowlisted set of `show` commands, replacing secrets as it goes. `export`
-packs one collection into an archive; `verify` checks such an archive. It
-writes no documents and uses no language model.
+packs one collection into an archive; `verify` checks such an archive.
+`init` writes the testbed file from a management range or a list of
+addresses, and `finalize` corrects it from what a collection proved (0.5.0).
+It writes no documents and uses no language model.
 
 It never configures a device. It supports Cisco IOS-XE, IOS, IOS-XR, NX-OS
 and ASA and Juniper Junos.
@@ -53,7 +55,7 @@ independent party has assessed the Collector.
 
 ### Where the code can open a connection
 
-Of the package's eighteen source files, four import a module that can open a
+Of the package's twenty-three source files, four import a module that can open a
 connection or start a process:
 
 - `netstate/collector.py` imports `subprocess` and uses it for one thing:
@@ -67,9 +69,16 @@ connection or start a process:
 - `netstate/legacyssh.py` imports `asyncio` and `asyncssh`: the Collector's
   own SSH client, used only for a device whose RSA host key is under 1024
   bits.
-- `netstate/probe.py` imports `socket` for one TCP connection to port 23 of
-  a device's own address, made only when SSH could not work and the question
-  is whether Telnet could.
+- `netstate/probe.py` imports `socket` for one TCP connection to one port of
+  one address, which reads at most one banner line and sends nothing. `collect`
+  makes it to port 23 of a device's own address, only when SSH could not work
+  and the question is whether Telnet could. `init` makes it to port 22, then
+  23, of every address it was given (`netstate/inventory.py` decides which;
+  the socket is opened here).
+
+`netstate/logincheck.py` (0.5.0) imports pyATS inside the two functions that
+log in for `init`: to the jump host for a sweep, and to each device for
+`init --check`. It imports none of the modules above.
 
 No other file imports `socket`, `ssl`, `http`, `urllib`, `requests`, `httpx`,
 `aiohttp`, `paramiko`, `subprocess`, `asyncio` or any other module of that
@@ -158,6 +167,41 @@ through a jump host (the mock device is a local program, so `ssh`,
 pyATS's behaviour on other versions. If your review needs it, run a
 collection against a lab device with the host's outbound traffic logged.
 
+### `init`
+
+Builds the testbed file, and contacts only what it is pointed at:
+
+- **The sweep.** For every host address of each `--subnet`, and every
+  address in the `--addresses` file, one TCP connect to port 22 and, where
+  22 did not answer, one to port 23. Nothing is sent on either; one banner
+  line is read from an SSH listener. There is no limit on the size of a
+  range: the number of addresses is printed before the first is tried. A
+  sweep of a large range is a port scan of two ports to anything watching
+  the network, and is the operator's to announce.
+- **With `--jump-host`**, the sweep is run from that host instead: one SSH
+  session to it, with the account in `--jump-user` or
+  `DISCONET_JUMP_USERNAME` and the password in `DISCONET_JUMP_PASSWORD`,
+  held to the pinned host key like every other session. Two strings are
+  sent to its shell, both fixed in `netstate/inventory.py`: a check that it
+  has `bash` and `timeout`, and the probe, in which only the list of
+  addresses varies and every address has been through Python's `ipaddress`
+  first. If the jump host cannot be logged in to or cannot run the probe,
+  the command stops and writes nothing; it does not sweep from this machine
+  unless `--sweep-from local` was given.
+- **With `--check`**, one login to each device written, one device at a
+  time, through the same code path as `collect`. No command is sent after
+  the login. After two devices in a row refuse the password of one
+  credential, no further device is tried with it.
+
+Not verified: `init` has run against stand-ins in the test suite and against
+closed ports of this machine; the sweep, the jump host probe and the login
+check have not yet run against a device or a jump host.
+
+### `finalize`
+
+Reads a snapshot's manifest and the testbed file, and rewrites the testbed.
+It opens no connection and loads no pyATS.
+
 ### `export`, `verify`
 
 Work on files on the machine and open no connection. The same recorded run
@@ -181,7 +225,14 @@ engineer's act, and the Collector tells them to encrypt it first.
   one `--commands` names.
 - Environment variables: the ones your testbed refers to with `%ENV{...}`
   (read by pyATS, not by the Collector's code), and `TERM` in the short-key
-  client. It reads no `.env` file and has no configuration file of its own.
+  client. `init` reads `DISCONET_JUMP_USERNAME` and `DISCONET_JUMP_PASSWORD`
+  itself to log in to a jump host, and with `--check` looks whether the
+  variables the new testbed names are set; one that is not is asked for at
+  the terminal (`netstate/credentials.py`), put in the process's environment
+  and written nowhere. It reads no `.env` file and has no configuration file
+  of its own.
+- The file `init --addresses` names: text, CSV or `.xlsx` (read as a zip of
+  XML with the standard library).
 - Its own snapshots and database; an archive given to `verify`; the signing
   key, if `export --sign` is used.
 - pyATS looks for its own optional configuration in `/etc/pyats.conf`,
@@ -210,6 +261,8 @@ depend on the umask:
 | `<snapshot>/manifest.json`, `collect.log` | 0600 | what was collected and how, every failure with its text redacted (see "Limits") |
 | `disconet.db` in the snapshots directory, and SQLite's files beside it | 0600 | every run of every device |
 | `known_hosts` beside the testbed | 0600 | the host keys an engineer accepted |
+| the testbed `init` writes | 0600 | device addresses and names, `%ENV{...}` references, a jump host user name if `--jump-user` gave one; no password |
+| `<testbed>.bak` (`init --force`, `finalize`) | 0600 | the testbed as it was before it was replaced or corrected |
 | `<id>.export.tar.gz` | 0600 | one snapshot packed to send; never a log, `known_hosts` or the database |
 | `~/.config/disconet/export_ed25519.pem` (`export --sign` only) | 0600, directory 0700 | your export signing key |
 
@@ -313,7 +366,7 @@ directory is removed at the start of the next `collect`.
 
 | Secret | Where | Protection |
 |---|---|---|
-| Device user name, password, enable password; jump host credentials | Wherever your testbed says: environment variables through `%ENV{NAME}` (recommended), a prompt through `%ASK{}`, or the testbed file itself | Read by pyATS and typed into the session. The Collector passes them to no command line and writes them to no file. In the transcript and in `-v` output, what is typed at a password prompt is replaced, and the values of the testbed's credentials are replaced wherever they appear. `export` replaces every credential in the copy of the testbed it packs, and `verify` refuses an archive whose testbed holds one |
+| Device user name, password, enable password; jump host credentials | Wherever your testbed says: environment variables through `%ENV{NAME}` (recommended), a prompt through `%ASK{}`, or the testbed file itself. A testbed `init` writes always refers to `DISCONET_*` variables; for `init --check` and the jump host sweep, a variable that is not set is asked for at the terminal without echo and held in that process only | Read by pyATS and typed into the session. The Collector passes them to no command line and writes them to no file. In the transcript and in `-v` output, what is typed at a password prompt is replaced, and the values of the testbed's credentials are replaced wherever they appear. `export` replaces every credential in the copy of the testbed it packs, and `verify` refuses an archive whose testbed holds one |
 | SSH host keys of devices | `known_hosts` beside the testbed, mode 600 | Pinned on first use only when an engineer compares the fingerprint and types `y`; a changed key is refused |
 | Export signing key (optional, `export --sign`) | `~/.config/disconet/export_ed25519.pem`, or the file `--key` names | Ed25519, created on first use with mode 600 in a directory of mode 700; a key file that other accounts can read is refused (`netstate/signing.py`) |
 | Secrets in device output (passwords, keys, SNMP communities) | Replaced before the answer is written | See "Limits" above |
@@ -341,7 +394,11 @@ none of it is encrypted at rest. It stays until you delete it.
 
 Leaves the machine:
 
-- to your devices: the login and the allowlisted commands;
+- to your devices: the login and the allowlisted commands; from `init`, a
+  TCP connect to ports 22 and 23 of each address, and with `--check` a
+  login with no command after it;
+- to a jump host given to `init`: the login, and the probe described under
+  "Network";
 - an export archive, when your engineer sends it. `export` writes a file; it
   transmits nothing. The archive holds the manifest, the redacted raw text
   and parsed state, and the testbed with every credential replaced

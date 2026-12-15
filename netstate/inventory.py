@@ -1,0 +1,1375 @@
+"""Where the list of management addresses comes from.
+
+Two ways in, because engineers arrive with one of two things:
+
+* **A list.** A text file, a CSV, or the spreadsheet somebody in operations
+  maintains. :func:`read_hosts` takes any of them and returns addresses, with
+  names and platforms where the file happens to carry them.
+* **A subnet.** No list, but everyone knows the management range.
+  :func:`sweep` walks it and reports which addresses answer on TCP/22.
+
+The spreadsheet reader is written against ``zipfile`` and ``xml.etree`` rather
+than openpyxl. An .xlsx file is a zip of XML, reading a column out of one is
+forty lines, and the alternative is a dependency that would have to be carried
+into a packaged Windows build for the sake of those forty lines.
+
+The sweep is TCP/22, then TCP/23 for the addresses 22 left silent. ICMP needs a
+raw socket — root on Linux, a different binary with different output on
+Windows — and is filtered far more often than 22 is on a management network. A
+device that answers 22 is a device the Collector can try to log in to, which is
+the only question being asked here; one that answers only 23 is an older device
+still reached by telnet, and it is written into the testbed as one rather than
+left out of the estate.
+
+:func:`survey` is what `disconet-collector init` runs: the same two ports
+asked of every address, the ones a file listed as much as the ones a subnet
+holds, with what did not answer told apart as refused or timed out. No size is
+refused. A large range takes as long as it takes, and the caller says how
+many addresses will be asked before the first one is.
+
+Moved here from DiscoNet (`disconet/inventory.py`), where the sweep was held
+to a /22, four subnets and two thousand addresses, and a listed address was
+written as ssh without being asked.
+"""
+
+from __future__ import annotations
+
+import csv
+import ipaddress
+import logging
+import re
+import xml.etree.ElementTree as ElementTree
+import zipfile
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from itertools import islice
+from pathlib import Path
+from typing import Any
+
+from netstate.collector import RedactingFilter
+from netstate.platforms import hint_from_banner, platform_for
+from netstate.probe import (
+    DEFAULT_SWEEP_TIMEOUT,
+    OPEN,
+    REFUSED,
+    SSH_PORT,
+    TELNET,
+    TELNET_PORT,
+    TIMED_OUT,
+    UNREACHABLE,
+    probe_outcome,
+)
+
+log = logging.getLogger(__name__)
+# A warning here can quote a row of the operator's own file. Held to the
+# redaction the engine's loggers are held to (collector.LOGGERS), attached
+# here so the engine's own file is not edited for a module it does not use.
+log.addFilter(RedactingFilter())
+
+
+DEFAULT_SWEEP_WORKERS = 64
+
+# A hostname as it appears in an operator's list: `site-a_pe_1`, `EDGE1`,
+# `core-pe-1`. Letters, digits, dot, dash, underscore — and it must contain a
+# letter, so an address is never mistaken for a name.
+HOSTNAME = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9._-]{1,63}$")
+
+
+class InventoryError(RuntimeError):
+    """The file or subnet could not be turned into a list of addresses."""
+
+
+@dataclass
+class Host:
+    """One management address, and whatever else is known about it.
+
+    ``os`` is a guess until a device has said `show version`. It is carried
+    here, written into the testbed, and corrected by `disconet-collector
+    finalize` once a collection has the real answer — which is the only thing
+    that does know.
+    """
+
+    address: str
+    name: str = ""
+    os: str = ""
+    platform: str = ""
+    source: str = ""
+    banner: str = ""
+    reachable: bool | None = None
+    note: str = ""
+    # How the device is logged in to: "" is SSH, the default and the norm;
+    # TELNET is a device that answered on TCP/23 and not on 22.
+    protocol: str = ""
+    # The port that answered when the address was asked, 22 or 23; 0 where
+    # nothing asked it, and the testbed then leaves the port to the protocol.
+    port: int = 0
+    # What the list itself said the protocol is ("ssh", "telnet"), kept apart
+    # from what answered so the two can be compared and the difference said.
+    listed_protocol: str = ""
+
+    @property
+    def telnet(self) -> bool:
+        return self.protocol == TELNET
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "address": self.address,
+            "name": self.name,
+            "os": self.os,
+            "platform": self.platform,
+            "source": self.source,
+            "banner": self.banner,
+            "reachable": self.reachable,
+            "note": self.note,
+        }
+        # Written only where it says something, so every plan saved before
+        # telnet was swept for reads back, and writes out, exactly as it did.
+        if self.protocol:
+            payload["protocol"] = self.protocol
+        if self.port:
+            payload["port"] = self.port
+        if self.listed_protocol:
+            payload["listed_protocol"] = self.listed_protocol
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> Host:
+        return cls(
+            address=str(payload.get("address", "")),
+            name=str(payload.get("name") or ""),
+            os=str(payload.get("os") or ""),
+            platform=str(payload.get("platform") or ""),
+            source=str(payload.get("source") or ""),
+            banner=str(payload.get("banner") or ""),
+            reachable=payload.get("reachable"),
+            note=str(payload.get("note") or ""),
+            protocol=str(payload.get("protocol") or ""),
+            port=int(payload.get("port") or 0),
+            listed_protocol=str(payload.get("listed_protocol") or ""),
+        )
+
+
+def _valid_address(text: str) -> str:
+    """The IPv4 address if it is one, else "". Never raises — files are messy.
+
+    A `/32` is one address written the long way, and is read as the address.
+    So is an address written with its mask, `192.0.2.5/24`, which is how an
+    IPAM export gives a device: the host bits set say it is one device in
+    that subnet, not the subnet. A CIDR with none set is a range, not this.
+    IPv4 only, as the sweep and everything setup says are: an IPv6 address
+    beside it on a dual-stack row is not a second device address.
+    """
+    text = text.strip()
+    if text.endswith("/32"):
+        text = text[:-3]
+    if "/" in text:
+        try:
+            interface = ipaddress.IPv4Interface(text)
+        except ValueError:
+            return ""
+        return "" if interface.ip == interface.network.network_address else str(interface.ip)
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return ""
+
+
+def _is_ipv6(text: str) -> bool:
+    try:
+        ipaddress.IPv6Interface(text.strip())
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_network(text: str) -> ipaddress.IPv4Network | None:
+    """The subnet if the token is one written as CIDR, else None.
+
+    Only the slash form, and only a network address: `192.0.2.0/28`. A
+    dotted mask on its own is two cells, a bare address is a host, and a
+    `/32` is a host as well. So is `192.0.2.5/28`: read leniently it became
+    a /28 to sweep and the device's name was dropped with it.
+    """
+    text = text.strip()
+    if "/" not in text or text.endswith("/32"):
+        return None
+    try:
+        network = ipaddress.ip_network(text)
+    except ValueError:
+        return None
+    return network if isinstance(network, ipaddress.IPv4Network) else None
+
+
+def dedupe(hosts: Iterable[Host]) -> list[Host]:
+    """One entry per address, first mention winning, order preserved.
+
+    A spreadsheet that lists a device twice is not an error worth stopping for,
+    and a testbed with the same address under two device names fails later and
+    less clearly.
+    """
+    seen: dict[str, Host] = {}
+    for host in hosts:
+        if host.address not in seen:
+            seen[host.address] = host
+            continue
+        kept = seen[host.address]
+        if not kept.name and host.name:
+            kept.name = host.name
+        elif host.name and host.name != kept.name:
+            # Two names on one address is either one device listed twice or
+            # a column read as the address that is not the device's. Either
+            # way the second name is dropped, and that is said.
+            log.warning(
+                "%s is listed as %s and again as %s; it is kept once, as %s",
+                host.address, kept.name, host.name, kept.name,
+            )
+        # A list says nothing about how a device is reached; a sweep that
+        # found it only on telnet does, and that evidence is kept.
+        if not kept.protocol and host.protocol:
+            kept.protocol = host.protocol
+    return list(seen.values())
+
+
+# --------------------------------------------------------------------------
+# Reading a list somebody already has
+# --------------------------------------------------------------------------
+
+
+# Header words that say a column of addresses is not the device's own: the
+# subnet it sits in, its mask, its gateway. Matched as words, in the
+# languages operations sheets arrive in. A "Network Element" is what a
+# telecom sheet calls the device itself, so that phrase is not a network.
+_NOT_THE_DEVICE = re.compile(
+    r"\b(?:network(?!\s*element)|subnet|mask|netmask|gateway|gw|mre[zž]a|maska|netz|netzmaske)\b",
+    re.IGNORECASE,
+)
+
+# Header cells that name the column of device names, compared whole: a
+# "Site name" column is not one.
+_NAME_HEADERS = frozenset({
+    "hostname", "host name", "host", "name", "device", "device name", "node",
+    "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet",
+})
+
+
+def _cells(cells: Sequence[str]) -> list[str]:
+    return [str(cell or "").strip() for cell in cells]
+
+
+def _os_of(text: str) -> str:
+    lowered = text.lower().replace("-", "").replace(" ", "")
+    return lowered if platform_for(lowered) else ""
+
+
+def _addresses_in(cells: Sequence[str]) -> dict[int, str]:
+    """The cells that hold an address, by column."""
+    return {index: found for index, text in enumerate(cells) if text and (found := _valid_address(text))}
+
+
+def _is_mask(address: str) -> bool:
+    """Whether a dotted quad is a netmask: ones, then only zeros, as 255.255.255.0 is.
+
+    No device is addressed with one, and a sheet that gives the mask its own
+    column puts one on every row, beside the device's address or in place of
+    it where that cell was left empty.
+    """
+    inverse = ~int(ipaddress.IPv4Address(address)) & 0xFFFFFFFF
+    return inverse & (inverse + 1) == 0
+
+
+def _bounds_subnet(address: str, prefix: str) -> bool:
+    """Whether the address is the network or the broadcast address under that mask or prefix length."""
+    try:
+        network = ipaddress.IPv4Network(f"{address}/{prefix}", strict=False)
+    except ValueError:
+        return False
+    # A /31 is two hosts and a /32 is one; neither has an address to spare.
+    if network.prefixlen >= 31:
+        return False
+    return ipaddress.IPv4Address(address) in (network.network_address, network.broadcast_address)
+
+
+def _hosts_in(cells: Sequence[str], titles: Sequence[str] = ()) -> dict[int, str]:
+    """The cells that could be the device's own address, by column.
+
+    An address is not the device's if it is a mask, if it is the network or
+    the broadcast address of the subnet the row gives (a mask in another
+    cell, or the prefix written on the address itself), or if its column's
+    header says it is the network, mask or gateway. Each of those was read
+    as the device on a row whose device cell was empty, and collect would
+    then have tried to log in to it.
+    """
+    found = _addresses_in(cells)
+    masks = [address for address in found.values() if _is_mask(address)]
+    hosts: dict[int, str] = {}
+    for index, address in found.items():
+        title = titles[index] if index < len(titles) else ""
+        if _is_mask(address) or _NOT_THE_DEVICE.search(title):
+            continue
+        written = cells[index].split("/", 1)[1:]
+        if any(_bounds_subnet(address, prefix) for prefix in written + masks):
+            continue
+        hosts[index] = address
+    return hosts
+
+
+def _protocol_of(text: str) -> str:
+    """"ssh" or "telnet" where the cell says exactly that, else ""."""
+    lowered = text.strip().lower()
+    return lowered if lowered in ("ssh", TELNET) else ""
+
+
+def _names_in(cells: Sequence[str]) -> dict[int, str]:
+    """The cells that could be a device's name, by column: not an address, an OS or a protocol."""
+    return {
+        index: text for index, text in enumerate(cells)
+        if text and not _valid_address(text) and not _os_of(text) and not _protocol_of(text)
+        and HOSTNAME.match(text)
+    }
+
+
+@dataclass
+class _Columns:
+    """Where one table keeps the device's address and its name."""
+
+    address: int | None = None
+    name: int | None = None
+    # A column the header calls the name is the name on every row, even a
+    # row that leaves it empty and has a site or a status beside it.
+    name_by_header: bool = False
+    address_title: str = ""
+    # The header's cells, so each row can tell the gateway's column from the device's.
+    titles: tuple[str, ...] = ()
+
+
+def _header(rows: Sequence[Sequence[str]]) -> list[str]:
+    """A table's header: the last row of words above the first row that holds an address.
+
+    A device given only an IPv6 address is not words.
+    """
+    header: list[str] = []
+    for row in rows:
+        cells = _cells(row)
+        if _addresses_in(cells):
+            break
+        if any(cells) and not any(_is_ipv6(text) for text in cells if text):
+            header = cells
+    return header
+
+
+def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns:
+    """Which column is the device's address and which its name, once for the whole table.
+
+    By the header where it says, and otherwise by what differs from row to
+    row: each device has its own address and name, while the subnet, mask
+    and gateway beside the address and the site or status beside the name
+    repeat down the sheet. Leftmost wins a tie, as reading by position did.
+
+    A header naming a network, mask or gateway chooses between columns; it
+    does not refuse the only one. A sheet whose one column of addresses is
+    headed "Mgmt network IP" had every row left out when it did, so there
+    the header is set aside, and said to be. The masks and the network and
+    broadcast addresses are still read for what they are, row by row.
+    """
+    header = _header(rows)
+    addresses: dict[int, set[str]] = {}
+    unheaded: dict[int, set[str]] = {}
+    names: dict[int, set[str]] = {}
+    for row in rows:
+        cells = _cells(row)
+        if not _addresses_in(cells):
+            continue
+        # Only a cell that could be the device's votes. A column of masks
+        # repeats and so lost to the device's on a long sheet, but on a
+        # one-row sheet it was leftmost and won.
+        for index, address in _hosts_in(cells, header).items():
+            addresses.setdefault(index, set()).add(address)
+        for index, address in _hosts_in(cells).items():
+            unheaded.setdefault(index, set()).add(address)
+        for index, text in _names_in(cells).items():
+            names.setdefault(index, set()).add(text.lower())
+
+    def title(index: int) -> str:
+        return header[index] if index < len(header) else ""
+
+    columns = _Columns(titles=tuple(header))
+    if not addresses and unheaded:
+        addresses = unheaded
+        columns.titles = ()
+        set_aside = sorted({title(index) for index in unheaded if title(index)})
+        log.warning(
+            "%s: the only addresses a device could have are under %s, a header that names a "
+            "network, mask or gateway; they are read as the devices' own",
+            source or "the inventory", ", ".join(repr(name) for name in set_aside),
+        )
+    if addresses:
+        columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
+        columns.address_title = title(columns.address)
+    if names:
+        columns.name = max(
+            names,
+            key=lambda index: (title(index).lower() in _NAME_HEADERS, len(names[index]), -index),
+        )
+        columns.name_by_header = title(columns.name).lower() in _NAME_HEADERS
+    return columns
+
+
+def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = None) -> Host | None:
+    """One row of a table, read with the columns chosen for the whole table.
+
+    Headers in a real operations spreadsheet are in three languages and two of
+    them are merged cells, so a row with one address and one name is read
+    wherever they sit. A row with several of either takes the table's column:
+    read by position, the first address was the device's even where it was
+    the subnet's, and the first name was the site's. A row whose cell in that
+    column is empty, and which holds no other single address a device could
+    have, is None: falling back to its first address took the network
+    address, or the mask. A cell that spells an OS the Collector knows is
+    taken as one, and a cell that says `ssh` or `telnet` as the protocol the
+    list declares.
+    """
+    columns = columns or _Columns()
+    cells = _cells(cells)
+    addresses = _hosts_in(cells, columns.titles)
+    if columns.address in addresses:
+        address = addresses[columns.address]
+    elif len(addresses) == 1:
+        address = next(iter(addresses.values()))
+    else:
+        return None
+    names = _names_in(cells)
+    if columns.name_by_header and columns.name is not None:
+        name = names.get(columns.name, "")
+    elif columns.name in names:
+        name = names[columns.name]
+    else:
+        name = names[min(names)] if names else ""
+    os_name = next((found for text in cells if text and (found := _os_of(text))), "")
+    listed = next((found for text in cells if text and (found := _protocol_of(text))), "")
+    return Host(
+        address=address, name=name, os=os_name, source=source,
+        protocol=TELNET if listed == TELNET else "", listed_protocol=listed,
+    )
+
+
+def _rows_to_hosts(rows: Iterable[tuple[list[str], str, int]]) -> list[Host]:
+    """Every row that names a device, each table read with its own columns.
+
+    A table is one file, or one sheet of a workbook. Rows holding several
+    addresses are the ones whose reading is a choice, so that choice is said.
+    A row that holds addresses but none a device could have is left out, and
+    each is said with its line: it is a device the sheet meant to give, and
+    the engineer has to fill in its cell to have it.
+    """
+    tables: dict[str, list[tuple[list[str], int]]] = {}
+    for cells, source, line in rows:
+        tables.setdefault(source, []).append((cells, line))
+    hosts: list[Host] = []
+    for source, table in tables.items():
+        columns = _choose_columns([cells for cells, _ in table], source)
+        several = 0
+        ipv6_only = 0
+        for cells, line in table:
+            host = _row_to_host(cells, source, columns)
+            if host is None:
+                if _addresses_in(_cells(cells)):
+                    _say_left_out(source, line, cells, columns)
+                else:
+                    ipv6_only += any(_is_ipv6(text) for text in _cells(cells) if text)
+                continue
+            several += len(_addresses_in(_cells(cells))) > 1
+            hosts.append(host)
+        if ipv6_only:
+            # Left out, as a row with no address is, but a device all the
+            # same: the engineer has to give its IPv4 address to have it.
+            log.warning(
+                "%s: %d row(s) give only an IPv6 address and are left out; "
+                "management addresses are read as IPv4 only",
+                source, ipv6_only,
+            )
+        if several and columns.address is not None:
+            named = f" ({columns.address_title})" if columns.address_title else ""
+            log.warning(
+                "%s: %d row(s) hold more than one address; each device's is read from "
+                "column %d%s, and the others are left out",
+                source, several, columns.address + 1, named,
+            )
+    return hosts
+
+
+def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Columns) -> None:
+    """The warning for one row left out for holding no address a device could have."""
+    if columns.address is None:
+        where = "no cell holds an address a device could have"
+    else:
+        named = f" ({columns.address_title})" if columns.address_title else ""
+        where = (
+            f"column {columns.address + 1}{named} holds no device address, "
+            f"and no other cell holds the one address a device could have"
+        )
+    log.warning(
+        "%s, line %d: %s (a mask, a network or broadcast address, or a gateway is not one), "
+        "so the row is left out: %s",
+        source, line, where, " | ".join(_cells(cells)),
+    )
+
+
+def _row_to_network(cells: Sequence[str]) -> ipaddress.IPv4Network | None:
+    """The first cell of a row that is a subnet written as CIDR, or None."""
+    for cell in cells:
+        network = _valid_network(str(cell or ""))
+        if network is not None:
+            return network
+    return None
+
+
+def _text_rows(path: Path) -> list[tuple[list[str], str, int]]:
+    """The rows of a plain text file, each with its line number: one per line,
+    split on space, comma or semicolon. Lines starting with ``#`` are comments."""
+    rows: list[tuple[list[str], str, int]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            rows.append((re.split(r"[\s,;]+", line), str(path), number))
+    return rows
+
+
+def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
+    """The rows of a CSV or semicolon-separated file, each with its line number.
+
+    The delimiter is sniffed, because an operations export from a Serbian or
+    German Excel is semicolon-separated and looks like a broken CSV otherwise.
+    A hand-kept list of ragged rows, the name before the address on one line
+    and after it on the next, gives the sniffer no column count to agree on;
+    read as commas, each line was one cell and the list was refused. The
+    separator the lines use most is still the separator.
+    """
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        dialect: Any = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+        used = max(",;\t|", key=text.count)
+        if text.count(used):
+            dialect = type("_Ragged", (csv.excel,), {"delimiter": used})
+    reader = csv.reader(text.splitlines(), dialect)
+    return [(list(row), str(path), reader.line_num) for row in reader]
+
+
+def read_text_list(path: Path | str) -> list[Host]:
+    """Addresses out of a plain text file, one per line or scattered in it.
+
+    Anything else on the line after the address is taken as a name, which
+    makes ``192.0.2.11 core-pe-1`` work without that being a documented format
+    anyone has to remember.
+    """
+    return _rows_to_hosts(_text_rows(Path(path)))
+
+
+def read_csv_list(path: Path | str) -> list[Host]:
+    """Addresses out of a CSV or semicolon-separated file."""
+    return _rows_to_hosts(_csv_rows(Path(path)))
+
+
+# The two namespaces an .xlsx uses. Written out rather than derived, because a
+# file produced by LibreOffice and one produced by Excel differ in plenty of
+# ways but not in these.
+_XLSX_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _shared_strings(archive: zipfile.ZipFile) -> list[str]:
+    """The workbook's string table. Absent is normal — numbers need no table."""
+    try:
+        data = archive.read("xl/sharedStrings.xml")
+    except KeyError:
+        return []
+    root = ElementTree.fromstring(data)
+    strings: list[str] = []
+    for item in root.findall(f"{_XLSX_MAIN}si"):
+        # A string can be one <t>, or several when Excel has kept per-run
+        # formatting inside the cell. Both mean one value.
+        strings.append("".join(node.text or "" for node in item.iter(f"{_XLSX_MAIN}t")))
+    return strings
+
+
+# A cell's reference, `C4`: the column's letters, then the row's number.
+_CELL_REFERENCE = re.compile(r"^(?P<column>[A-Z]{1,3})\d+$")
+# The widest sheet Excel writes, `XFD`; a reference past it is not trusted
+# to say where its cell stands.
+_XLSX_COLUMNS = 16384
+
+
+def _column_of(reference: str) -> int | None:
+    """The 0-based column a cell reference such as `C4` names, or None if it names none."""
+    found = _CELL_REFERENCE.match(reference or "")
+    if not found:
+        return None
+    column = 0
+    for letter in found.group("column"):
+        column = column * 26 + ord(letter) - ord("A") + 1
+    return column - 1 if column <= _XLSX_COLUMNS else None
+
+
+def _cell_text(cell: ElementTree.Element, strings: list[str]) -> str:
+    kind = cell.get("t", "n")
+    if kind == "s":
+        index = cell.find(f"{_XLSX_MAIN}v")
+        entry = int(index.text) if index is not None and index.text else -1
+        return strings[entry] if 0 <= entry < len(strings) else ""
+    if kind == "inlineStr":
+        node = cell.find(f"{_XLSX_MAIN}is")
+        return "".join(part.text or "" for part in node.iter(f"{_XLSX_MAIN}t")) if node is not None else ""
+    value = cell.find(f"{_XLSX_MAIN}v")
+    return value.text or "" if value is not None else ""
+
+
+def _sheet_rows(data: bytes, strings: list[str]) -> Iterator[tuple[int, list[str]]]:
+    """Each row of a worksheet with its cells in the columns they name.
+
+    Excel and LibreOffice write no element for an empty cell, so a cell is
+    placed by its reference (`r="C4"`), not by how many came before it: read
+    by position, every cell after an empty one slid left, and a row whose
+    device address was not filled in gave the gateway beside it as the
+    device. A cell with no reference follows the one before it.
+    """
+    root = ElementTree.fromstring(data)
+    for position, row in enumerate(root.iter(f"{_XLSX_MAIN}row"), 1):
+        cells: list[str] = []
+        for cell in row.findall(f"{_XLSX_MAIN}c"):
+            column = _column_of(cell.get("r", ""))
+            if column is not None and column > len(cells):
+                cells.extend([""] * (column - len(cells)))
+            cells.append(_cell_text(cell, strings))
+        if cells:
+            # The row number Excel shows, so a warning points at the row to fix.
+            number = row.get("r", "")
+            yield (int(number) if number.isdigit() else position), cells
+
+
+def _xlsx_rows(path: Path) -> list[tuple[list[str], str, int]]:
+    """The rows of a spreadsheet, every sheet, no openpyxl.
+
+    An .xlsx is a zip of XML. This reads the shared string table and every
+    worksheet in it, and hands each row to the same reader the CSV path uses,
+    so a spreadsheet and a CSV of the same data give the same answer.
+    """
+    rows: list[tuple[list[str], str, int]] = []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            strings = _shared_strings(archive)
+            sheets = sorted(
+                name for name in archive.namelist()
+                if name.startswith("xl/worksheets/") and name.endswith(".xml")
+            )
+            if not sheets:
+                raise InventoryError(f"{path} has no worksheets in it")
+            for sheet in sheets:
+                for number, row in _sheet_rows(archive.read(sheet), strings):
+                    rows.append((list(row), f"{path}:{Path(sheet).stem}", number))
+    except zipfile.BadZipFile as exc:
+        raise InventoryError(
+            f"{path} is not a readable .xlsx file. An old .xls is a different "
+            f"format entirely — re-save it as .xlsx or CSV."
+        ) from exc
+    except ElementTree.ParseError as exc:
+        raise InventoryError(f"{path} contains XML this cannot read: {exc}") from exc
+    return rows
+
+
+def read_xlsx_list(path: Path | str) -> list[Host]:
+    """Addresses out of a spreadsheet, every sheet, no openpyxl."""
+    return _rows_to_hosts(_xlsx_rows(Path(path)))
+
+
+def _file_rows(path: Path | str) -> list[tuple[list[str], str, int]]:
+    """Every row of whatever file was offered, with where it came from and its line."""
+    path = Path(path)
+    if not path.is_file():
+        raise InventoryError(f"{path} does not exist")
+    suffix = path.suffix.lower()
+    if suffix == ".xlsx":
+        return _xlsx_rows(path)
+    if suffix in (".csv", ".tsv"):
+        return _csv_rows(path)
+    if suffix == ".xls":
+        raise InventoryError(
+            f"{path} is the old binary .xls format, which needs a library "
+            f"the Collector does not carry. Open it and Save As .xlsx or CSV."
+        )
+    return _text_rows(path)
+
+
+@dataclass
+class AddressFile:
+    """What one file said: the devices it names, and the subnets it asks to be swept.
+
+    A management network that is one small range per city — seventy /28s
+    with the third octet changing — is a file of subnets, not a file of
+    addresses. The two kinds of line sit in the same file: a bare address
+    is a device, a `192.0.2.0/28` is a range to sweep.
+    """
+
+    path: str
+    hosts: list[Host] = field(default_factory=list)
+    networks: list[ipaddress.IPv4Network] = field(default_factory=list)
+
+    @property
+    def sweep_total(self) -> int:
+        return sum(sweep_count(network) for network in self.networks)
+
+    def describe(self) -> str:
+        parts = []
+        if self.hosts:
+            parts.append(f"{len(self.hosts)} address(es)")
+        if self.networks:
+            parts.append(f"{len(self.networks)} subnet(s) holding {self.sweep_total} host addresses")
+        return " and ".join(parts)
+
+
+def read_address_file(path: Path | str) -> AddressFile:
+    """A file of addresses, of subnets, or of both.
+
+    A row is a range to sweep only where it holds a subnet and no address a
+    device could have. An inventory that gives each device's subnet in a
+    column of its own beside the address had every row read as a sweep of
+    that subnet, and the names it gave were lost. A gateway beside a subnet
+    is no device, where the header says it is the gateway (see
+    :func:`_hosts_in`), so a sheet of ranges with their gateways is still one.
+    """
+    rows = _file_rows(path)
+    tables: dict[str, list[list[str]]] = {}
+    for row, source, _ in rows:
+        tables.setdefault(source, []).append(row)
+    headers = {source: _header(table) for source, table in tables.items()}
+    devices: list[tuple[list[str], str, int]] = []
+    networks: list[str] = []
+    for row, source, line in rows:
+        network = _row_to_network(row)
+        if network is not None and not _hosts_in(_cells(row), headers[source]):
+            networks.append(str(network))
+            continue
+        devices.append((row, source, line))
+    found = AddressFile(path=str(path), hosts=dedupe(_rows_to_hosts(devices)))
+    if networks:
+        found.networks = parse_subnets(networks)
+    if not found.hosts and not found.networks:
+        raise InventoryError(
+            f"no IPv4 addresses or subnets found in {path}. Expected one address "
+            f"or one subnet (192.0.2.0/28) per line, or a column of them in a sheet."
+        )
+    log.info("%s read from %s", found.describe(), path)
+    return found
+
+
+def read_hosts(path: Path | str) -> list[Host]:
+    """Read a list of management addresses from whatever file was offered.
+
+    Addresses only: a subnet line is not an address and is left to
+    :func:`read_address_file`, which is what the setup reads with.
+    """
+    path = Path(path)
+    hosts = dedupe(_rows_to_hosts(_file_rows(path)))
+    if not hosts:
+        raise InventoryError(
+            f"no IPv4 addresses found in {path}. Expected one address per line, "
+            f"or a column of them in a sheet."
+        )
+    log.info("%d address(es) read from %s", len(hosts), path)
+    return hosts
+
+
+# --------------------------------------------------------------------------
+# Sweeping a subnet nobody has a list for
+# --------------------------------------------------------------------------
+
+
+IPV4_ONLY = (
+    "this version of the Collector builds a testbed from IPv4 management "
+    "addresses only"
+)
+
+
+def parse_subnet(text: str) -> ipaddress.IPv4Network:
+    """The subnet to sweep, of any size. An IPv6 one is refused, and said to be."""
+    try:
+        network = ipaddress.ip_network(text.strip(), strict=False)
+    except ValueError as exc:
+        raise InventoryError(
+            f"'{text}' is not a subnet. Write it as 192.0.2.0/24."
+        ) from exc
+    if not isinstance(network, ipaddress.IPv4Network):
+        raise InventoryError(f"{network} is an IPv6 subnet; {IPV4_ONLY}")
+    return network
+
+
+def parse_subnets(text: str | Iterable[str]) -> list[ipaddress.IPv4Network]:
+    """Every subnet the engineer named, whatever their number and size.
+
+    Accepts one string with commas or spaces between subnets, or several
+    strings. A subnet inside another is folded into it rather than swept twice,
+    and the result is in address order so the sweep reads the way a list does.
+    Nothing is refused for its size: how many addresses will be asked is for
+    the caller to say before it starts (:func:`sweep_count`).
+    """
+    parts: list[str] = []
+    for item in ([text] if isinstance(text, str) else text):
+        parts.extend(piece for piece in re.split(r"[,\s]+", str(item or "")) if piece)
+    if not parts:
+        raise InventoryError("no subnet given. Write it as 192.0.2.0/24.")
+    networks = [parse_subnet(part) for part in parts]
+    # A subnet inside another is dropped, not merged: merging two adjacent
+    # /22s into a /21 would sweep the network and broadcast addresses between
+    # them, which are not hosts in either.
+    return sorted(
+        {
+            network
+            for network in networks
+            if not any(
+                network != other and network.subnet_of(other) for other in networks
+            )
+        },
+        key=lambda n: (int(n.network_address), n.prefixlen),
+    )
+
+
+def iter_sweep_addresses(network: ipaddress.IPv4Network) -> Iterator[str]:
+    """The addresses a sweep will try, one at a time: hosts only, no network or broadcast.
+
+    A generator, so a range of any size is walked without being held.
+    """
+    members = network if network.prefixlen >= 31 else network.hosts()
+    return (str(address) for address in members)
+
+
+def sweep_addresses(network: ipaddress.IPv4Network) -> list[str]:
+    """The addresses a sweep will try: hosts only, no network or broadcast."""
+    return list(iter_sweep_addresses(network))
+
+
+def sweep_count(network: ipaddress.IPv4Network) -> int:
+    """How many addresses :func:`sweep_addresses` holds, without listing them."""
+    # A /31 or /32 has no network/broadcast split.
+    return network.num_addresses if network.prefixlen >= 31 else network.num_addresses - 2
+
+
+def _networks(
+    network: ipaddress.IPv4Network | str | Iterable[ipaddress.IPv4Network | str],
+) -> list[ipaddress.IPv4Network]:
+    """One subnet or several, as the sweeps take them, parsed as one."""
+    if isinstance(network, (str, ipaddress.IPv4Network)):
+        items: list[Any] = [network]
+    else:
+        items = list(network)
+    return parse_subnets([str(item) for item in items])
+
+
+# What an SSH banner is worth. Cisco's own SSH implementations version
+# themselves differently per train, which is genuinely useful — and genuinely
+# not reliable enough to act on unattended, because a modern XR7 box answers
+# with an OpenSSH banner like any Linux host. So this produces a suggestion,
+# and `disconet-collector finalize` replaces it afterwards with what the
+# device itself said. The banner markers themselves are on each
+# `Platform` in platforms.py.
+
+
+def os_hint(banner: str) -> str:
+    """An OS guess from the SSH banner, or "" when the banner does not say."""
+    return hint_from_banner(banner)
+
+
+def protocol_for(port: int) -> str:
+    """How a device found listening on this port is logged in to: "" is SSH."""
+    return TELNET if int(port) == TELNET_PORT else ""
+
+
+# The address was never asked: the jump host's shell failed on its batch.
+NOT_PROBED = "not probed"
+
+
+def _probe_many(
+    addresses: Iterable[str], port: int, timeout: float, workers: int
+) -> Iterator[tuple[str, str, str]]:
+    """(address, state, banner) for each address, in order, from this machine.
+
+    Threads rather than async: the work is entirely waiting on sockets, and a
+    thread pool is what the rest of this tool already uses to wait on
+    sessions. The addresses are taken a window at a time, so a range of any
+    size is neither listed nor queued whole.
+    """
+    workers = max(1, workers)
+
+    def probe(address: str) -> tuple[str, str, str]:
+        return (address, *probe_outcome(address, port, timeout))
+
+    pending = iter(addresses)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while window := list(islice(pending, workers * 16)):
+            yield from pool.map(probe, window)
+
+
+def _swept(
+    networks: Sequence[ipaddress.IPv4Network], skip: set[str]
+) -> tuple[Iterator[tuple[str, str]], int]:
+    """(subnet, address) for every address to ask, lazily, and how many there are."""
+    total = sum(sweep_count(net) for net in networks) - sum(
+        1 for address in skip if any(_is_swept(address, net) for net in networks)
+    )
+    members = (
+        (str(net), address)
+        for net in networks for address in iter_sweep_addresses(net)
+        if address not in skip
+    )
+    return members, total
+
+
+def sweep(
+    network: ipaddress.IPv4Network | str | Iterable[ipaddress.IPv4Network | str],
+    port: int = SSH_PORT,
+    timeout: float = DEFAULT_SWEEP_TIMEOUT,
+    workers: int = DEFAULT_SWEEP_WORKERS,
+    progress: Callable[[int, int], None] | None = None,
+    exclude: Iterable[str] = (),
+) -> list[Host]:
+    """Every address in the subnet(s) with a listener on ``port``, from this machine.
+
+    ``exclude`` names addresses already found, so the telnet pass asks only
+    the ones SSH left silent. :func:`survey` is the fuller question: both
+    ports, listed addresses too, and what became of the ones that were silent.
+    """
+    networks = _networks(network)
+    members, total = _swept(networks, set(exclude))
+    sources: dict[str, str] = {}
+    protocol = protocol_for(port)
+    found: list[Host] = []
+    done = 0
+
+    def addresses() -> Iterator[str]:
+        for source, address in members:
+            sources[address] = source
+            yield address
+
+    log.info(
+        "sweeping %s (%d addresses) on TCP/%d",
+        ", ".join(str(net) for net in networks), total, port,
+    )
+    for address, state, banner in _probe_many(addresses(), port, timeout, workers):
+        source = sources.pop(address)
+        done += 1
+        if progress:
+            progress(done, total)
+        if state == OPEN:
+            # A telnet listener opens with option negotiation, not a
+            # version string: there is no banner worth keeping or reading.
+            found.append(
+                Host(
+                    address=address,
+                    os="" if protocol else os_hint(banner),
+                    source=f"sweep {source}" + (f" on TCP/{port}" if protocol else ""),
+                    banner="" if protocol else banner,
+                    reachable=True,
+                    protocol=protocol,
+                    port=int(port),
+                )
+            )
+    log.info("%d of %d addresses answered on TCP/%d", len(found), total, port)
+    return found
+
+
+# --------------------------------------------------------------------------
+# Sweeping from the jump host instead
+# --------------------------------------------------------------------------
+
+# The probe the jump host runs, one batch of addresses at a time. Bash's
+# /dev/tcp is used rather than nc, which is absent or a different implementation
+# on half of the Linux builds a jump host runs; `timeout` bounds each attempt so
+# one filtered address cannot stall the batch. An address with a listener is
+# echoed as OPEN, any other as SHUT with the exit status that says why: 124 is
+# `timeout` ending the attempt, anything else is bash's own connect failing.
+#
+# The only part of it that varies is the address list, and every address in
+# it has been through `ipaddress` first (:func:`_checked_addresses`), whether
+# it came from a subnet or from a file. That is the same discipline the ping
+# probe follows in collector.py, for the same reason: a template with a
+# validated substitution cannot be talked into running something else.
+JUMP_PROBE_TEMPLATE = (
+    "for a in {addresses}; do "
+    "(timeout {timeout} bash -c \"exec 3<>/dev/tcp/$a/{port}\" 2>/dev/null "
+    "&& echo \"OPEN $a\" || echo \"SHUT $a $?\") & done; wait"
+)
+
+# Asked once before the first batch, and the only other string sent to the
+# jump host's shell: whether it has the two things the probe is made of. A
+# jump host without them answers every batch with silence, and silence read
+# as "nothing is listening" is a wrong testbed nobody was told about.
+JUMP_CHECK_COMMAND = "bash -c 'command -v timeout >/dev/null && echo SWEEP_READY'"
+JUMP_CHECK_ANSWER = "SWEEP_READY"
+JUMP_TIMEOUT_STATUS = 124
+
+# How many addresses go into one shell command. Every one of them is a
+# backgrounded subshell, so this is also the concurrency: enough to be quick,
+# well short of what would make a jump host's process table interesting.
+JUMP_BATCH = 64
+JUMP_BATCH_TIMEOUT = 120
+
+_OPEN_LINE = re.compile(r"^OPEN\s+(?P<address>\d{1,3}(?:\.\d{1,3}){3})\s*$", re.MULTILINE)
+_SHUT_LINE = re.compile(
+    r"^SHUT\s+(?P<address>\d{1,3}(?:\.\d{1,3}){3})\s+(?P<status>\d+)\s*$", re.MULTILINE
+)
+
+
+def _checked_addresses(addresses: Iterable[str]) -> list[str]:
+    """The addresses as `ipaddress` writes them, or an error: what goes into the shell command."""
+    checked = []
+    for address in addresses:
+        try:
+            checked.append(str(ipaddress.IPv4Address(str(address))))
+        except ValueError as exc:
+            raise InventoryError(
+                f"{address!r} is not an IPv4 address and was not sent to the jump host"
+            ) from exc
+    return checked
+
+
+def jump_cannot_sweep(jump: Any) -> str:
+    """Why this jump host cannot run the sweep, or "" when it can.
+
+    The probe is bash's /dev/tcp bounded by `timeout`: a Linux jump host with
+    bash and coreutils. Anything else — a network device used as the jump, a
+    restricted shell — is said here, before a sweep that would come back
+    empty and be believed.
+    """
+    try:
+        answer = str(jump.execute(JUMP_CHECK_COMMAND, timeout=JUMP_BATCH_TIMEOUT))
+    except Exception as exc:  # noqa: BLE001 - whatever it raised is the reason
+        return f"its shell did not run the check ({type(exc).__name__})"
+    if JUMP_CHECK_ANSWER not in answer:
+        return "its shell has no bash, or no `timeout` command, and the sweep is made of both"
+    return ""
+
+
+def _jump_states(
+    jump: Any, addresses: Sequence[str], port: int, timeout: float, batch: int = JUMP_BATCH
+) -> dict[str, str]:
+    """What each address came to on ``port``, asked from the jump host, one batch at a time.
+
+    An address the shell said nothing about — its batch failed, or its line
+    was lost — is NOT_PROBED, never taken for one that did not answer. A
+    refusal here is "bash could not connect": the jump host's shell does not
+    tell a refused connection from one it had no route for.
+    """
+    states: dict[str, str] = {}
+    members = _checked_addresses(addresses)
+    for start in range(0, len(members), max(1, batch)):
+        chunk = members[start:start + max(1, batch)]
+        command = JUMP_PROBE_TEMPLATE.format(
+            addresses=" ".join(chunk),
+            # Whole seconds: not every `timeout` on a jump host takes a fraction.
+            timeout=max(1, int(-(-float(timeout) // 1))),
+            port=int(port),
+        )
+        try:
+            output = str(jump.execute(command, timeout=JUMP_BATCH_TIMEOUT))
+        except Exception as exc:  # noqa: BLE001 - one dead batch is not the sweep
+            log.warning(
+                "sweep batch from the jump host failed (%s); its %d address(es) were not probed",
+                type(exc).__name__, len(chunk),
+            )
+            output = ""
+        asked = set(chunk)
+        for match in _SHUT_LINE.finditer(output):
+            if match.group("address") in asked:
+                states[match.group("address")] = (
+                    TIMED_OUT if int(match.group("status")) == JUMP_TIMEOUT_STATUS else REFUSED
+                )
+        for match in _OPEN_LINE.finditer(output):
+            if match.group("address") in asked:
+                states[match.group("address")] = OPEN
+        for address in chunk:
+            states.setdefault(address, NOT_PROBED)
+    return states
+
+
+def sweep_via_jump(
+    network: ipaddress.IPv4Network | str | Iterable[ipaddress.IPv4Network | str],
+    jump: Any,
+    port: int = SSH_PORT,
+    timeout: float = DEFAULT_SWEEP_TIMEOUT,
+    batch: int = JUMP_BATCH,
+    progress: Callable[[int, int], None] | None = None,
+    exclude: Iterable[str] = (),
+) -> list[Host]:
+    """The same sweep, run from the jump host, for a subnet this machine cannot see.
+
+    Which is the normal case: a management range is reachable from the jump host
+    and from nowhere else, so a sweep run locally would report the whole subnet
+    dead and be believed. ``jump`` is a connected pyATS linux device — the same
+    object the collection uses — so password authentication, banners and the
+    jump host's own login quirks are already handled.
+
+    No banner is collected here. Reading one would mean holding each session
+    open through the shell, and the OS guess it feeds is a suggestion that
+    finalize replaces anyway.
+    """
+    networks = _networks(network)
+    members, total = _swept(networks, set(exclude))
+    protocol = protocol_for(port)
+    found: list[Host] = []
+    done = 0
+    jump_name = getattr(jump, "name", "jump host")
+    log.info(
+        "sweeping %s (%d addresses) on TCP/%d from %s",
+        ", ".join(str(net) for net in networks), total, port, jump_name,
+    )
+    # Batches never straddle two subnets, so every answer is attributed to
+    # the subnet it was found in.
+    pending = iter(members)
+    held: tuple[str, str] | None = next(pending, None)
+    while held is not None:
+        source = held[0]
+        chunk = [held[1]]
+        held = None
+        for item in pending:
+            if item[0] != source or len(chunk) >= max(1, batch):
+                held = item
+                break
+            chunk.append(item[1])
+        states = _jump_states(jump, chunk, port, timeout, batch)
+        for address in chunk:
+            if states[address] == OPEN:
+                found.append(
+                    Host(
+                        address=address,
+                        source=f"sweep {source} via {jump_name}" + (f" on TCP/{port}" if protocol else ""),
+                        reachable=True,
+                        protocol=protocol,
+                        port=int(port),
+                    )
+                )
+        done += len(chunk)
+        if progress:
+            progress(done, total)
+    log.info("%d of %d addresses answered on TCP/%d", len(found), total, port)
+    return dedupe(found)
+
+
+# --------------------------------------------------------------------------
+# The survey: both ports, every address, and what became of the silent ones
+# --------------------------------------------------------------------------
+
+
+THIS_MACHINE = "this machine"
+
+
+class LocalProber:
+    """Asks from this machine."""
+
+    def __init__(
+        self, timeout: float = DEFAULT_SWEEP_TIMEOUT, workers: int = DEFAULT_SWEEP_WORKERS
+    ) -> None:
+        self.timeout = timeout
+        self.workers = workers
+        self.where = THIS_MACHINE
+
+    def states(self, addresses: Sequence[str], port: int) -> dict[str, tuple[str, str]]:
+        return {
+            address: (state, banner)
+            for address, state, banner in _probe_many(addresses, port, self.timeout, self.workers)
+        }
+
+
+class JumpProber:
+    """Asks from the jump host's shell. No banner: see :func:`sweep_via_jump`."""
+
+    def __init__(
+        self, jump: Any, timeout: float = DEFAULT_SWEEP_TIMEOUT, batch: int = JUMP_BATCH
+    ) -> None:
+        self.jump = jump
+        self.timeout = timeout
+        self.batch = batch
+        self.where = str(getattr(jump, "name", "") or "the jump host")
+
+    def states(self, addresses: Sequence[str], port: int) -> dict[str, tuple[str, str]]:
+        found = _jump_states(self.jump, addresses, port, self.timeout, self.batch)
+        return {address: (state, "") for address, state in found.items()}
+
+
+# How many silent addresses are kept by name. Every one is counted; past this
+# many the list stops growing, because a sweep of a large range is mostly
+# addresses with nothing on them and their names are the range itself.
+SILENT_KEPT = 10000
+
+# What one address is reported as when its two ports disagree. A port that
+# was never asked comes first: the address may have a listener on it, and
+# calling it silent on the word of the other port would be a guess. After
+# that a refusal on either port, which is a live host and the fact worth having.
+_SILENT_ORDER = (NOT_PROBED, REFUSED, UNREACHABLE, TIMED_OUT)
+
+
+@dataclass
+class Survey:
+    """What asking every address on TCP/22 and TCP/23 found."""
+
+    # Every device to write: each address that answered, and each one a list
+    # named that did not — the operator said it exists, so it is kept, marked
+    # (`reachable` False, or None where it was never asked) and reported.
+    hosts: list[Host] = field(default_factory=list)
+    where: str = ""
+    probed: int = 0
+    ssh: int = 0
+    telnet: int = 0
+    # Every silent address is counted by what its silence was; the names are
+    # kept up to SILENT_KEPT of each.
+    counts: dict[str, int] = field(default_factory=dict)
+    silent: dict[str, list[str]] = field(default_factory=dict)
+    # The listed addresses among them, with what each came to.
+    listed_silent: dict[str, str] = field(default_factory=dict)
+    # A list that says one protocol where the device answered on the other.
+    disagreements: list[str] = field(default_factory=list)
+
+    @property
+    def answered(self) -> int:
+        return self.ssh + self.telnet
+
+    def count(self, state: str) -> int:
+        return self.counts.get(state, 0)
+
+    def addresses(self, state: str) -> list[str]:
+        return self.silent.get(state, [])
+
+
+def survey(
+    networks: Iterable[ipaddress.IPv4Network | str] = (),
+    listed: Iterable[Host] = (),
+    prober: Any = None,
+    progress: Callable[[int, int], None] | None = None,
+    exclude: Iterable[str] = (),
+    chunk: int = 1024,
+) -> Survey:
+    """Ask every address how it is logged in to: TCP/22, then TCP/23 where 22 is silent.
+
+    The addresses are the ones a list named and every host address of every
+    subnet; a listed address is asked exactly as a swept one is, because a
+    list says a device exists and nothing about how it is reached. What
+    answers is written from the evidence: `ssh` on 22, or `telnet` on 23 for
+    an address 22 left silent. An address that answers both is an SSH device.
+    A device its list declares as telnet is asked on 23 first, and on 22
+    only if 23 is silent.
+
+    ``exclude`` are addresses not to ask at all — the jump host's own.
+    No size is refused; ``chunk`` only bounds how many are in hand at once.
+    """
+    prober = prober or LocalProber()
+    parsed = _networks(list(networks)) if networks else []
+    named = {host.address: host for host in dedupe(listed)}
+    skip = set(exclude)
+    result = Survey(where=prober.where)
+    total = survey_total(parsed, named.values(), skip)
+
+    def targets() -> Iterator[tuple[str, str]]:
+        for address, host in named.items():
+            if address not in skip:
+                yield host.source, address
+        for net in parsed:
+            for address in iter_sweep_addresses(net):
+                if address not in named and address not in skip:
+                    yield f"sweep {net}", address
+
+    def silent(address: str, states: Iterable[str]) -> str:
+        seen = set(states)
+        state = next((kind for kind in _SILENT_ORDER if kind in seen), TIMED_OUT)
+        result.counts[state] = result.counts.get(state, 0) + 1
+        kept = result.silent.setdefault(state, [])
+        if len(kept) < SILENT_KEPT:
+            kept.append(address)
+        return state
+
+    via = "" if prober.where == THIS_MACHINE else f" via {prober.where}"
+    pending = targets()
+    while window := list(islice(pending, max(1, chunk))):
+        sources = {address: source for source, address in window}
+        telnet_first = [
+            address for address in sources
+            if address in named and named[address].listed_protocol == TELNET
+        ]
+        ssh_first = [address for address in sources if address not in telnet_first]
+        on_ssh = prober.states(ssh_first, SSH_PORT) if ssh_first else {}
+        ask_telnet = [a for a in ssh_first if on_ssh.get(a, (NOT_PROBED, ""))[0] != OPEN] + telnet_first
+        on_telnet = prober.states(ask_telnet, TELNET_PORT) if ask_telnet else {}
+        ask_again = [a for a in telnet_first if on_telnet.get(a, (NOT_PROBED, ""))[0] != OPEN]
+        if ask_again:
+            on_ssh.update(prober.states(ask_again, SSH_PORT))
+
+        for address, source in sources.items():
+            ssh_state, banner = on_ssh.get(address, ("", ""))
+            telnet_state = on_telnet.get(address, ("", ""))[0]
+            host = named.get(address)
+            if telnet_state == OPEN and (address in telnet_first or ssh_state != OPEN):
+                protocol, port, banner = TELNET, TELNET_PORT, ""
+            elif ssh_state == OPEN:
+                protocol, port = "", SSH_PORT
+            else:
+                state = silent(address, [s for s in (ssh_state, telnet_state) if s])
+                if host is not None:
+                    host.reachable = None if state == NOT_PROBED else False
+                    host.port = 0
+                    result.listed_silent[address] = state
+                    result.hosts.append(host)
+                continue
+            if host is None:
+                host = Host(address=address, source=f"{source}{via}")
+            elif host.listed_protocol and host.listed_protocol != (protocol or "ssh"):
+                result.disagreements.append(
+                    f"{address} is listed as {host.listed_protocol} and answered only on "
+                    f"TCP/{port}; it is written as {protocol or 'ssh'}"
+                )
+            host.protocol, host.port, host.reachable = protocol, port, True
+            host.banner = banner
+            host.os = host.os or os_hint(banner)
+            if protocol:
+                result.telnet += 1
+            else:
+                result.ssh += 1
+            result.hosts.append(host)
+        result.probed += len(sources)
+        if progress:
+            progress(result.probed, max(total, result.probed))
+    log.info(
+        "%d of %d address(es) answered from %s: %d on TCP/%d, %d on TCP/%d only",
+        result.answered, result.probed, result.where, result.ssh, SSH_PORT, result.telnet, TELNET_PORT,
+    )
+    return result
+
+
+def survey_total(
+    networks: Iterable[ipaddress.IPv4Network | str] = (),
+    listed: Iterable[Host] = (),
+    exclude: Iterable[str] = (),
+) -> int:
+    """How many addresses :func:`survey` will ask, without asking any."""
+    parsed = _networks(list(networks)) if networks else []
+    skip = set(exclude)
+    named = {host.address for host in listed}
+    inside = sum(
+        1 for address in named | skip if any(_is_swept(address, net) for net in parsed)
+    )
+    return len(named - skip) + sum(sweep_count(net) for net in parsed) - inside
+
+
+def _is_swept(address: str, network: ipaddress.IPv4Network) -> bool:
+    """Whether the sweep of this subnet asks this address: in it, and not its network or broadcast."""
+    try:
+        member = ipaddress.IPv4Address(address)
+    except ValueError:
+        return False
+    if member not in network:
+        return False
+    return network.prefixlen >= 31 or member not in (network.network_address, network.broadcast_address)
+
+
+def sort_hosts(hosts: Iterable[Host]) -> list[Host]:
+    """Addresses in numeric order, which is the order an engineer expects.
+
+    String order puts .10 before .9 and makes a reviewed list look shuffled.
+    """
+    return sorted(hosts, key=lambda host: int(ipaddress.ip_address(host.address)))

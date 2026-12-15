@@ -137,7 +137,8 @@ pip install disconet-collector
 disconet-collector --version
 ```
 
-Write a pyATS testbed, `testbed.yaml`. Keep passwords out of it: `%ENV{}`
+Write a pyATS testbed, `testbed.yaml`, or let `init` write it (see "Let the
+Collector write the testbed", below). Keep passwords out of it: `%ENV{}`
 reads them from the environment.
 
 ```yaml
@@ -180,6 +181,62 @@ snapshot is usable but partial), and 2 on a configuration error. `disconet-colle
 collect --help` lists the options: `--devices`, `--features`, timeouts,
 workers, `--session-log` and the opt-ins above. `python -m netstate` is the
 same command.
+
+## Let the Collector write the testbed (0.5.0)
+
+`init` writes the testbed, `collect` uses it, `finalize` corrects it from
+what the devices proved:
+
+```bash
+disconet-collector init --subnet 192.0.2.0/24 --addresses hosts.txt   # writes testbed.yaml
+disconet-collector collect --testbed testbed.yaml
+disconet-collector finalize --testbed testbed.yaml                    # keeps testbed.yaml.bak
+```
+
+**`init`** asks every address on TCP/22, then on TCP/23 where 22 was silent,
+and writes each one that answers as `protocol: ssh` or `protocol: telnet`
+with the port that answered. `--subnet` is repeatable; `--addresses` is a
+file with one address per line and, optionally, a name, an `os` and a
+protocol (`192.0.2.11 edge-1 iosxr`), or a CSV or `.xlsx` with such columns.
+An address from the file is probed like any other, and written even when it
+is silent, marked as such. `os` is read from the SSH banner where the banner
+names one; otherwise `--default-os` is written and marked as a guess, which
+`finalize` corrects. IPv4 only: an IPv6 subnet is refused, and an IPv6 row
+in a file is left out with a warning.
+
+- **No size limit.** `init` prints how many addresses it will probe and
+  probes them. A large range takes long and looks like a scan of two ports
+  to whatever watches your network; that is yours to judge and announce.
+- **What did not answer is reported by kind**: refused (a host is there,
+  neither port is open), timed out, and no route.
+- **Behind a jump host**: `--jump-host ADDRESS --jump-user USER` runs the
+  sweep from it (a Linux host with `bash`) and writes it into the testbed
+  as the proxy. Its password is read from `DISCONET_JUMP_PASSWORD`, or
+  asked for at a terminal. If the jump host cannot be logged in to or
+  cannot run the probe, `init` stops and says so; it sweeps from your
+  machine only when you pass `--sweep-from local`.
+- **`--check`** then logs in to each device once, one at a time, sends
+  nothing, and writes the `os` each prompt proved. It stops after two
+  password refusals in a row, so a wrong password does not lock the
+  account. The logins are read from `DISCONET_USERNAME`,
+  `DISCONET_PASSWORD` and `DISCONET_ENABLE_PASSWORD`; one that is not set
+  is asked for at a terminal, held for that run and written nowhere.
+- **Prompts**: with `--subnet` or `--addresses` given, `init` asks nothing.
+  Without either, at a terminal it asks for the range, and offers the rest
+  behind one question whose default is no; without a terminal it names the
+  missing flag and exits 2. It does not replace an existing file without
+  `--force` (the old file is kept as `<file>.bak`).
+
+**`finalize`** reads the newest run under `snapshots/` (or `--snapshot DIR`)
+and writes back what it proved: the hostname and platform each device gave,
+`os` where the login proved another, the protocol and the `ssh_options` the
+login needed, `double_enable` where the run used `--double-enable`. A device
+that was not reached is commented out with the reason, never deleted.
+`--dry-run` shows the changes and writes nothing.
+
+`init` exits 0 when the testbed was written and everything listed answered,
+1 when it was written but a listed address was silent or a login failed, and
+2 when nothing was written.
 
 ## Re-reading a few commands (0.4.0)
 
@@ -324,8 +381,9 @@ travels, never to a password that would have to travel too.
   that is DiscoNet's service, which runs on the export, not in this package.
 - **It sends nothing to a language model**, or to anything else but your
   devices.
-- **It does not sweep subnets or write the testbed for you.** DiscoNet's
-  `setup` and `discover` are not part of this package; you list the devices.
+- **It does not find devices you did not point it at.** `init` probes the
+  subnets and addresses you give it and nothing else; `collect --crawl`
+  stays inside `--crawl-scope`.
 - **It does not change configuration**, and apart from the short-key login
   above it does not decide on a weaker login by itself (see the opt-ins).
 - **It does not encrypt the archive.** You do, to the recipient's key.
@@ -337,7 +395,10 @@ The engine is DiscoNet's collector, released here with its tests. The
 against fixtures and test doubles, not yet against a device. The short-key
 client has logged in end to end, in the test suite, to a local SSH server
 offering only what old IOS offers (a 512-bit RSA key, Diffie-Hellman group 1,
-`ssh-rsa`, CBC); it has not yet met a device. Export and
+`ssh-rsa`, CBC); it has not yet met a device. `init` and `finalize` (0.5.0)
+have run against stand-ins in the test suite, and `init` against closed
+ports of the machine it ran on; the sweep, the jump host probe and the login
+check have not yet met a device or a jump host. Export and
 verify are built and tested on fixtures and on DiscoNet's synthetic demo
 network; they have not yet run on a collection from a real network.
 

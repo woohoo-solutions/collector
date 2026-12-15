@@ -56,12 +56,12 @@ EXPECTED = {
     "collector.py": {"subprocess"},     # `ssh -Q`, a question to the local ssh client
     "hostkeys.py": {"subprocess"},      # ssh-keyscan
     "legacyssh.py": {"asyncio", "asyncssh"},   # the short-key SSH client
-    "probe.py": {"socket"},             # one TCP connect to a device's port 23
+    "probe.py": {"socket"},             # one TCP connect to a device's port 22 or 23
 }
 
 # pyATS is imported inside functions; these are the files that may.
 PYATS = frozenset({"pyats", "genie", "unicon"})
-MAY_IMPORT_PYATS = {"collector.py", "legacyssh.py"}
+MAY_IMPORT_PYATS = {"collector.py", "legacyssh.py", "logincheck.py"}
 
 # The packages the accepted advisories are in, and what loading them would
 # mean: a web server started (socketio, engineio, aiohttp) or a build run

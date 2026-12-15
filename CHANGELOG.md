@@ -3,6 +3,41 @@
 Notable changes per release, newest first. The README describes each release
 at more length under its number; the full history is in git.
 
+## 0.5.0
+
+### Added: the testbed is written for you
+- **`disconet-collector init`** writes a pyATS testbed from management
+  subnets (`--subnet`, repeatable) and/or a file of addresses
+  (`--addresses`: text, CSV or `.xlsx`; optional name, `os` and protocol
+  columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
+  silent, and written as `protocol: ssh` or `protocol: telnet` with the port
+  that answered; an address from a file is probed like a swept one, and
+  written, marked, even when it is silent. `os` comes from the SSH banner
+  where it names one, otherwise `--default-os`, marked as a guess. The code
+  is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
+  three changes: **no limit** on the size or number of ranges (the count is
+  printed, then probed), what did not answer is reported as **refused,
+  timed out or no route**, and a jump host that cannot run the sweep
+  (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
+  becoming a sweep from this machine. IPv4 only, and said where IPv6 is
+  given.
+- **`init --check`** logs in to each device once, in turn, sends nothing,
+  and writes the `os` the prompt proved. It stops after **two password
+  refusals in a row** for one credential and says so in one line, so a
+  wrong password does not lock the account out.
+- **`disconet-collector finalize`** reads the last collect run and writes
+  back what it proved: hostname, platform, corrected `os`, the protocol and
+  `ssh_options` the login needed, `double_enable` where the run used
+  `--double-enable`; a device not reached is commented out with the reason.
+  The previous file is kept as `<testbed>.bak`. Also a function,
+  `netstate.testbedgen.finalize_run`.
+- `netstate.credentials`: at a terminal, asks (passwords without echo) for
+  the `DISCONET_*` variables a testbed refers to and the environment lacks,
+  holds them in the process and writes them nowhere. Used by `init`; not
+  yet by `collect`.
+- With `--subnet` or `--addresses` given, `init` asks nothing. Without a
+  terminal, a missing input is one line naming the flag, exit 2.
+
 ## 0.4.5
 
 ### Security

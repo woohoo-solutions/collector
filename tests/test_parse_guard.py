@@ -89,8 +89,35 @@ class FakeConnection:
         return True
 
 
+class FakeDualRpConnection:
+    """unicon's dual-RP connection: no spawn of its own, two subconnections."""
+
+    def __init__(self, wire: list[str]):
+        self.a = FakeConnection(wire)
+        self.b = FakeConnection(wire)
+        self._subconnections = {"a": self.a, "b": self.b}
+
+    @property
+    def active(self):
+        return self.a
+
+    @property
+    def standby(self):
+        return self.b
+
+    @property
+    def spawn(self):
+        return self.a.spawn
+
+    def execute(self, command, **kwargs):
+        return self.active.execute(command, **kwargs)
+
+    def is_connected(self):
+        return self.active.is_connected()
+
+
 class FakeManager:
-    def __init__(self, connection: FakeConnection):
+    def __init__(self, connection):
         self.connections = {"cli": connection}
 
     def __getattr__(self, name):
@@ -106,9 +133,9 @@ class FakeGenieDevice:
     and the output it was handed.
     """
 
-    def __init__(self, parser):
+    def __init__(self, parser, dual_rp: bool = False):
         self.wire: list[str] = []
-        self.connection = FakeConnection(self.wire)
+        self.connection = FakeDualRpConnection(self.wire) if dual_rp else FakeConnection(self.wire)
         self.connectionmgr = FakeManager(self.connection)
         self.parser = parser
 
@@ -141,9 +168,25 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
         device.execute("show clock")
         device.connection.spawn.sendline("x")
         self.assertEqual(device.wire[-2:], ["execute:show clock", "sendline:x"])
-        for obj in (device, device.connection, device.connection.spawn, device.connectionmgr):
-            for route in collector.PARSE_GUARDED_DEVICE_ROUTES:
-                self.assertNotIsInstance(vars(obj).get(route), collector._Refuser)
+        self.assertNothingLeftOver(device)
+
+    def test_the_real_routes_are_back_on_a_dual_rp_device_too(self):
+        device = FakeGenieDevice(lambda dev, out: dev.connection.standby.execute("show running-config"), dual_rp=True)
+        with self.assertRaises(ParseRefused):
+            guarded_parse(device, "iosxe", "show version", SAMPLE)
+        device.connection.b.execute("show clock")
+        device.connection.b.spawn.sendline("x")
+        self.assertEqual(device.wire[-2:], ["execute:show clock", "sendline:x"])
+        self.assertNothingLeftOver(device)
+
+    def assertNothingLeftOver(self, device):
+        connection = device.connection
+        objects = [device, device.connectionmgr, connection, *vars(connection).get("_subconnections", {}).values()]
+        objects += [vars(obj)["spawn"] for obj in objects if "spawn" in vars(obj)]
+        self.assertGreaterEqual(len(objects), 4)
+        for obj in objects:
+            for name, value in vars(obj).items():
+                self.assertNotIsInstance(value, collector._Refuser, f"{type(obj).__name__}.{name}")
 
     def test_the_routes_are_back_after_the_parser_raises_its_own_error(self):
         def broken(dev, out):
@@ -154,6 +197,26 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
             guarded_parse(device, "iosxe", "show version", SAMPLE)
         device.execute("show clock")
         self.assertEqual(device.wire[-1], "execute:show clock")
+
+    def test_the_refusal_is_not_an_exception_a_parser_catches(self):
+        self.assertFalse(issubclass(collector._ParserSent, Exception))
+
+    def test_a_parser_that_catches_exception_stops_at_the_refusal(self):
+        carried_on: list[str] = []
+
+        def swallows_exception(dev, out):
+            try:
+                dev.execute("show ip ospf interface GigabitEthernet1")
+            except Exception:  # noqa: BLE001 - the parser's own habit, under test
+                pass
+            carried_on.append("parsed on")
+            return {"looks": "parsed"}
+
+        device = FakeGenieDevice(swallows_exception)
+        with self.assertRaises(ParseRefused):
+            guarded_parse(device, "iosxe", "show version", SAMPLE)
+        self.assertEqual(carried_on, [], "the parser went on past its refused send")
+        self.assertEqual(device.wire, ["send:"])
 
     def test_a_parser_cannot_swallow_the_refusal_and_carry_on(self):
         def swallows_exception(dev, out):
@@ -170,7 +233,14 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
                 pass
             return {"looks": "parsed"}
 
-        for parser in (swallows_exception, swallows_everything):
+        def swallows_then_fails(dev, out):
+            try:
+                dev.execute("show running-config | section router ospf 1")
+            except BaseException:  # noqa: BLE001 - the worst a parser could do
+                pass
+            raise SchemaEmptyParserError("Parser Output is empty")
+
+        for parser in (swallows_exception, swallows_everything, swallows_then_fails):
             device = FakeGenieDevice(parser)
             with self.subTest(parser.__name__), self.assertRaises(ParseRefused):
                 guarded_parse(device, "iosxe", "show version", SAMPLE)
@@ -192,11 +262,71 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
             "spawn": lambda dev: dev.connection.spawn.sendline("show h"),
             "spawn newline": lambda dev: dev.connection.spawn.send("\r"),
             "spawn write": lambda dev: dev.connection.spawn.write("show i\r"),
+            "device connect": lambda dev: dev.connect(init_config_commands=["hostname R2"]),
+            "device disconnect": lambda dev: dev.disconnect(),
+            "device reconnect": lambda dev: dev.reconnect(),
+            "device destroy": lambda dev: dev.destroy(),
+            "connection connect": lambda dev: dev.connection.connect(),
+            "connection provider": lambda dev: dev.connection.connection_provider.connect(),
         }
         for name, route in routes.items():
             device = FakeGenieDevice(lambda dev, out, route=route: route(dev))
             with self.subTest(name), self.assertRaises(ParseRefused):
                 guarded_parse(device, "iosxe", "show version", SAMPLE)
+            self.assertEqual(device.wire, ["send:"], name)
+
+    def test_every_route_of_a_dual_rp_device_is_closed(self):
+        routes = {
+            "active": lambda dev: dev.connection.active.execute("show a"),
+            "standby": lambda dev: dev.connection.standby.execute("show b"),
+            "a": lambda dev: dev.connection._subconnections["a"].sendline("show c"),
+            "b spawn": lambda dev: dev.connection.b.spawn.sendline("show d"),
+            "the connection's spawn": lambda dev: dev.connection.spawn.write("show e\r"),
+            "the connection": lambda dev: dev.connection.execute("show f"),
+        }
+        for name, route in routes.items():
+            device = FakeGenieDevice(lambda dev, out, route=route: route(dev), dual_rp=True)
+            with self.subTest(name), self.assertRaises(ParseRefused):
+                guarded_parse(device, "iosxe", "show version", SAMPLE)
+            self.assertEqual(device.wire, ["send:"], name)
+
+    def test_a_session_opened_past_the_guard_is_itself_a_refusal(self):
+        def opens_a_session(dev, out):
+            dev.connectionmgr.connections["vty"] = FakeConnection(dev.wire)
+            return {"looks": "parsed"}
+
+        device = FakeGenieDevice(opens_a_session)
+        with self.assertRaises(ParseRefused) as caught:
+            guarded_parse(device, "iosxe", "show version", SAMPLE)
+        self.assertEqual(caught.exception.commands, ("<a session opened or replaced while parsing>",))
+
+    def test_a_spawn_the_walk_cannot_reach_stops_the_parse(self):
+        class Hidden:
+            def __init__(self, wire):
+                self._behind = FakeConnection(wire)
+
+            @property
+            def spawn(self):
+                return self._behind.spawn
+
+        device = FakeGenieDevice(lambda dev, out: {"parsed": True})
+        device.connectionmgr.connections["hidden"] = Hidden(device.wire)
+        with self.assertRaises(collector.CollectionError):
+            guarded_parse(device, "iosxe", "show version", SAMPLE)
+        self.assertNothingLeftOver(device)
+
+    def test_a_list_or_bytes_sent_is_recorded_as_its_commands(self):
+        sends = {
+            "list": (lambda dev: dev.execute(["show clock", "show users"]), ("show clock; show users",)),
+            "tuple": (lambda dev: dev.connection.execute(("show clock",)), ("show clock",)),
+            "bytes": (lambda dev: dev.connection.spawn.sendline(b"show clock"), ("show clock",)),
+            "nothing to name": (lambda dev: dev.expect(), ("<expect>",)),
+        }
+        for name, (send, recorded) in sends.items():
+            device = FakeGenieDevice(lambda dev, out, send=send: send(dev))
+            with self.subTest(name), self.assertRaises(ParseRefused) as caught:
+                guarded_parse(device, "iosxe", "show version", SAMPLE)
+            self.assertEqual(caught.exception.commands, recorded, name)
             self.assertEqual(device.wire, ["send:"], name)
 
     def test_a_parser_that_only_reads_its_output_is_untouched(self):
@@ -240,6 +370,10 @@ class TheGuardRefusesAndRecords(unittest.TestCase):
         )
 
 
+class SchemaEmptyParserError(Exception):
+    """Stand-in for Genie's, which the collector matches by class name."""
+
+
 class ARefusedParseInTheSnapshot(unittest.TestCase):
     """What a refusal leaves behind: the raw text, no state, and why."""
 
@@ -265,6 +399,77 @@ class ARefusedParseInTheSnapshot(unittest.TestCase):
         self.assertEqual(result.raw_file, "R1/raw/show_ip_ospf_neighbor.txt")
         self.assertIn("192.0.2.2", (self.root / result.raw_file).read_text(encoding="utf-8"))
         self.assertFalse((self.root / "R1" / "state").exists())
+
+    def test_a_refusal_swallowed_before_an_empty_result_is_still_the_refusal(self):
+        def swallows_then_finds_nothing(dev, out):
+            try:
+                dev.execute("show running-config | section router ospf 1")
+            except BaseException:  # noqa: BLE001 - the worst a parser could do
+                pass
+            raise SchemaEmptyParserError("Parser Output is empty")
+
+        device = FakeGenieDevice(swallows_then_finds_nothing)
+        device.connection.answer = SAMPLE
+        with self.assertLogs("netstate.collector", logging.WARNING):
+            result = collector._collect_command(
+                device, "iosxe", "show ip ospf neighbor", POLICY, self.root, "R1", True, 120,
+            )
+        self.assertEqual(result.status, "unparsed")
+        self.assertEqual(result.detail, "refused: parser tried to send 'show running-config | section router ospf 1'")
+        self.assertIsNone(result.state_file)
+        self.assertFalse((self.root / "R1" / "state").exists())
+
+
+class AnEmptyAnswerOnEveryPath(unittest.TestCase):
+    """The allowlist, the per-VRF tables and the probes read an empty answer alike."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.asked: list[str] = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def device(self):
+        # A parser asked anything at all would fail the test: an empty answer
+        # is not handed to one.
+        device = FakeGenieDevice(lambda dev, out: self.asked.append(out))
+        device.connection.answer = ""
+        return device
+
+    def assertEmpty(self, result):
+        self.assertEqual(self.asked, [])
+        self.assertEqual(result.status, "empty")
+        self.assertEqual(result.detail, "parser returned no data")
+        self.assertEqual(json.loads((self.root / result.state_file).read_text(encoding="utf-8")), {})
+
+    def test_an_allowlisted_command(self):
+        self.assertEmpty(collector._collect_command(
+            self.device(), "iosxe", "show ip ospf neighbor", POLICY, self.root, "R1", True, 120,
+        ))
+
+    def test_a_per_vrf_table(self):
+        plan = POLICY.plan_for("iosxe")
+        self.assertEqual(plan.per_vrf, ("show ip arp vrf {vrf}",))
+        collected = [collector.CommandResult(command="show vrf detail", status="parsed")]
+        with mock.patch.object(collector, "_collected_vrf_names", return_value=["BLUE"]):
+            [result] = collector._collect_per_vrf(
+                self.device(), "iosxe", POLICY, self.root, "R1", collected, 120,
+            )
+        self.assertEqual(result.command, "show ip arp vrf BLUE")
+        self.assertEmpty(result)
+
+    def test_a_probe(self):
+        # The neighbour table this device's ARP answer would have given.
+        with mock.patch.object(collector, "_read_state", return_value={"learned": True}), \
+                mock.patch.object(collector, "neighbour_addresses", return_value=["192.0.2.9"]):
+            results = collector._probe_device(
+                self.device(), "iosxe", POLICY, self.root, "R1", [], 5, 30,
+            )
+        [result] = results
+        self.assertEqual(result.command, "ping 192.0.2.9")
+        self.assertEmpty(result)
 
 
 # --------------------------------------------------------------------------
@@ -310,9 +515,10 @@ Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
 192.0.2.3         0 65000     119     118       12    0    0 01:51:58          2
 """
 
-# Hand-written in the IOS format, which is IOS-XE's.
+# Hand-written in the IOS format, which is IOS-XE's. IOS prints an area as it
+# was configured, decimal or dotted.
 IOS_OSPF_BRIEF = """Interface    PID   Area            IP Address/Mask    Cost  State Nbrs F/C
-Lo0          1     0               192.0.2.1/32       1     LOOP  0/0
+Lo0          1     0.0.0.0         192.0.2.1/32       1     LOOP  0/0
 Gi0/1        1     0               198.51.100.1/30    1     P2P   1/1
 """
 
@@ -387,6 +593,81 @@ class OnARealSessionNothingButTheCollectorsCommandIsSent(unittest.TestCase):
             during = [data for data in wire[before:] if data]
             self.device.execute("show version")
         self.assertIn("software_version", parsed)
+        self.assertEqual(during, [])
+        self.assertIn("show version\r", wire[before:])
+
+
+@unittest.skipUnless(
+    HAVE_GENIE and sys.platform != "win32" and _mock_device_cli(), "needs Genie, unicon and its mock devices",
+)
+class OnADualRpSessionNeitherSupervisorIsReached(unittest.TestCase):
+    """unicon's mock ASR, an active and a standby supervisor, every byte to either pty recorded.
+
+    unicon's dual-RP connection has no spawn of its own: each supervisor is a
+    subconnection with its own.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from genie.testbed import load
+
+        cls._tmp = tempfile.TemporaryDirectory()
+        cli = _mock_device_cli()
+        testbed = load({"devices": {"R1": {
+            "os": "iosxe", "type": "router",
+            "credentials": {"default": {"username": "operator", "password": "not-a-secret"}},
+            "connections": {
+                "defaults": {"class": "unicon.Unicon"},
+                "a": {"command": f"{cli} --os iosxe --state asr_exec --hostname R1"},
+                "b": {"command": f"{cli} --os iosxe --state asr_exec_standby --hostname R1"},
+            },
+        }}})
+        cls.device = testbed.devices["R1"]
+        cls.device.connect(
+            log_stdout=False, init_exec_commands=[], init_config_commands=collector.SESSION_CONFIG_SETUP,
+            connection_timeout=30, logfile=str(Path(cls._tmp.name) / "unicon.log"),
+        )
+        [cls.connection] = cls.device.connectionmgr.connections.values()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.device.disconnect()
+        cls._tmp.cleanup()
+
+    recorded = OnARealSessionNothingButTheCollectorsCommandIsSent.recorded
+
+    def test_the_connection_is_dual_rp(self):
+        self.assertNotIn("spawn", vars(self.connection))
+        self.assertEqual(sorted(vars(self.connection)["_subconnections"]), ["a", "b"])
+
+    def test_no_route_to_either_supervisor_is_open_while_a_parser_runs(self):
+        routes = {
+            "device.ping": lambda: self.device.ping("192.0.2.1"),
+            "device.active.execute": lambda: self.device.active.execute("show clock"),
+            "connection.a.execute": lambda: self.connection.a.execute("show clock"),
+            "connection.b.execute": lambda: self.connection.b.execute("show clock"),
+            "connection.standby.execute": lambda: self.connection.standby.execute("show clock"),
+            "connection.spawn.sendline": lambda: self.connection.spawn.sendline("show clock"),
+        }
+        for name, route in routes.items():
+            wire, recording = self.recorded()
+            with self.subTest(name), recording:
+                with parse_guard(self.device) as attempts:
+                    with self.assertRaises(collector._ParserSent):
+                        route()
+                self.assertTrue(attempts, name)
+                self.assertEqual([data for data in wire if data], [], name)
+            self.assertTrue(self.device.is_connected())
+
+    def test_a_parse_works_and_the_session_is_whole_after(self):
+        wire, recording = self.recorded()
+        with recording:
+            raw = self.device.execute("show version")
+            before = len(wire)
+            parsed = guarded_parse(self.device, "iosxe", "show version", raw)
+            during = [data for data in wire[before:] if data]
+            self.device.execute("show version")
+        self.assertIn("version", parsed)
         self.assertEqual(during, [])
         self.assertIn("show version\r", wire[before:])
 
@@ -501,8 +782,8 @@ REVIEWED_OPEN_METHODS = {
 # parser that sends regardless of what it is given, which is the iosxr EVPN
 # summary's kind of defect. The data-dependent kind is the source audit's.
 GENERIC_ANSWERS = (
-    "\n",
     "R1#\n",
+    "% Invalid input detected at '^' marker.\n",
     "Interface  IP-Address  OK? Method Status Protocol\nGigabitEthernet1  192.0.2.1  YES NVRAM  up  up\n",
 )
 
@@ -530,6 +811,8 @@ class EveryAllowlistedParserIsAuditedUnderTheGuard(unittest.TestCase):
     def parser_class(self, os_name, command):
         from genie.libs.parser.utils import get_parser
 
+        if (os_name, command) in collector.NOT_PARSED:
+            return None
         override = collector._override_parser(os_name, command)
         if override is not None:
             return override
@@ -585,6 +868,9 @@ class EveryAllowlistedParserIsAuditedUnderTheGuard(unittest.TestCase):
             with self.subTest(os=os_name, command=command):
                 self.assertIn((os_name, command), pairs)
                 self.assertIs(collector._override_parser(os_name, command), getattr(importlib.import_module(module), name))
+        for os_name, command in collector.NOT_PARSED:
+            with self.subTest(os=os_name, command=command):
+                self.assertIn((os_name, command), pairs)
 
     def test_iosxr_evpn_summary_parses_from_the_captured_output(self):
         parsed = guarded_parse(self.device("iosxr"), "iosxr", "show bgp l2vpn evpn summary", XR_EVPN_SUMMARY)
@@ -592,22 +878,22 @@ class EveryAllowlistedParserIsAuditedUnderTheGuard(unittest.TestCase):
         self.assertEqual(default["address_family"]["l2vpn evpn"]["local_as"], 65000)
         self.assertEqual(sorted(default["neighbor"]), ["192.0.2.2", "192.0.2.3"])
 
-    def test_ios_ospf_interface_brief_is_read_as_the_brief_table(self):
+    def test_ios_ospf_interface_brief_is_kept_as_text(self):
+        from genie.libs.parser.iosxe.show_ospf import ShowIpOspfInterfaceBrief
         from genie.libs.parser.utils import get_parser
 
         # What Genie picks on its own: the full form, with `brief` taken for
         # an interface name, which reads the brief table as nothing.
         chosen, arguments = get_parser("show ip ospf interface brief", self.device("ios"))
         self.assertEqual((chosen.__name__, arguments), ("ShowIpOspfInterface", {"interface": "brief"}))
-        parsed = guarded_parse(self.device("ios"), "ios", "show ip ospf interface brief", IOS_OSPF_BRIEF)
-        interfaces = parsed["instance"]["1"]["areas"]["0.0.0.0"]["interfaces"]
-        self.assertEqual(sorted(interfaces), ["GigabitEthernet0/1", "Loopback0"])
-        self.assertEqual(interfaces["GigabitEthernet0/1"]["nbrs_full"], 1)
-        # The same text on IOS-XE parses to the same state.
-        self.assertEqual(
-            json.dumps(guarded_parse(self.device("iosxe"), "iosxe", "show ip ospf interface brief", IOS_OSPF_BRIEF)),
-            json.dumps(parsed),
-        )
+        # IOS-XE's brief parser reads the same table, but drops a row whose
+        # area IOS prints dotted, as configured, without a word.
+        parsed = ShowIpOspfInterfaceBrief(device=self.device("ios")).parse(output=IOS_OSPF_BRIEF)
+        kept = parsed["instance"]["1"]["areas"]["0.0.0.0"]["interfaces"]
+        self.assertEqual(sorted(kept), ["GigabitEthernet0/1"], "Loopback0, in area 0.0.0.0, is lost")
+        # So on IOS it is not parsed at all: the raw text is the record.
+        with self.assertRaises(collector.NotParsed):
+            guarded_parse(self.device("ios"), "ios", "show ip ospf interface brief", IOS_OSPF_BRIEF)
 
 
 if __name__ == "__main__":

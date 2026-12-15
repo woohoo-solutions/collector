@@ -10,11 +10,15 @@ at more length under its number; the full history is in git.
   Genie while the session was open, and some Genie 26.10 parsers send
   commands of their own while parsing, even when handed the output; those
   commands never passed through the allowlist. Every parse now runs with the
-  device's routes to its session (and its connection manager's, its
-  connections' and their spawns') replaced by a stub that records the command
-  and refuses it, put back afterwards whatever happens. A refused parse keeps
-  its raw text, writes no state, and is `unparsed` with the detail
-  `refused: parser tried to send '<command>'`. unicon's liveness check, a
+  device's routes to its session, and those that open or replace one,
+  replaced by a stub that records the command and refuses it; the same on its
+  connection manager, its connections, their subconnections (a dual-RP
+  device's two supervisors) and their spawns. A connection whose spawn cannot
+  be reached stops the parse, and a session that changed during one is
+  recorded as a refusal. The real routes are put back afterwards whatever
+  happens. A refused parse keeps its raw text, writes no state, and is
+  `unparsed` with the detail `refused: parser tried to send '<command>'`,
+  also when the parser swallowed the refusal and then failed. unicon's liveness check, a
   write of zero bytes, still passes. `tests/test_parse_guard.py` runs every
   allowlisted parse command on every OS through the guard, and reads every
   such parser's source for a route to the device its output does not close.
@@ -31,10 +35,21 @@ at more length under its number; the full history is in git.
   "parser returned no data", without a parse.
 
 ### Fixed
-- IOS `show ip ospf interface brief` was read by Genie's full-form parser,
-  with `brief` taken for an interface name, and recorded `empty`. It is now
-  read by Genie's IOS-XE `ShowIpOspfInterfaceBrief`; IOS prints the same
-  table. The state is that parser's.
+- IOS `show ip ospf interface brief` sent nothing, but was read by the wrong
+  parser: Genie's full-form one, with `brief` taken for an interface name,
+  and recorded `empty`. Genie's IOS-XE brief parser reads the same table but
+  drops every row whose area is written dotted, which IOS prints as
+  configured. On IOS the command is now kept as text: `unparsed`, no state,
+  the raw file as the record.
+- A probe whose answer was empty now has the detail "parser returned no
+  data", as an allowlisted or per-VRF command has.
+
+### Known limits
+- IOS `show ip ospf interface brief` is kept as text, so no parsed IOS OSPF
+  interface table reaches the state, as in 0.4.4, which recorded it
+  `empty`. On IOS-XE, Genie's brief parser drops every row whose area is
+  written dotted, as it did before. The fix is a brief-table parser of the
+  Collector's own for both, planned for 0.4.6.
 
 ## 0.4.4
 

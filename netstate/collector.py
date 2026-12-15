@@ -2902,6 +2902,7 @@ RELOGIN_CAP_DETAIL = (
     "not sent: this device needed {limit} fresh login(s) after commands that timed out or "
     "a session that dropped, so its remaining optional feature groups were left out to spare it"
 )
+SESSION_DROPPED_DETAIL = "not sent: the session dropped and could not be opened again"
 SESSION_GONE_DETAIL = (
     "not sent: the session was lost and this device had already been logged in to again "
     "{limit} time(s)"
@@ -2990,6 +2991,7 @@ class SessionCare:
         self.capped = False
         # No usable session and none to be had: nothing more is sent.
         self.lost = False
+        self._gone = NOT_SENT_DETAIL
         self.recovered_in_place = 0
 
     @property
@@ -3002,16 +3004,18 @@ class SessionCare:
         )
 
     def gone_detail(self) -> str:
-        return SESSION_GONE_DETAIL.format(limit=self.resilience.relogin_limit) if self.capped else NOT_SENT_DETAIL
+        """Why nothing more is sent, for the commands that are left."""
+        return self._gone
 
     def alive(self) -> bool:
         return getattr(self.device, "connected", True) is not False
 
-    def relogin(self, why: str) -> bool:
+    def relogin(self, why: str, dropped: bool = False) -> bool:
         """One fresh login, if this device still has one. False where the session is gone for good."""
         limit = self.resilience.relogin_limit
         if limit and self.relogins >= limit:
             self.lost = True
+            self._gone = SESSION_GONE_DETAIL.format(limit=limit)
             log.warning(
                 "%s: %s, and this device has already been logged in to again %d time(s); "
                 "nothing more is sent to it", self.name, why, limit,
@@ -3023,6 +3027,7 @@ class SessionCare:
         usable = self._reopen()
         if not usable:
             self.lost = True
+            self._gone = SESSION_DROPPED_DETAIL if dropped else NOT_SENT_DETAIL
         if limit and self.relogins >= limit and not self.capped:
             self.capped = True
             log.warning(
@@ -3042,7 +3047,7 @@ class SessionCare:
             return False
         if not self.resilience.reopen_dead_session or self.alive():
             return True
-        return self.relogin("the session was found closed (an idle timeout or a cleared line)")
+        return self.relogin("the session was found closed (an idle timeout or a cleared line)", dropped=True)
 
     def after_timeout(self, command: str, timeout: int) -> bool:
         """A command timed out: is there a clean session to go on with?"""
@@ -3091,7 +3096,7 @@ class SessionCare:
                 if status == "failed" and is_timeout(exc):
                     usable = self.after_timeout(command, timeout)
                 elif status == "failed" and self.resilience.reopen_dead_session and not self.alive():
-                    usable = self.relogin(f"the session dropped during {command}")
+                    usable = self.relogin(f"the session dropped during {command}", dropped=True)
                 else:
                     return None, status, detail
                 if not usable:
@@ -5208,7 +5213,12 @@ def transient_connect_failure(
     words = _chain_text(exc)
     if credential_sent or host_key_refused(dialog) or password_refused(words, dialog):
         return None
-    if SPAWN_MISSING.search(words) or credentials_reached(dialog) or login_accepted(dialog):
+    # Whether a credential was asked for is read from what the device and
+    # its client said: the jump host's own password prompt is above the hop
+    # in every dialog through it, and was answered. A login that ended on
+    # the jump host itself is read whole, so a prompt there ends it too.
+    said = dialog if hop_not_typed(dialog, hops) else device_words(dialog)
+    if SPAWN_MISSING.search(words) or credentials_reached(said) or login_accepted(dialog):
         return None
     if ssh_failure_kind(dialog, hops) in (NOSSH_SHORT_KEY, NOSSH_NEGOTIATION, NOSSH_PROTOCOL_ONE, NOSSH_CRYPTO):
         return None
@@ -7627,12 +7637,16 @@ def run_collect(
             """One wave under the run's Resilience: canaries, the pool, then the further attempts."""
             futures: list[Any] = []
             latest: dict[str, DeviceResult] = {}
+            # Devices logged in to alone whose collection is still going on
+            # beside the others.
+            alone: dict[str, Any] = {}
 
             def run(batch: Sequence[str]) -> None:
                 submitted = [pool.submit(collect_one, name, arrived) for name in batch]
                 futures.extend(submitted)
-                for name, future in zip(batch, submitted, strict=True):
+                for name, future in [*zip(batch, submitted, strict=True), *alone.items()]:
                     latest[name] = future.result()
+                alone.clear()
 
             def canaries(pending: list[str]) -> list[str]:
                 """Log in to one device alone per credential nobody has accepted yet.
@@ -7655,11 +7669,18 @@ def run_collect(
                             "%s: logged in to alone, before the other devices, to try %s once",
                             name, credential_names.get(credential, "its credential"),
                         )
-                        run([name])
+                        # Its login is waited for, not its collection: once
+                        # the credential is known to work the others start,
+                        # and this device is read beside them.
+                        alone[name] = pool.submit(collect_one, name, arrived)
+                        futures.append(alone[name])
+                        governor.wait_for_verdict(credential, alone[name].done)
                         if governor.refusals(credential):
                             governor.stop_after_canary(credential, name)
                         if governor.proven(credential) or governor.stopped(credential):
                             break
+                        # No verdict: it never got as far as its credential.
+                        latest[name] = alone.pop(name).result()
                 return rest
 
             try:

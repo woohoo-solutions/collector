@@ -393,6 +393,31 @@ class AWrongPasswordIsNotSentToEveryDevice(RobustRunTestCase):
         # The password itself is in no message.
         self.assertNotIn("login-secret", json.dumps(manifest))
 
+    def test_the_others_wait_for_the_canarys_login_not_for_its_collection(self):
+        canary = self.answering("R1")
+        other = self.answering("R2")
+        other_logged_in = threading.Event()
+        real_connect = other.connect
+
+        def connect(**kwargs):
+            real_connect(**kwargs)
+            other_logged_in.set()
+
+        other.connect = connect
+        real_execute = canary.execute
+        waited = []
+
+        def slow_collection(command, **kwargs):
+            # The canary's own commands go on only once another device is in.
+            waited.append(other_logged_in.wait(10))
+            return real_execute(command, **kwargs)
+
+        canary.execute = slow_collection
+        manifest = self.run_collect(workers=2)
+        self.assertTrue(waited and all(waited), "the pool waited for the canary's whole collection")
+        self.assertGreater(other.connected_at[0], canary.connected_at[0])
+        self.assertTrue(manifest["devices"]["R1"]["connected"] and manifest["devices"]["R2"]["connected"])
+
     def test_a_password_that_stops_working_mid_run_meets_two_devices_at_most(self):
         self.answering("R1")
         for number in range(2, 9):
@@ -560,6 +585,25 @@ class ATransientFailureIsTriedAgainAndARefusalIsNot(RobustRunTestCase):
             collector.transient_connect_failure(
                 CONNECT_FAILED, "Connection closed by foreign host.\n", False), resilience.TRANSIENT_CLOSED,
         )
+        # Behind a jump host its own password prompt is in every dialog: the
+        # device that then refused the connection is still tried again, and a
+        # login that ended at the jump host's prompt is not.
+        through = (
+            "2026-11-06 10:00:00,000: %UNICON-INFO: +++ connection to spawn: ssh bastion +++\n"
+            "2026-11-06 10:00:00,100: %UNICON-INFO: connection to bastion\n"
+            "netops@bastion's password: \nnetops@bastion:~$ \n"
+            "2026-11-06 10:00:01,000: %UNICON-INFO: connection to R2\n" + PORT_CLOSED
+        )
+        self.assertEqual(
+            collector.transient_connect_failure(CONNECT_FAILED, through, False, hops=1),
+            resilience.TRANSIENT_REFUSED,
+        )
+        at_the_bastion = (
+            "2026-11-06 10:00:00,000: %UNICON-INFO: +++ connection to spawn: ssh bastion +++\n"
+            "2026-11-06 10:00:00,100: %UNICON-INFO: connection to bastion\n"
+            "netops@bastion's password: \n"
+        )
+        self.assertIsNone(collector.transient_connect_failure(CONNECT_TIMED_OUT, at_the_bastion, False, hops=1))
         # A device's banner that quotes the words is not the client's line.
         banner = "  * Unauthorised use: connection refused and reported *\n"
         self.assertIsNone(collector.transient_connect_failure(CONNECT_FAILED, banner, False))

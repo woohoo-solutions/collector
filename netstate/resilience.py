@@ -333,6 +333,8 @@ class LoginGovernor:
         self.labels = labels or (lambda credential: f"credential set {credential}")
         self.announce = announce or (lambda _line: None)
         self._lock = threading.Lock()
+        # Told whenever a login's verdict is in, for whoever waits for one.
+        self._news = threading.Condition()
         self._count = RefusalCount(resilience.refusal_limit)
         self._stopped: dict[str, str] = {}
         self._proven: set[str] = set()
@@ -361,6 +363,25 @@ class LoginGovernor:
         with self._lock:
             self._count.accepted(credential)
             self._proven.add(credential)
+        self._tell()
+
+    def _tell(self) -> None:
+        with self._news:
+            self._news.notify_all()
+
+    def wait_for_verdict(self, credential: str, finished: Callable[[], bool], poll: float = 0.1) -> None:
+        """Wait until a device has accepted or refused ``credential``, or ``finished`` says give up.
+
+        What the device logged in to alone is waited for: its login, not
+        its collection, which may take minutes on a slow device and goes on
+        beside the others once the credential is known to work.
+        """
+        with self._news:
+            while not (
+                self.proven(credential) or self.refusals(credential) or self.stopped(credential)
+                or finished()
+            ):
+                self._news.wait(poll)
 
     def refused(self, credential: str, device: str, where: str = "") -> None:
         with self._lock:
@@ -371,6 +392,7 @@ class LoginGovernor:
                 f"{len(names)} devices in a row ({', '.join(names)}) refused the login of "
                 f"{self.labels(credential)}{where}"
             ))
+        self._tell()
 
     def stop(self, credential: str, why: str) -> str:
         """Stop starting logins with ``credential``; says so once. Returns the reason."""
@@ -383,6 +405,7 @@ class LoginGovernor:
                 return self._stopped[credential]
             self._stopped[credential] = reason
         self.announce(reason)
+        self._tell()
         return reason
 
     def stop_after_canary(self, credential: str, device: str) -> str:

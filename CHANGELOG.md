@@ -83,6 +83,78 @@ the new position explicitly.
   the privilege level reached and any setup command refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
   additive: archives and manifests written by earlier releases read as before.
 
+### Robustness: a run survives fragile devices and spares the account
+Old equipment has few VTY lines, slow CPUs and AAA that locks an account
+after a few refusals. All of the below is switched on by the command line
+through one new engine parameter, `resilience=`
+(`netstate.resilience.Resilience`); with the engine's defaults a run does
+what it did, for the product that imports `netstate`.
+
+- **A wrong password is not sent to every device.** One device is logged in
+  to alone before the others, per credential; if it refuses the credential,
+  no other device is touched with it. The others start as soon as that
+  login is accepted, not when that device's collection ends. During the run, logins with a
+  credential stop after **two devices in a row** refuse it, anywhere in the
+  run; a login that works starts the count again, and each credential is
+  counted on its own (two sets that name the same account are one). Logins
+  with one credential start one at a time until the verdict of the one
+  before is in, so the count is exact. One line says why and that no
+  further login was attempted (`logins_stopped` in the manifest, `Stopped:`
+  on the terminal). A device not logged in to for this is `not-attempted`
+  (`failure_kind`), and `finalize` leaves its block alone. `init --check`
+  counts with the same code.
+- **A transient connect failure is tried again, a refused login never.** Up
+  to two further attempts (`--connect-retries`), after the rest of the wave
+  and after a wait that grows (about 10 s, then 30 s, with jitter): TCP
+  refused (every VTY line in use), closed or reset before a prompt,
+  `kex_exchange_identification` (sshd's MaxStartups), and, once only, a
+  login that timed out. Never after a username or password was asked for,
+  a refused or changed host key, a missing algorithm or the wrong `os:`.
+  The manifest records `connect_attempts` and `earlier_errors` for a device
+  that needed more than one.
+- **Logins are paced**: at least `--login-interval` seconds (default 1)
+  between two login starts across all workers, and at most
+  `--jump-host-sessions` (default 3) sessions open through one jump host.
+  Logins through a jump host are still taken one at a time, but one that
+  has not finished after 20 seconds no longer holds the next one back: one
+  dead address behind a jump host used to stop every other device behind it
+  for the whole connect timeout.
+- **A dead address fails in seconds.** Before a login is spawned for a
+  directly reached device, its port is asked once over TCP (2.5 s), and
+  TCP/23 where telnet could be the way in. Nothing listening is reported as
+  `no answer on TCP/22 or TCP/23`, `failure_kind: no-answer`, and no login
+  is started. A port that refuses is a device that is there, and is asked
+  again later. Behind a jump host nothing can be asked from here.
+- **Heavy commands have their own timeout.** `timeouts:` in the allowlist
+  names seconds per command for the configuration, the full interface
+  tables, the MAC table, link-state databases, the multicast routing table
+  and BGP tables; the longer of it and `--command-timeout` is used.
+  unicon's timeout is for the whole answer, not for silence (checked
+  against unicon 26.10's mock device), so a long table still arriving over
+  a slow line was cut at 120 s.
+- **A session whose command timed out is recovered in place first**: the
+  break key, a wait for the answer to end, one empty line, the prompt. Only
+  where that fails is a fresh login made. A device gets at most three fresh
+  logins in a run; once they are used, the optional feature groups not yet
+  sent are marked not sent with that reason and the base commands go on.
+  After a device's first timeout its remaining commands get twice their
+  timeout. Per-VRF tables are sent with the same handling.
+- **The configuration is collected right after `show version`**, not last:
+  a session lost on a heavy table no longer takes it along.
+- **A session that dropped is reopened by the engine**, through the login
+  gate and counted toward the three. Before, unicon logged in again by
+  itself when asked to execute on a closed connection: unpaced, uncounted.
+  `relogins` in the manifest says how many fresh logins a device needed.
+- **A failed connect leaves nothing open**: the connection is destroyed on
+  the failure path.
+- **A rejected command is not a failure.** `% Ambiguous command`,
+  `% Unrecognized command`, NX-OS `% Syntax error while parsing` and a Junos
+  answer that is only `syntax error` or `unknown command` are `unsupported`.
+  A timeout is classified as one before its buffer is read for those words.
+- **`collect.log` records INFO and DEBUG without `-v`**: which way in each
+  device needed, how many logins, what was tried again, what timed out.
+  What the terminal prints is unchanged.
+
 ### Added: the testbed is written for you
 - **`disconet-collector init`** writes a pyATS testbed from management
   subnets (`--subnet`, repeatable) and/or a file of addresses

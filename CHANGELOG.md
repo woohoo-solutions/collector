@@ -83,6 +83,45 @@ the new position explicitly.
   the privilege level reached and any setup command refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
   additive: archives and manifests written by earlier releases read as before.
 
+### Added: the testbed is written for you
+- **`disconet-collector init`** writes a pyATS testbed from management
+  subnets (`--subnet`, repeatable) and/or a file of addresses
+  (`--addresses`: text, CSV or `.xlsx`; optional name, `os` and protocol
+  columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
+  silent, and written as `protocol: ssh` or `protocol: telnet` with the port
+  that answered; an address from a file is probed like a swept one, and
+  written, marked, even when it is silent. A line of the file that names no
+  usable device (a hostname, an address or prefix out of range, IPv6) is
+  printed with its line number and makes the exit status 1. `os` comes from the SSH banner
+  where it names one, otherwise `--default-os`, marked as a guess. The code
+  is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
+  three changes: **no limit** on the size or number of ranges (the count is
+  printed, then probed), what did not answer is reported as **refused,
+  timed out or no route**, and a jump host that cannot run the sweep
+  (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
+  becoming a sweep from this machine. The jump host's own address is never
+  swept or written as a device, also when it is given by name. IPv4 only, and said where IPv6 is
+  given.
+- **`init --check`** logs in to each device once, in turn, sends nothing,
+  and writes the `os` the prompt proved. It stops after **two password
+  refusals in a row** for one credential and says so in one line, so a
+  wrong password does not lock the account out.
+- **`disconet-collector finalize`** reads the last collect run and writes
+  back what it proved: hostname, platform, corrected `os`, the protocol and
+  `ssh_options` the login needed, `double_enable` where the run used
+  `--double-enable`; a device not reached is commented out with the reason.
+  Without `--snapshot` it reads the newest run of the whole testbed and
+  every run after it, and prints each. The previous file is kept as
+  `<testbed>.bak`, and a backup already there is never overwritten (`.bak.1`,
+  `.bak.2`, ...; `init --force` the same). Also a function,
+  `netstate.testbedgen.finalize_run`.
+- `netstate.credentials`: at a terminal, asks (passwords without echo) for
+  the `DISCONET_*` variables a testbed refers to and the environment lacks,
+  holds them in the process and writes them nowhere. Used by `init`; not
+  yet by `collect`.
+- With `--subnet` or `--addresses` given, `init` asks nothing. Without a
+  terminal, a missing input is one line naming the flag, exit 2.
+
 ## 0.4.5
 
 ### Security

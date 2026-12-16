@@ -167,6 +167,16 @@ COMMAND_SECRET = re.compile(
 # reads there as an SNMPv3 `sha1 <key>`: everything after the first `sha1`
 # went. Each option is read on its own, where no such pair forms.
 SSH_OPTION_START = re.compile(r"(\s+)(?=-o\s*[A-Za-z])")
+# An ssh option a run adds by itself where the client and a device share no
+# algorithm: one `-o <family>=+<algorithms>` per family (collector's
+# LEGACY_SSH_FAMILIES; the two Pubkey spellings are in the legacy line `init`
+# can write). It names algorithms and nothing else, which is why it is the
+# one part of a device's `ssh_options` a manifest may carry out of the
+# machine: the rest of that line is the testbed's own text.
+RUN_ADDED_SSH_OPTION = re.compile(
+    r"(?<!\S)-o\s*(?:KexAlgorithms|HostKeyAlgorithms|PubkeyAcceptedAlgorithms|PubkeyAcceptedKeyTypes|Ciphers|MACs)"
+    r"=\+[A-Za-z0-9@._,-]+(?!\S)"
+)
 # A literal found under a secret's key is also looked for in every other
 # string of the testbed (a jump host's command line that repeats it). Four
 # characters, as the collector's transcript sweep: shorter matches half a file.
@@ -820,6 +830,12 @@ def redact_testbed(data: Any, warnings: list[str] | None = None) -> tuple[Any, i
     %{...} reference that names nothing in the file. OversizedTestbed for a
     tree too large to walk, RecursionError for one that holds itself.
     """
+    swept, count, _literals = _redact_tree(data, warnings)
+    return swept, count
+
+
+def _redact_tree(data: Any, warnings: list[str] | None = None) -> tuple[Any, int, list[str]]:
+    """redact_testbed, and the literals it replaced: what to look for in the text that travels beside it."""
     state = _Redacting(root=data)
     _find_markup(state, data)
     redacted, count = _redact_node(state, data)
@@ -827,7 +843,88 @@ def redact_testbed(data: Any, warnings: list[str] | None = None) -> tuple[Any, i
     swept, more = _sweep(redacted, unique, frozenset(unique)) if unique else (redacted, 0)
     if warnings is not None:
         warnings.extend(state.warnings)
-    return swept, count + more
+    return swept, count + more, unique
+
+
+def run_added_ssh_options(entry: dict[str, Any]) -> str | None:
+    """The ssh options a run added for one device by itself, from its manifest entry; None where it added none.
+
+    From 0.5.0 the entry's access record holds them apart
+    (`access.ssh_options_added`). An earlier manifest has only `ssh_options`,
+    the whole line the login ran with, the testbed's own text in front; of
+    that, only what has the shape of an option a run adds is kept.
+    """
+    access = entry.get("access")
+    if isinstance(access, dict) and "ssh_options_added" in access:
+        recorded = access.get("ssh_options_added")
+    else:
+        recorded = entry.get("ssh_options")
+    if not isinstance(recorded, str):
+        return None
+    return " ".join(match.group(0) for match in RUN_ADDED_SSH_OPTION.finditer(recorded)) or None
+
+
+def manifest_to_send(manifest: dict[str, Any], literals: list[str] | None = None) -> tuple[dict[str, Any], bool]:
+    """The collection manifest as it may leave the machine, and whether that differs from the one on disk.
+
+    A run records two things for `finalize` that are the testbed's own text
+    and not the run's finding. A device's `ssh_options` is the whole option
+    line its login ran with: what the testbed wrote (a ProxyCommand with a
+    bastion's address and login, a key's path, a password on an sshpass
+    command line) and then what the run added. A crawl's visits hold the
+    `proxy` each switch was reached through, a hop's literal `command:`
+    included. The manifest on disk keeps both, beside the testbed they came
+    from. What is sent holds, for `ssh_options`, only the options the run
+    added, and each hop command as the exported testbed holds it: with the
+    password of a command line replaced, and every credential the testbed's
+    redaction replaced (``literals``) replaced here too.
+
+    The manifest given is not changed; where nothing has to be, it is
+    returned as it is.
+    """
+    devices = manifest.get("devices")
+    changed = False
+    sent = dict(manifest)
+    if isinstance(devices, dict):
+        kept: dict[Any, Any] = {}
+        for name, entry in devices.items():
+            if isinstance(entry, dict) and "ssh_options" in entry:
+                added = run_added_ssh_options(entry)
+                if added != entry["ssh_options"]:
+                    entry = {key: value for key, value in entry.items() if key != "ssh_options" or added}
+                    if added:
+                        entry["ssh_options"] = added
+                    changed = True
+            kept[name] = entry
+        sent["devices"] = kept
+    crawl = manifest.get("crawl")
+    visited = crawl.get("visited") if isinstance(crawl, dict) else None
+    if isinstance(visited, list):
+        literals = list(literals or [])
+        visits = []
+        for visit in visited:
+            if isinstance(visit, dict) and visit.get("proxy"):
+                state = _Redacting(root=visit["proxy"])
+                proxy, _count = _redact_node(state, visit["proxy"])
+                found = sorted({*literals, *(text for text in state.literals if len(text) >= SWEEP_MINIMUM)},
+                               key=len, reverse=True)
+                if found:
+                    proxy, _count = _sweep(proxy, found, frozenset(found))
+                if proxy != visit["proxy"]:
+                    visit = {**visit, "proxy": proxy}
+                    changed = True
+            visits.append(visit)
+        sent["crawl"] = {**crawl, "visited": visits}
+    return (sent, True) if changed else (manifest, False)
+
+
+def manifest_bytes_to_send(data: bytes, manifest: dict[str, Any], literals: list[str] | None = None) -> bytes:
+    """manifest.json as an archive carries it: the file's own bytes wherever nothing in it has to stay behind."""
+    sent, changed = manifest_to_send(manifest, literals)
+    if not changed:
+        return data
+    # As the collector writes one (collector._write_json).
+    return (json.dumps(sent, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def testbed_text(data: Any, snapshot_id: str) -> str:
@@ -1324,7 +1421,7 @@ def export_snapshot(
     testbed_data, warnings = _load_testbed(testbed_path)
     warnings += _testbed_mismatch(manifest, testbed_data, testbed_path)
     try:
-        redacted, redacted_values = redact_testbed(testbed_data, warnings)
+        redacted, redacted_values, literals = _redact_tree(testbed_data, warnings)
     except RecursionError as exc:
         raise ExportRefused(f"the testbed {testbed_path} refers to itself and cannot be written out") from exc
     except OversizedTestbed as exc:
@@ -1342,7 +1439,9 @@ def export_snapshot(
 
     top = PurePosixPath(snapshot_id)
     members = [
-        _bytes_member(str(top / MANIFEST_NAME), manifest_bytes),
+        # Not always the file's own bytes: what the run recorded of the
+        # testbed's own ssh options and proxy commands stays on this machine.
+        _bytes_member(str(top / MANIFEST_NAME), manifest_bytes_to_send(manifest_bytes, manifest, literals)),
         _bytes_member(str(top / TESTBED_NAME), testbed_bytes),
     ]
     try:

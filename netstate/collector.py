@@ -6226,7 +6226,9 @@ def _run_device(
                     break
                 continue
             outcome.ssh_options = hostkeys.without_policy(connection["ssh_options"], known_hosts)
-            log.info("%s: logged in with %s", device.name, outcome.ssh_options)
+            # What the run added, not the whole line: the testbed's own
+            # options are not this log's to repeat.
+            log.info("%s: logged in with %s", device.name, " ".join(added))
             return None, transcript, connect_log
         if added and legacy_ssh_fix(transcript, None) is None:
             # Past the negotiation: whatever the device said next, it said to

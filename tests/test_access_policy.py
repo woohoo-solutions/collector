@@ -1852,5 +1852,197 @@ class NothingOfTheTestbedsSshOptionsReachesAnExport(unittest.TestCase):
             self.assertTrue(report.ok, report.problems)
 
 
+class TheTestbedsOwnOptionsStayOnTheMachine(LadderTestCase):
+    """What a run records of the testbed's own text for `finalize` is in no archive.
+
+    A device's `ssh_options` in manifest.json is the whole option line its
+    login ran with: the testbed's own options first (a ProxyCommand with a
+    bastion's address and login, a key's path, a password on an sshpass
+    command line), then what the run added. `finalize` writes that line back
+    into the device's block, so the file on disk keeps it. An export and a
+    support bundle carry only what the run added.
+    """
+
+    SECRET = "bastion-secret-9"
+    WRITTEN = (f"-o ProxyCommand='sshpass -p {SECRET} ssh -W %h:%p ops@bastion.example.net' "
+               f"-i /home/ops/.ssh/id_estate")
+    PRIVATE = (SECRET, "bastion.example.net", "id_estate", "ProxyCommand", "sshpass")
+
+    def entry_of_a_login_that_needed_both(self) -> dict:
+        pins = self.root / "known_hosts"
+        device = self.device(KEX_REFUSED, "pe-1#\n", errors=[CONNECT_FAILED, None], connection={
+            "protocol": "ssh", "ip": ADDRESS, "ssh_options": f"{hostkeys.policy_options(pins)} {self.WRITTEN}",
+        })
+        return self.collect(device, known_hosts=pins).as_dict()
+
+    def estate(self, **entry) -> tuple[Path, Path, str]:
+        import json
+
+        from tests.test_collector_export import build_estate
+
+        estate, snapshot = build_estate(self.root)
+        path = snapshot / "manifest.json"
+        manifest = json.loads(path.read_text())
+        first = sorted(manifest["devices"])[0]
+        manifest["devices"][first].update(entry)
+        path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        return estate, snapshot, first
+
+    def exported(self, estate: Path, snapshot: Path) -> tuple[dict[str, bytes], Path]:
+        from tests.test_collector_export import EXPORTED_AT, contents
+
+        result = export.export_snapshot(
+            snapshot, testbed=estate / "testbed.yaml", output=self.root / "x.export.tar.gz", exported_at=EXPORTED_AT,
+        )
+        return contents(result.path), result.path
+
+    def test_the_run_s_own_record_holds_the_whole_line_and_the_archive_only_what_the_run_added(self):
+        import json
+
+        entry = self.entry_of_a_login_that_needed_both()
+        # What finalize writes back: the testbed's options and the run's, in that order.
+        self.assertEqual(entry["ssh_options"], f"{self.WRITTEN} {KEX_OPTION}")
+        self.assertEqual(entry["access"]["ssh_options_added"], KEX_OPTION)
+        estate, snapshot, name = self.estate(ssh_options=entry["ssh_options"], access=entry["access"])
+        on_disk = (snapshot / "manifest.json").read_bytes()
+        members, archive = self.exported(estate, snapshot)
+        for member, data in members.items():
+            for private in self.PRIVATE:
+                self.assertNotIn(private.encode(), data, f"{private} in {member}")
+        sent = json.loads(members[f"{snapshot.name}/manifest.json"])
+        self.assertEqual(sent["devices"][name]["ssh_options"], KEX_OPTION)
+        self.assertEqual(sent["devices"][name]["access"], entry["access"])
+        # Nothing else of the manifest changed on the way out.
+        local = json.loads(on_disk)
+        local["devices"][name]["ssh_options"] = KEX_OPTION
+        self.assertEqual(sent, local)
+        # The file on disk is as the run wrote it, and finalize reads the whole line from it.
+        self.assertEqual((snapshot / "manifest.json").read_bytes(), on_disk)
+        from netstate import testbedgen
+
+        outcomes = testbedgen.learn_outcomes(testbedgen._load_run(snapshot))
+        self.assertEqual(outcomes[name].ssh_options, f"{self.WRITTEN} {KEX_OPTION}")
+        report = export.verify_archive(archive)
+        self.assertTrue(report.ok, report.problems)
+
+    def test_a_manifest_written_before_the_access_record_is_held_to_the_same(self):
+        import json
+
+        for recorded, sent_as in (
+            (f"{self.WRITTEN} {KEX_OPTION} -o HostKeyAlgorithms=+ssh-rsa", f"{KEX_OPTION} -o HostKeyAlgorithms=+ssh-rsa"),
+            (self.WRITTEN, None),
+            (f"-oCiphers=+aes128-cbc -o MACs=+hmac-sha1 -l {self.SECRET} -o SendEnv=+{self.SECRET}",
+             "-oCiphers=+aes128-cbc -o MACs=+hmac-sha1"),
+            # Not an addition to the client's defaults: not what a run writes.
+            (f"-o KexAlgorithms=diffie-hellman-group1-sha1 -o Ciphers=+aes128-cbc;{self.SECRET}", None),
+        ):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as folder:
+                self.root = Path(folder)
+                estate, snapshot, name = self.estate(ssh_options=recorded)
+                members, archive = self.exported(estate, snapshot)
+                device = json.loads(members[f"{snapshot.name}/manifest.json"])["devices"][name]
+                self.assertEqual(device.get("ssh_options"), sent_as)
+                self.assertEqual("ssh_options" in device, sent_as is not None)
+                for member, data in members.items():
+                    self.assertNotIn(self.SECRET.encode(), data, member)
+                self.assertTrue(export.verify_archive(archive).ok)
+
+    def test_a_device_that_was_never_logged_in_to_has_no_access_record_and_is_held_to_the_same(self):
+        import json
+
+        estate, snapshot, name = self.estate(ssh_options=f"{self.WRITTEN} {KEX_OPTION}", connected=False,
+                                             error="the device refused the username or password", commands=[])
+        members, _archive = self.exported(estate, snapshot)
+        self.assertEqual(json.loads(members[f"{snapshot.name}/manifest.json"])["devices"][name]["ssh_options"],
+                         KEX_OPTION)
+        for member, data in members.items():
+            self.assertNotIn(self.SECRET.encode(), data, member)
+
+    def test_a_manifest_with_nothing_to_keep_back_is_packed_byte_for_byte(self):
+        for entry in ({}, {"ssh_options": KEX_OPTION},
+                      {"ssh_options": KEX_OPTION, "access": {"ssh_options_added": KEX_OPTION}}):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as folder:
+                self.root = Path(folder)
+                estate, snapshot, _name = self.estate(**entry)
+                # Not the collector's own layout: an older writer's bytes are kept as they are.
+                path = snapshot / "manifest.json"
+                import json
+
+                path.write_text(json.dumps(json.loads(path.read_text())), encoding="utf-8")
+                members, _archive = self.exported(estate, snapshot)
+                self.assertEqual(members[f"{snapshot.name}/manifest.json"], path.read_bytes())
+
+    def test_a_crawled_switch_s_proxy_command_is_sent_as_the_exported_testbed_holds_one(self):
+        import json
+
+        estate, snapshot, _name = self.estate()
+        testbed = estate / "testbed.yaml"
+        testbed.write_text(
+            testbed.read_text(encoding="utf-8").replace(
+                "testbed:\n", "testbed:\n  custom:\n    bastion_password: hunter2-of-the-testbed\n", 1),
+            encoding="utf-8")
+        path = snapshot / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["crawl"] = {"enabled": True, "fence": ["192.0.2.0/24"], "depth": 2, "limit": 50, "refused": [],
+                             "visited": [
+            {"name": "dev_192_0_2_90", "address": "192.0.2.90", "os": "ios", "via": "pe-1", "depth": 1,
+             "connected": True, "custom": {}, "proxy": [
+                 {"device": "jump", "command": f" sshpass -p {self.SECRET} ssh -l ops 192.0.2.90"}]},
+            {"name": "dev_192_0_2_91", "address": "192.0.2.91", "os": "ios", "via": "pe-1", "depth": 1,
+             "connected": True, "custom": {}, "proxy": [
+                 {"device": "jump", "command": " ssh -l ops 192.0.2.91 # hunter2-of-the-testbed"}]},
+            {"name": "dev_192_0_2_92", "address": "192.0.2.92", "os": "ios", "via": "pe-1", "depth": 1,
+             "connected": True, "custom": {}, "proxy": "jump"},
+        ]}
+        path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        members, archive = self.exported(estate, snapshot)
+        for member, data in members.items():
+            self.assertNotIn(self.SECRET.encode(), data, member)
+            self.assertNotIn(b"hunter2-of-the-testbed", data, member)
+        visited = json.loads(members[f"{snapshot.name}/manifest.json"])["crawl"]["visited"]
+        self.assertEqual(visited[0]["proxy"][0]["command"],
+                         f" sshpass -p {export.REDACTION_MARKER} ssh -l ops 192.0.2.90")
+        self.assertEqual(visited[1]["proxy"][0]["command"], f" ssh -l ops 192.0.2.91 # {export.REDACTION_MARKER}")
+        self.assertEqual(visited[2], manifest["crawl"]["visited"][2])
+        self.assertTrue(export.verify_archive(archive).ok)
+        # On disk the record is whole: finalize appends the switch's block from it.
+        self.assertIn(self.SECRET, path.read_text())
+
+    def test_a_support_bundle_holds_no_more_of_it_than_an_export_does(self):
+        import json
+        import tarfile
+
+        from netstate import bundle
+
+        entry = self.entry_of_a_login_that_needed_both()
+        _estate, snapshot, name = self.estate(ssh_options=entry["ssh_options"], access=entry["access"])
+        (snapshot / "collect.log").write_text("the run's log\n", encoding="utf-8")
+        packed = bundle.build_bundle(snapshot, output=self.root / "x.support.tar.gz", error_logs=self.root)
+        with tarfile.open(packed.path) as archive:
+            members = {info.name: archive.extractfile(info).read() for info in archive if info.isfile()}
+        for member, data in members.items():
+            for private in self.PRIVATE:
+                self.assertNotIn(private.encode(), data, f"{private} in {member}")
+        sent = json.loads(members[f"support-{snapshot.name}/manifest.json"])
+        self.assertEqual(sent["devices"][name]["ssh_options"], KEX_OPTION)
+
+    def test_the_summary_s_note_names_what_the_run_added_and_nothing_of_the_testbed_s(self):
+        from netstate import runreport
+
+        entry = self.entry_of_a_login_that_needed_both()
+        note = runreport.device_note(entry)
+        self.assertIn(f"logged in only after adding legacy SSH algorithms ({KEX_OPTION})", note)
+        for private in self.PRIVATE:
+            self.assertNotIn(private, note)
+
+    def test_the_run_s_log_names_what_it_added_and_nothing_of_the_testbed_s(self):
+        with self.assertLogs("netstate.collector", level="INFO") as logged:
+            self.entry_of_a_login_that_needed_both()
+        said = "\n".join(logged.output)
+        self.assertIn(f"logged in with {KEX_OPTION}", said)
+        for private in self.PRIVATE:
+            self.assertNotIn(private, said)
+
+
 if __name__ == "__main__":
     unittest.main()

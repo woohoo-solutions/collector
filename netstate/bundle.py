@@ -159,7 +159,12 @@ def build_bundle(
     top = f"support-{name}"
     texts: list[tuple[str, str]] = [("version.txt", version_text(manifest))]
     if manifest:
-        texts.append(("manifest.json", redact_values(manifest_path.read_text(encoding="utf-8"), secrets)))
+        # As an export carries it: without the testbed's own ssh options and
+        # with a proxy command's password replaced (export.manifest_to_send).
+        from netstate import export
+
+        sendable = export.manifest_bytes_to_send(manifest_path.read_bytes(), manifest).decode("utf-8")
+        texts.append(("manifest.json", redact_values(sendable, secrets)))
         texts.append((runreport.FAILURES_NAME, redact_log(runreport.failures_text(manifest, root), secrets)))
     log_path = root / "collect.log"
     if _inside(root, log_path):

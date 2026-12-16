@@ -336,15 +336,20 @@ HEADER = """\
 # Collector depends on having generated it.
 #
 # CREDENTIALS ARE NOT IN THIS FILE. %ENV{{...}} is resolved by pyATS from the
-# environment of the process that collects: export the variables it names
-# before `disconet-collector collect`. That is deliberate and worth keeping:
-# a testbed with a working password in it is a credential sitting in
-# whatever your laptop syncs to.
+# environment of the process that collects. `disconet-collector collect` asks
+# at the terminal for the ones that are not set and keeps them in memory for
+# that run; for a run without a terminal, export them first. That is
+# deliberate and worth keeping: a testbed with a working password in it is a
+# credential sitting in whatever your laptop syncs to.
 #
 # `os:` selects the command allowlist in netstate/commands.yaml and must be
 # one of: {os_keys}. Where it was guessed rather than known, the line
-# says so — run `disconet-collector finalize` after a collection and every
-# guess is replaced with what the device itself said.
+# says so — `disconet-collector collect` replaces every guess with what the
+# device itself said, after the run, and keeps the file as it was beside it.
+#
+# An annotated example of every other form a device block can take (Telnet,
+# a jump host, a second login, a line password, `enable` twice) is installed
+# with the Collector as netstate/testbed.example.yaml.
 """
 
 TESTBED_BLOCK = """
@@ -361,10 +366,12 @@ testbed:
 CUSTOM_HEAD = "  custom:"
 
 OPT_INS_BLOCK = """\
-    # Asked for when the testbed was set up. Off unless written here (or given
-    # as --allow-legacy-ssh / --allow-telnet on a run): a login the device's
-    # ssh refuses is reported with the flag that would try it, never retried
-    # with weaker algorithms or over telnet on the Collector's own initiative.
+    # Asked for when the testbed was set up (`init --allow-legacy-ssh`,
+    # `init --allow-telnet`). `disconet-collector collect` tries both ways in
+    # by default and records which one each device needed, so these lines
+    # change nothing for it; they matter to a tool that runs the engine with
+    # both off. `false` here switches a way in off for every device, and
+    # --no-legacy-ssh / --no-telnet on a run are final.
 {lines}"""
 
 LEGACY_BLOCK = """\

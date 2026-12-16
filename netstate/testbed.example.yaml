@@ -1,0 +1,161 @@
+# An annotated example testbed for the Collector.
+#
+# It shows every form a device block can take that the Collector treats in a
+# way of its own. Nothing here is required reading for a first run:
+# `disconet-collector init` writes a working testbed from your management
+# subnets, and `collect` corrects it afterwards. Copy from this file when a
+# device needs something `init` could not know.
+#
+# This is an ordinary pyATS testbed. Three top-level keys exist: `testbed:`,
+# `devices:` and `topology:` (not used here). Everything else, `credentials:`
+# and `custom:` among it, goes inside `testbed:` or inside a device.
+#
+# NO PASSWORD IS WRITTEN IN THIS FILE, and none should be in yours.
+# "%ENV{NAME}" is read from the environment when the run starts. A variable
+# whose name begins with DISCONET_ and is not set is asked for at the
+# terminal by `collect` (passwords without echo), kept in memory for that run
+# and written nowhere. For a run without a terminal, export them first.
+
+testbed:
+  name: example
+
+  # The login every device uses unless its own block says otherwise.
+  credentials:
+    default:
+      username: "%ENV{DISCONET_USERNAME}"
+      password: "%ENV{DISCONET_PASSWORD}"
+    # Optional. Without an enable password, a device that asks for one is
+    # collected in user EXEC, and the summary counts what that left out.
+    enable:
+      password: "%ENV{DISCONET_ENABLE_PASSWORD}"
+
+  # `custom:` here applies to every device; the same key under a device's own
+  # `custom:` decides for that device. These are all the keys the Collector
+  # reads; anything else under `custom:` is ignored.
+  custom:
+    # A device that shows a '#' prompt after login and is still not
+    # privileged: `enable` is sent a second time. Set it here only if every
+    # device needs it; one device sets it in its own block (sw-dist-1 below).
+    double_enable: false
+    # The two ways in below are tried by default. `false` here switches one
+    # off for every device of this testbed, `false` on a device for that
+    # device, and `true` on a device switches it back on for it. The flags
+    # --no-legacy-ssh and --no-telnet on `collect` are final for the run and
+    # win over this file.
+    allow_legacy_ssh: true
+    allow_telnet: true
+
+devices:
+
+  # 1. A device reached directly over SSH. This is the whole block: `os` is
+  #    one of ios, iosxe, iosxr, nxos, junos, asa and selects which show
+  #    commands are sent. A device with any other `os` is skipped.
+  r-edge-1:
+    os: ios
+    type: router
+    connections:
+      cli:
+        protocol: ssh
+        ip: 192.0.2.11
+        # port: 2222          # only where SSH does not listen on 22
+
+  # 2. A device that offers only Telnet. The login crosses the network in
+  #    clear; the manifest records that this device was reached over Telnet.
+  #    Written as ssh instead, the Collector would try SSH first and come to
+  #    Telnet by itself when TCP/22 is closed and TCP/23 answers.
+  sw-access-1:
+    os: ios
+    type: switch
+    connections:
+      cli:
+        protocol: telnet
+        ip: 192.0.2.12
+        port: 23
+
+  # 3. A VTY with a line password and no username (`password` and `login`
+  #    under `line vty`, no AAA): the device asks "Password:" and nothing
+  #    else. The credential has a password and NO `username:` line. Such a
+  #    login exists on Telnet only.
+  sw-access-2:
+    os: ios
+    type: switch
+    credentials:
+      default:
+        password: "%ENV{DISCONET_LINE_PASSWORD}"
+      enable:
+        password: "%ENV{DISCONET_ENABLE_PASSWORD}"
+    connections:
+      cli:
+        protocol: telnet
+        ip: 192.0.2.13
+        port: 23
+
+  # 4. A device that needs `enable` twice, and logs in with a second set of
+  #    credentials. Any DISCONET_ name works; a number at the end keeps the
+  #    sets apart. Each set is checked on one device before the others that
+  #    use it are touched, and logins with a set stop after two devices in a
+  #    row refuse it.
+  sw-dist-1:
+    os: ios
+    type: switch
+    credentials:
+      default:
+        username: "%ENV{DISCONET_USERNAME_2}"
+        password: "%ENV{DISCONET_PASSWORD_2}"
+      enable:
+        password: "%ENV{DISCONET_ENABLE_PASSWORD_2}"
+    custom:
+      double_enable: true
+    connections:
+      cli:
+        protocol: ssh
+        ip: 192.0.2.14
+
+  # 5. A Linux jump host. It is how devices are reached, not a device that is
+  #    collected: nothing is sent to it but the login and the ssh or telnet
+  #    command to the device behind it. It needs an `ssh` client of its own
+  #    (and `telnet`, for a Telnet device behind it).
+  jump-host:
+    os: linux
+    type: linux
+    credentials:
+      default:
+        username: "%ENV{DISCONET_JUMP_USERNAME}"
+        password: "%ENV{DISCONET_JUMP_PASSWORD}"
+    custom:
+      # Optional: a question this jump host asks before it gives a shell (a
+      # banner to acknowledge, a menu). `pattern` is a regular expression for
+      # what it prints, `response` what is typed back. A response that holds
+      # a configuration verb is refused before anything is contacted.
+      login_prompts:
+        - pattern: "Press ENTER to continue"
+          response: ""
+    connections:
+      cli:
+        protocol: ssh
+        ip: 192.0.2.5
+
+  # 6. A device behind that jump host: `proxy:` names the jump host's block.
+  #    The device's host key is checked by the jump host's own ssh client and
+  #    its known_hosts, not by this machine's. The Collector's own ssh client
+  #    (for a host key or key exchange OpenSSH refuses) cannot run behind a
+  #    jump host; Telnet to the device from the jump host can.
+  sw-core-1:
+    os: iosxe
+    type: switch
+    connections:
+      cli:
+        protocol: ssh
+        ip: 192.0.2.21
+        proxy: jump-host
+
+  # 7. A device whose name is a number. YAML reads `2960:` as a number and a
+  #    device's name must be text, so it is written in quotes. `init` and
+  #    `finalize` do this themselves; a hand-written file must.
+  "2960":
+    os: ios
+    type: switch
+    connections:
+      cli:
+        protocol: ssh
+        ip: 192.0.2.15

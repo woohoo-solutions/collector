@@ -61,6 +61,8 @@ STATUSES = ("parsed", "empty", "unparsed", "raw", "failed")
 PYATS_MODULES = {"pyats", "genie", "unicon"}
 PROGRAM = "disconet-collector"
 DEFAULT_TESTBED = "testbed.yaml"
+# The annotated example testbed, installed beside this module (package data).
+EXAMPLE_TESTBED = Path(__file__).with_name("testbed.example.yaml")
 
 EXIT_COMPLETE = 0
 EXIT_PARTIAL = 1
@@ -417,6 +419,10 @@ def _add_testbed_commands(sub: Any) -> None:
             "even when silent. No range is too large; the number of addresses is printed first. "
             "IPv4 only. Given --subnet or --addresses, nothing is asked."
         ),
+        epilog=(
+            "An annotated example of every form a device block can take (telnet, a jump host, a "
+            f"second login, a line password, enable twice) is installed with the Collector: {EXAMPLE_TESTBED}"
+        ),
     )
     init.add_argument("--subnet", action="append", type=_cidr, metavar="CIDR",
                       help="management subnet to sweep (repeatable, or comma-separated)")
@@ -447,9 +453,12 @@ def _add_testbed_commands(sub: Any) -> None:
     init.add_argument("--default-os", choices=list(platform_keys()), default=DEFAULT_OS,
                       help=f"os written where the banner names none, marked as a guess (default: {DEFAULT_OS})")
     init.add_argument("--allow-legacy-ssh", action="store_true",
-                      help="write allow_legacy_ssh into the testbed, as `collect --allow-legacy-ssh` on every run")
+                      help="write allow_legacy_ssh: true into the testbed. `collect` tries legacy ssh "
+                           "algorithms by default either way; the line matters to a tool that runs the "
+                           "engine with them off")
     init.add_argument("--allow-telnet", action="store_true",
-                      help="write allow_telnet into the testbed, as `collect --allow-telnet` on every run")
+                      help="write allow_telnet: true into the testbed. `collect` tries telnet last by "
+                           "default either way; the line matters to a tool that runs the engine with it off")
     init.add_argument("--check", action="store_true",
                       help="then log in to each device once, in turn, to prove the credentials and the os. "
                            "Stops after 2 password refusals in a row, so the account is not locked out")

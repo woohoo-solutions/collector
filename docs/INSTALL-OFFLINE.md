@@ -5,25 +5,59 @@ machine that cannot reach the internet: a jump host or an engineer's
 workstation inside a management network. Nothing here needs a network
 connection, a compiler or root.
 
-The Collector is a command (`disconet-collector`) that logs in to routers,
-switches and firewalls, sends read-only `show` commands from one allowlist,
-stores what they answer with secrets replaced, and packs a collection into one
-archive. It connects to your devices and to nothing else, so everything it
-does works on a host without internet access. `README.md` in the bundle is
-the operator's guide: the read-only rules, what redaction replaces and what
-it cannot, and the quick start.
+## Requirements
+
+Check these first. The install fails, or the first collection does, when one
+is missing.
+
+| Needed | Check | Notes |
+|---|---|---|
+| Linux on x86_64 with glibc 2.28 or newer | `uname -m`, `ldd --version` | RHEL, Rocky and Alma 8 or newer, Debian 10 or newer, Ubuntu 20.04 or newer. Linux only for now: Windows, macOS, ARM and musl-based Linux such as Alpine are not covered by this bundle |
+| Python 3.11 or 3.12, with its `venv` module and pip | `python3.12 -m venv --help`, `python3.12 -m pip --version` | On Debian and Ubuntu the `python3.11-venv` or `python3.12-venv` package. Other Python versions are refused by pip |
+| `tar`, `sha256sum`, GnuPG's `gpg` and `gpgv` | | to unpack and verify the bundle |
+| Disk | | about 165 MB for the unpacked bundle (150 MB more for the archive while it is being unpacked) and about 0.7 GB per installed environment |
+| To collect: the OpenSSH client, `ssh` and `ssh-keyscan` | `command -v ssh ssh-keyscan` | the `openssh-client` package (Debian, Ubuntu) or `openssh-clients` (RHEL family). Not in the bundle |
+| To collect from Telnet devices: `telnet` | `command -v telnet` | the `telnet` or `inetutils-telnet` package. Not in the bundle |
+
+The three client programs are needed only by `collect` and `init`; `export`,
+`verify`, `finalize` and `support-bundle` need none of them. `collect` says
+at its start which one is missing, and goes on with what is there:
+
+- **no `ssh`**: devices are logged into through the Collector's own SSH
+  client or over Telnet, and no device behind a jump host can be reached;
+- **no `ssh-keyscan`**: host keys are read by the Collector's own SSH client
+  instead;
+- **no `telnet`**: a device that offers only Telnet cannot be logged into
+  from this machine, unless it is reached through a jump host that has
+  `telnet`.
+
+A jump host, if you use one, needs its own `ssh` (and `telnet` for Telnet
+devices behind it), and `bash` and `timeout` for `init --jump-host`.
+
+Nothing else: the compiled parts (pyATS, Genie and unicon, `cryptography`,
+`lxml` and others) are prebuilt and need only glibc.
+
+## What the Collector is
+
+A command (`disconet-collector`) that logs in to routers, switches and
+firewalls, sends read-only `show` commands from one allowlist, stores what
+they answer with secrets replaced, and packs a collection into one archive.
+It connects to your devices and to nothing else, so everything it does works
+on a host without internet access. `README.md` in the bundle is the
+operator's guide.
 
 The installation also provides `disconet-ssh`, the Collector's own SSH client
-for devices whose RSA host key is too short for OpenSSH. The Collector starts
-it where it is needed; you do not run it yourself.
+for devices the system's OpenSSH refuses outright (an RSA host key under 1024
+bits, for example). The Collector starts it where it is needed; you do not
+run it yourself.
 
 ## What you received
 
-One archive, its signature and its checksum, for example for version 0.4.5:
+One archive, its signature and its checksum, for example for version 0.5.0:
 
-    disconet_collector-0.4.5-offline-linux-x86_64.tar.gz
-    disconet_collector-0.4.5-offline-linux-x86_64.tar.gz.asc
-    disconet_collector-0.4.5-offline-linux-x86_64.tar.gz.sha256
+    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
+    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.asc
+    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.sha256
 
 The archive unpacks to one directory:
 
@@ -35,30 +69,11 @@ The archive unpacks to one directory:
 | `sbom-py3.11.cdx.json`, `sbom-py3.12.cdx.json` | software bill of materials (CycloneDX 1.6) of what each install puts on the machine |
 | `pip-audit-py3.11.json`, `pip-audit-py3.12.json` | result of the known-vulnerability check made when the bundle was built |
 | `THIRD-PARTY-NOTICES.txt` | licence, source location and licence text of every third-party package in `wheels/` |
+| `README.md` | the operator's guide |
+| `testbed.example.yaml` | an annotated example testbed, the one the guide refers to (also installed inside the package) |
 | `SECURITY-POSTURE.md` | what the software connects to, reads and writes; for your security review |
 | `INSTALL-OFFLINE.md`, `SECURITY.md`, `CHANGELOG.md`, `BUILD-INFO.txt` | this document, how to report a vulnerability, what changed, and which commit and tools built the bundle |
 | `LICENSE`, `NOTICE` | the Collector's own licence (Apache-2.0) and its notice |
-| `README.md` | the operator's guide |
-
-## Requirements
-
-- Linux on x86_64 with glibc 2.28 or newer (RHEL, Rocky and Alma 8 or newer,
-  Debian 10 or newer, Ubuntu 20.04 or newer). Check with `ldd --version`.
-- Python 3.11 or 3.12 with its `venv` module and pip (on Debian and Ubuntu:
-  the `python3.11-venv` or `python3.12-venv` package). Check with
-  `python3.12 -m venv --help` and `python3.12 -m pip --version`.
-- `tar`, `sha256sum` and GnuPG's `gpg` and `gpgv` to unpack and verify.
-- About 165 MB of disk for the unpacked bundle (150 MB more for the archive
-  while it is being unpacked) and about 0.7 GB per installed environment.
-- To collect: the system's OpenSSH client (`ssh` and `ssh-keyscan`) on the
-  `PATH`, and `telnet` only if a device is reached over Telnet. The Collector
-  starts them to reach the devices; they are not in the bundle. `export` and
-  `verify` need neither.
-
-Nothing else: the compiled parts (pyATS, Genie and unicon, `cryptography`,
-`lxml` and others) are prebuilt and need only glibc. Other platforms
-(Windows, macOS, ARM, musl-based Linux such as Alpine) are not covered by
-this bundle.
 
 ## Verify
 
@@ -87,10 +102,10 @@ and a substituted bundle would bring its own copies.
 2. **Check the archive's signature against that keyring and unpack it:**
 
        gpgv --keyring ./woohoo-release.gpg \
-            disconet_collector-0.4.5-offline-linux-x86_64.tar.gz.asc \
-            disconet_collector-0.4.5-offline-linux-x86_64.tar.gz
-       tar -xzf disconet_collector-0.4.5-offline-linux-x86_64.tar.gz
-       cd disconet_collector-0.4.5-offline-linux-x86_64
+            disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.asc \
+            disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
+       tar -xzf disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
+       cd disconet_collector-0.5.0-offline-linux-x86_64
 
    `gpgv` must say `Good signature` and exit with status 0. It checks against
    the one key in `woohoo-release.gpg` and nothing else, so a signature made
@@ -110,13 +125,13 @@ and a substituted bundle would bring its own copies.
    built the bundle from.
 
 If you were given only the `.sha256` file and no signature, `sha256sum
---check disconet_collector-0.4.5-offline-linux-x86_64.tar.gz.sha256` shows
+--check disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.sha256` shows
 that the archive arrived whole, but not who made it. Ask for the signature.
 
 ## Install
 
 Run these commands from inside the unpacked bundle directory, where "Verify"
-step 2 left you (`cd disconet_collector-0.4.5-offline-linux-x86_64`): pip
+step 2 left you (`cd disconet_collector-0.5.0-offline-linux-x86_64`): pip
 reads `wheels/` and the requirements file from the current directory.
 
 Each version goes into a directory of its own, so that an upgrade never
@@ -132,10 +147,10 @@ Nothing after that needs root. Any other directory that account may write
 to works the same way, for example `~/opt/collector`; use that path
 wherever this document says `/opt/collector`.
 
-    python3.12 -m venv /opt/collector/0.4.5
-    /opt/collector/0.4.5/bin/python -m pip install --no-index --find-links wheels \
+    python3.12 -m venv /opt/collector/0.5.0
+    /opt/collector/0.5.0/bin/python -m pip install --no-index --find-links wheels \
         --require-hashes -r requirements-py3.12.txt
-    ln -sfn 0.4.5 /opt/collector/current
+    ln -sfn 0.5.0 /opt/collector/current
 
 On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
@@ -147,7 +162,7 @@ On Python 3.11, use `python3.11` and `requirements-py3.11.txt`.
 
 Check the result:
 
-    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.4.5
+    /opt/collector/current/bin/disconet-collector --version   # disconet-collector 0.5.0
     /opt/collector/current/bin/python -m pip check            # No broken requirements found.
 
 To have `disconet-collector` on your `PATH`, link it (`ln -s
@@ -173,11 +188,14 @@ your testbed and the collected data. Make it a directory only you can enter:
 
     mkdir -m 700 ~/collector && cd ~/collector
 
-Then follow "Quick start" in `README.md`, from "Write a pyATS testbed" on:
-the installation above replaces its `pip install` lines. Keep passwords out
-of the testbed; `%ENV{...}` reads them from the environment. The command
-allowlist is inside the installed package,
-`/opt/collector/current/lib/python3.*/site-packages/netstate/commands.yaml`.
+Then follow "Quick start" in `README.md`: `disconet-collector init` writes
+the testbed from your management subnets, `disconet-collector collect` asks
+for the logins at the terminal and collects. Keep passwords out of the
+testbed. The command allowlist and the example testbed are inside the
+installed package,
+`/opt/collector/current/lib/python3.*/site-packages/netstate/commands.yaml`
+and `testbed.example.yaml` beside it; `disconet-collector init --help` prints
+the example's path.
 
 ## Where the Collector keeps its data
 
@@ -188,11 +206,15 @@ directory the command is run from unless you name others (`--testbed`,
 
 | What | Where | Holds |
 |---|---|---|
-| the testbed, which you write | `testbed.yaml` or the file `--testbed` names | device names, addresses, platforms, user names; a password only if you wrote one there |
-| pinned SSH host keys | `known_hosts` beside the testbed | the host keys your engineer accepted |
-| snapshots | `snapshots/<id>/` (or under `--base-dir`) | raw `show` output with secrets replaced, parsed state, the redacted login transcript, the run's log and manifest |
+| the testbed, which `init` writes or you do | `testbed.yaml` or the file `--testbed` names | device names, addresses, platforms, `%ENV{...}` references; a password only if you wrote one there |
+| backups of the testbed | `testbed.yaml.bak`, then `.bak.1`, `.bak.2` | the testbed as it was before `collect`, `finalize` or `init --force` changed it |
+| a remembered answer to `collect`'s start question | `testbed.settings.yaml` beside the testbed, only if you asked for it | the feature groups and the number of workers |
+| pinned SSH host keys | `known_hosts` beside the testbed | each device's host key, with a comment saying when and how it was accepted |
+| snapshots | `snapshots/<id>/` (or under `--base-dir`) | raw `show` output with secrets replaced, parsed state, the redacted login transcript, the run's log, its manifest and `failures.txt` |
 | the estate database | `disconet.db` in the snapshots directory | every run of every device, configuration text included |
 | exports | `<id>.export.tar.gz` beside the snapshot, or where `--output` says | one snapshot packed to send |
+| support bundles | `<id>.support.tar.gz` beside the snapshot, or where `--output` says | a run's log, manifest and failure messages; no device output |
+| the report of an internal error | `disconet-collector-error-<time>.log` in the working directory | a redacted traceback |
 | export signing key, only if you use `export --sign` | `~/.config/disconet/export_ed25519.pem` (or the file `--key` names), mode 600 | the private key your exports are signed with |
 
 Directories the Collector creates are mode 700 and files 600, whatever your
@@ -206,7 +228,8 @@ cache or configuration file of its own.
 2. Read `CHANGELOG.md` in the new bundle: its "Upgrading" notes say whether
    the new version reads the snapshots and the database the old one wrote,
    and whether anything must be cleaned up by hand.
-3. Install the new version beside the old one and switch to it:
+3. Install the new version beside the old one and switch to it (here, 0.5.0
+   beside an installed 0.4.5):
 
        python3.12 -m venv /opt/collector/0.5.0
        /opt/collector/0.5.0/bin/python -m pip install --no-index --find-links wheels \
@@ -242,9 +265,9 @@ collected them, or expect `verify` to say that the two differ.
 
 ## Rollback
 
-Point `current` back at the previous version:
+Point `current` back at the previous version (here, 0.4.5):
 
-    ln -sfn 0.4.3 /opt/collector/current
+    ln -sfn 0.4.5 /opt/collector/current
     /opt/collector/current/bin/disconet-collector --version
 
 That restores the software. Your data is left as it is. Snapshots are text
@@ -258,7 +281,7 @@ rewritten by rolling back.
 
 Remove the software:
 
-    rm -rf /opt/collector/0.4.5      # one version
+    rm -rf /opt/collector/0.5.0      # one version
     rm -rf /opt/collector            # all versions and the `current` link
 
 and any link to `disconet-collector` you put on your `PATH`. Nothing else was installed: no
@@ -268,10 +291,12 @@ The data stays. It describes your network in detail, configurations included,
 so remove it when the work is finished or when the software goes:
 
     rm -rf ~/collector/snapshots                       # collections, the database, exports beside them
-    rm -f  ~/collector/testbed.yaml ~/collector/known_hosts
+    rm -f  ~/collector/testbed.yaml* ~/collector/testbed.settings.yaml ~/collector/known_hosts
+    rm -f  ~/collector/disconet-collector-error-*.log
     rm -rf ~/.config/disconet                          # the export signing key, if one was made
 
-and any export you wrote elsewhere with `--output`, encrypted or not.
+and any export or support bundle you wrote elsewhere with `--output`,
+encrypted or not.
 
 The unpacked bundle and the archive can be deleted at any time after
 installing; keep the archive if you want to be able to reinstall this exact

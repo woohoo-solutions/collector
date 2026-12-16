@@ -302,14 +302,8 @@ class TheReadmeQuickStart(unittest.TestCase):
         self.assertEqual(sorted(testbed.devices), ["R1", "R2"])
         self.assertEqual({device.os for device in testbed.devices.values()}, {"iosxe", "junos"})
 
-    def test_every_subcommand_and_flag_it_names_exists(self):
-        parser = cli.build_parser()
-        sub = next(action for action in parser._actions if action.dest == "command")
-        for command in re.findall(r"^disconet-collector (\w+)", self.README, re.MULTILINE):
-            self.assertIn(command, sub.choices, command)
-        known = {flag for choice in sub.choices.values() for action in choice._actions for flag in action.option_strings}
-        for flag in set(re.findall(r"`(--[a-z-]+)", self.README)):
-            self.assertIn(flag, known | {"--help"}, flag)
+    # That every subcommand and flag the README names exists is held, for every
+    # document, by tests/test_documents.py.
 
 
 class EveryCommandRunsOwnerOnly(unittest.TestCase):
@@ -323,29 +317,74 @@ class EveryCommandRunsOwnerOnly(unittest.TestCase):
         self.assertEqual(os.umask(0o022), 0o077)
 
 
-class TheShortKeyLoginIsDisclosed(unittest.TestCase):
-    """The short-RSA-key login is automatic (owner's decision, 12 Nov 2026).
+class TheWaysInAreDisclosed(unittest.TestCase):
+    """The README says how devices are reached, in the order the run tries it (0.5.0).
 
-    The README promises read-only rules and opt-ins; this login is the one
-    weaker login on by default, and it also offers legacy algorithms whatever
-    --no-legacy-ssh says. The README must say both, in the words DiscoNet's
-    rule 4 and DN-SEC-001 use, and name only algorithms the client offers.
+    Up to 0.4.5 the README promised opt-ins, with the short-RSA-key login as
+    the one weaker login on by default. From 0.5.0 the Collector uses the
+    access the operator's network has, in a fixed order, and records which
+    way in each device needed. The README must say each rung, what each of
+    the three flags does to it, where the Collector's own client cannot go,
+    and name only algorithms that client offers.
     """
 
     README = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    SECTION = README[README.index("## How devices are reached"):README.index("## Jump host")]
 
-    def test_the_readme_names_it_as_on_by_default_whatever_the_flag_says(self):
-        for words in ("One weaker login that is on by default", "under 1024 bits", "`disconet-ssh`",
+    def test_the_four_rungs_are_named_in_the_order_the_run_tries_them(self):
+        rungs = ("1. **SSH**", "2. **SSH with legacy algorithms**", "3. **The Collector's own SSH client**",
+                 "4. **Telnet**")
+        places = [self.SECTION.index(rung) for rung in rungs]
+        self.assertEqual(places, sorted(places))
+        # The same order the command line prints before every run.
+        # Run with no terminal and no login set, so it stops before anything is contacted.
+        import os
+
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("DISCONET_")}
+        with tempfile.TemporaryDirectory() as folder:
+            ran = subprocess.run(
+                [sys.executable, "-m", "netstate", "collect", "--yes", "--base-dir", folder,
+                 "--testbed", str(ROOT / "netstate" / "testbed.example.yaml")],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                env={**environment, "PYTHONPATH": str(ROOT)}, cwd=folder,
+            )
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertIn("are not set", ran.stdout)
+        self.assertIn("Access:     ssh, then ssh with legacy algorithms, then the Collector's own ssh client, "
+                      "then telnet (in clear); recorded per device", ran.stdout)
+
+    def test_what_each_rung_is_and_what_limits_it_is_said(self):
+        for words in ("`disconet-ssh`", "an RSA host key under 1024 bits",
                       "held to the same pinned host key",
-                      "whether or not `--no-legacy-ssh` is given", "A device behind a jump host is not covered",
-                      "It does not govern the short-key login below", "apart from the short-key login"):
+                      "only after every SSH route failed before a credential was sent",
+                      "Never after a password prompt, a refused login or a refused host key",
+                      "Telnet sends the login in clear",
+                      "Which rung reached each device is recorded in the manifest",
+                      "Rung 2 is not tried, and rung 3 only for a short RSA host key",
+                      "is not sent to Telnet instead",
+                      "`--no-legacy-ssh` and `--no-telnet` are final for the run",
+                      "A key that differs from the pinned one is refused"):
+            self.assertIn(words, self.SECTION)
+        self.assertIn("the Collector's own SSH client, cannot run behind a jump host", self.README)
+        # The position itself, once, in the README's own words.
+        for words in ("The Collector did not introduce any of this and does not restrict it",
+                      "**record, per device, how the device was reached**"):
             self.assertIn(words, self.README)
+
+    def test_the_flags_do_what_the_readme_says(self):
+        parser = cli.build_parser()
+        defaults = parser.parse_args(["collect"])
+        # Off unless given: by default every rung is tried and new keys are accepted on first use.
+        self.assertEqual((defaults.no_legacy_ssh, defaults.no_telnet, defaults.strict_host_keys),
+                         (False, False, False))
+        given = parser.parse_args(["collect", "--no-legacy-ssh", "--no-telnet", "--strict-host-keys"])
+        self.assertEqual((given.no_legacy_ssh, given.no_telnet, given.strict_host_keys), (True, True, True))
 
     def test_the_algorithms_it_names_are_the_ones_the_client_offers(self):
         from netstate import legacyssh
 
-        said = self.README[self.README.index("One weaker login that is on by default"):]
-        said = said[:said.index("A device behind a jump host")]
+        said = self.SECTION[self.SECTION.index("3. **The Collector's own SSH client**"):]
+        said = said[:said.index("4. **Telnet**")]
         self.assertIn("SHA-1 key exchange", said)
         self.assertTrue(any("sha1" in kex for kex in legacyssh.LEGACY_KEX))
         self.assertIn("CBC ciphers", said)

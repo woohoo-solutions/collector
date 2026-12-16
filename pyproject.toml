@@ -63,8 +63,10 @@ include = ["netstate"]
 
 [tool.setuptools.package-data]
 # Without this the allowlist is missing from a wheel: the policy loads from a
-# checkout and fails on an installed copy.
-netstate = ["commands.yaml"]
+# checkout and fails on an installed copy. The annotated example testbed
+# travels with it, so the README and `init --help` point at a file that is
+# there on an installed copy too.
+netstate = ["commands.yaml", "testbed.example.yaml"]
 
 [tool.ruff]
 line-length = 100

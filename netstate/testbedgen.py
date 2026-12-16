@@ -1222,6 +1222,7 @@ def finalize(
     apply_suggestions: bool = True,
     backup: bool = True,
     write_file: bool = True,
+    disable_unreached: bool = True,
 ) -> FinalizeReport:
     """Correct a testbed in place from what a collection proved.
 
@@ -1252,6 +1253,12 @@ def finalize(
     ``snapshot`` may be a list of runs, oldest first: each newer run's word on
     a device it holds wins (:func:`learn_newest_outcomes`), and the file is
     still checked, backed up and written once, as for one run.
+
+    ``disable_unreached=False`` leaves a device that did not answer live:
+    the fix its failure names is still written into its block, and the block
+    is not commented out. It is what `collect` asks for when it corrects the
+    testbed by itself after a run, so that the next run, or a retry of the
+    failures, still finds the device.
 
     ``write_file=False`` works out every change and writes nothing — what
     `--dry-run` needs. It is a separate flag rather than a write-then-restore
@@ -1365,6 +1372,11 @@ def finalize(
                     report.double_enable_added.append(name)
                 elif withheld:
                     report.double_enable_withheld[name] = withheld
+            if not disable_unreached:
+                rendered.extend(repair)
+                if repair == lines:
+                    report.unchanged.append(name)
+                continue
             anchor = _anchor_used_elsewhere(lines, blocks)
             if anchor:
                 # Commented out, its anchor goes with it, the devices that
@@ -1936,6 +1948,7 @@ def finalize_run(
     apply_suggestions: bool = True,
     backup: bool = True,
     write_file: bool = True,
+    disable_unreached: bool = True,
 ) -> FinalizedRun:
     """Correct a testbed from the collect runs on disk: `disconet-collector finalize`.
 
@@ -1971,7 +1984,8 @@ def finalize_run(
                 f"Pass --testbed."
             )
         report = finalize(
-            path, runs, apply_suggestions=apply_suggestions, backup=backup, write_file=write_file
+            path, runs, apply_suggestions=apply_suggestions, backup=backup, write_file=write_file,
+            disable_unreached=disable_unreached,
         )
     finally:
         for run in runs:

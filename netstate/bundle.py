@@ -1,0 +1,168 @@
+"""`support-bundle`: one archive of what a failed run left behind, for whoever is asked for help.
+
+It holds the run's own log, the login dialogs of the devices that failed,
+the manifest, ``failures.txt`` and the versions involved, and nothing a
+device answered to a show command: no ``raw/``, no ``state/``, no testbed.
+It is written to a file and sent nowhere; whether and how it leaves the
+machine is the operator's decision, and the command prints every file in it
+so that decision can be made by reading.
+
+Every text in it was redacted when the run wrote it. Each is redacted again
+here, with the same functions, before it is packed: the logs line by line as
+a login dialog is (:func:`netstate.collector.redact_transcript`), and
+everything for the values of the ``DISCONET_*`` password variables set in
+this environment.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import platform
+import sys
+import tarfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from netstate import __version__, credentials, runreport
+
+BUNDLE_SUFFIX = ".support.tar.gz"
+ERROR_LOG_PREFIX = "disconet-collector-error-"
+# No log is packed whole past this: the end of it is what says how a run ended.
+LOG_LIMIT = 20 << 20
+
+
+class BundleError(RuntimeError):
+    """The bundle could not be written; nothing was."""
+
+
+@dataclass
+class Bundle:
+    path: Path
+    size: int
+    # (name in the archive, bytes), in archive order.
+    members: list[tuple[str, int]] = field(default_factory=list)
+    # What the run should have had and the bundle could not include.
+    missing: list[str] = field(default_factory=list)
+
+
+def _environment_secrets() -> list[str]:
+    """The values of the Collector's password variables set in this process."""
+    return [
+        value for name, value in os.environ.items()
+        if name.startswith("DISCONET_") and credentials.is_secret(name) and value
+    ]
+
+
+def redact_log(text: str, secrets: list[str] | None = None) -> str:
+    """A log or login dialog, redacted as the run redacts one."""
+    from netstate.collector import redact_transcript
+
+    return redact_transcript(text, _environment_secrets() if secrets is None else secrets)
+
+
+def redact_values(text: str, secrets: list[str] | None = None) -> str:
+    """A structured file: only known credential values are replaced, so it stays what it was."""
+    from netstate.collector import _without_known_secrets
+
+    return _without_known_secrets(text, _environment_secrets() if secrets is None else secrets)
+
+
+def version_text(manifest: dict[str, Any]) -> str:
+    lines = [
+        f"disconet-collector {__version__}",
+        f"python {sys.version.split()[0]} ({sys.executable})",
+        f"platform {platform.platform()}",
+        f"run collected by netstate {manifest.get('netstate_version') or '?'}",
+    ]
+    for name, version in sorted((manifest.get("pyats_versions") or {}).items()):
+        lines.append(f"{name} {version or 'not installed'}")
+    summary = manifest.get("summary") or {}
+    lines.append(
+        f"run {manifest.get('snapshot_id') or '?'}: {summary.get('devices_connected', '?')} of "
+        f"{summary.get('devices_total', '?')} device(s) logged in to"
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _tail(path: Path) -> str:
+    with path.open("rb") as handle:
+        size = path.stat().st_size
+        if size > LOG_LIMIT:
+            handle.seek(size - LOG_LIMIT)
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def build_bundle(
+    snapshot: Path | str, output: Path | str | None = None, error_logs: Path | str | None = None,
+) -> Bundle:
+    """Pack the support bundle of one run. ``error_logs`` is where internal-error reports are looked for."""
+    root = Path(snapshot).resolve()
+    manifest_path = root / "manifest.json"
+    manifest: dict[str, Any] = {}
+    missing: list[str] = []
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            missing.append("manifest.json (unreadable)")
+    elif not (root / "collect.log").is_file():
+        raise BundleError(f"{snapshot} is not a collect run: it has neither a manifest.json nor a collect.log")
+    else:
+        missing.append("manifest.json (the run stopped before it was written)")
+
+    secrets = _environment_secrets()
+    name = f"{root.name}"
+    top = f"support-{name}"
+    texts: list[tuple[str, str]] = [("version.txt", version_text(manifest))]
+    if manifest:
+        texts.append(("manifest.json", redact_values(manifest_path.read_text(encoding="utf-8"), secrets)))
+        texts.append((runreport.FAILURES_NAME, redact_log(runreport.failures_text(manifest, root), secrets)))
+    log_path = root / "collect.log"
+    if log_path.is_file():
+        texts.append(("collect.log", redact_log(_tail(log_path), secrets)))
+    else:
+        missing.append("collect.log")
+    for device, entry in sorted((manifest.get("devices") or {}).items()):
+        relative = str(entry.get("connect_log") or "")
+        if not relative or not runreport.device_code(entry):
+            continue
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            missing.append(f"{relative} ({device}'s login dialog)")
+            continue
+        texts.append((relative, redact_log(_tail(path), secrets)))
+    where = Path(error_logs) if error_logs is not None else Path.cwd()
+    try:
+        reports = sorted(where.glob(f"{ERROR_LOG_PREFIX}*.log"))[-5:]
+    except OSError:
+        reports = []
+    for report in reports:
+        if report.is_file():
+            texts.append((f"errors/{report.name}", redact_log(_tail(report), secrets)))
+
+    destination = Path(output) if output else root.parent / f"{name}{BUNDLE_SUFFIX}"
+    if destination.is_dir():
+        destination = destination / f"{name}{BUNDLE_SUFFIX}"
+    if destination.resolve().is_relative_to(root):
+        raise BundleError(f"{destination} is inside the run it packs; write the bundle somewhere else")
+    if not destination.parent.is_dir():
+        raise BundleError(f"{destination.parent} is not a directory to write the bundle into")
+    members: list[tuple[str, int]] = []
+    stamp = int(time.time())
+    try:
+        with tarfile.open(destination, "w:gz") as archive:
+            for relative, text in texts:
+                data = text.encode("utf-8")
+                info = tarfile.TarInfo(f"{top}/{relative}")
+                info.size, info.mtime, info.mode = len(data), stamp, 0o600
+                archive.addfile(info, io.BytesIO(data))
+                members.append((relative, len(data)))
+    except OSError as exc:
+        destination.unlink(missing_ok=True)
+        raise BundleError(f"could not write {destination}: {exc}") from exc
+    return Bundle(path=destination, size=destination.stat().st_size, members=members, missing=missing)

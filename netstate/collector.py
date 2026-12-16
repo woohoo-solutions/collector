@@ -3188,6 +3188,16 @@ class SessionCare:
         return None, "failed", NOT_SENT_DETAIL  # pragma: no cover - attempts is at least 1
 
 
+def _status_level(status: str) -> int:
+    """The level a command's outcome is logged at.
+
+    A command an old image does not have, or whose answer no parser reads,
+    is an ordinary finding on old equipment and is counted in the summary:
+    INFO. A command that failed is a warning.
+    """
+    return logging.INFO if status in ("unsupported", "unparsed") else logging.WARNING
+
+
 def _collect_command(
     device,
     os_name: str,
@@ -3239,7 +3249,7 @@ def _collect_command(
         if raw is None:
             result.status = status
             result.detail = detail
-            log.warning("%s: %s %s: %s", device_name, command, status, detail)
+            log.log(_status_level(status), "%s: %s %s: %s", device_name, command, status, detail)
             result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             return result
     for attempt in range(1, attempts + 1):
@@ -3275,7 +3285,7 @@ def _collect_command(
                 detail = f"{detail}; reconnecting after it failed"
             result.status = status
             result.detail = detail
-            log.warning("%s: %s %s: %s", device_name, command, status, detail)
+            log.log(_status_level(status), "%s: %s %s: %s", device_name, command, status, detail)
             result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             return result
 
@@ -3305,7 +3315,7 @@ def _collect_command(
         parsed = None
         result.status = "unparsed"
         result.detail = exc.detail
-        log.warning("%s: %s -> unparsed, %s; raw text kept", device_name, command, exc.detail)
+        log.info("%s: %s -> unparsed, %s; raw text kept", device_name, command, exc.detail)
     except Exception as exc:  # noqa: BLE001 - no parser is an expected case
         # Classified by exception class name rather than by importing the Genie
         # classes, so this module stays importable — and testable — without
@@ -3316,7 +3326,7 @@ def _collect_command(
         result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
         result.detail = error_line(exc)
         if result.status == "unparsed":
-            log.warning(
+            log.info(
                 "%s: %s -> unparsed (no Genie parser), raw text kept", device_name, command
             )
         else:
@@ -3692,7 +3702,7 @@ def _collect_per_vrf(
             )
             if raw is None:
                 result.status, result.detail = status, detail
-                log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
+                log.log(_status_level(result.status), "%s: %s %s: %s", device_name, command, result.status, result.detail)
                 result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
                 results.append(result)
                 if care.lost:
@@ -3706,7 +3716,7 @@ def _collect_per_vrf(
                 raw = device.execute(command, timeout=command_timeout)
         except Exception as exc:  # noqa: BLE001 - one VRF's table failing is a result
             result.status, result.detail = describe_failure(exc, command_timeout)
-            log.warning("%s: %s %s: %s", device_name, command, result.status, result.detail)
+            log.log(_status_level(result.status), "%s: %s %s: %s", device_name, command, result.status, result.detail)
             result.seconds = round((datetime.now(UTC) - started).total_seconds(), 2)
             results.append(result)
             if result.status == "failed" and is_timeout(exc) and reopen_session is not None and not reopen_session():
@@ -7372,6 +7382,8 @@ def run_collect(
     no_legacy_ssh: bool = False,
     no_telnet: bool = False,
     resilience: Resilience | None = None,
+    notify: Callable[[str, dict[str, Any]], None] | None = None,
+    drain_patience: int | None = None,
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
 
@@ -7447,6 +7459,20 @@ def run_collect(
     after while it is read. None, the default, is none of it: one attempt
     per device, every login started as a worker is free, as before. The
     Collector's command line passes ``Resilience.collector()``.
+
+    ``notify`` is told what the run is doing, for whoever shows it to a
+    person: called as ``notify(event, data)`` with "started" (the snapshot
+    directory and the devices), "device-started" and "device" (one device's
+    :class:`DeviceResult`, from the worker thread that finished it, once per
+    attempt), "canary" (a device logged in to alone first), "retry-wait"
+    (devices that are tried again after a wait), "logins-stopped", and
+    "stopping" / "abandoned" (an interrupt: the devices still in a session
+    that are waited for, or no longer waited for). What it raises is logged
+    and changes nothing. None, the default, tells nobody.
+
+    ``drain_patience`` is how many further interrupts are answered by
+    waiting on for the devices still in a session before the run stops
+    waiting; None is the engine's own (:data:`DRAIN_PATIENCE`).
 
     ``commands`` narrows every device's plan to the named commands, a
     targeted re-collect (:func:`run_recollect`): each is checked against
@@ -7581,6 +7607,16 @@ def run_collect(
     snapshot_root = _new_snapshot_root(base_dir, started)
     handler = _attach_run_log(snapshot_root)
 
+    def tell(event: str, **data: Any) -> None:
+        if notify is None:
+            return
+        try:
+            notify(event, data)
+        except Exception:  # noqa: BLE001 - whoever watches the run never stops it
+            log.debug("the run's observer failed on %r", event, exc_info=True)
+
+    patience = DRAIN_PATIENCE if drain_patience is None else max(0, drain_patience)
+
     # Every device as it finishes, whatever then stops the run: an interrupted
     # run keeps these in its manifest.
     finished: list[DeviceResult] = []
@@ -7598,8 +7634,9 @@ def run_collect(
     # Everything after the run log is attached is inside this, so whatever
     # stops the run, however early, detaches it.
     try:
+        tell("started", snapshot_root=snapshot_root, devices=list(selected))
         log.info(
-            "DiscoNet %s collecting %d device(s) into %s",
+            "the Collector %s collecting %d device(s) into %s",
             __version__, len(selected), snapshot_root,
         )
         log.info("allowlist: %s", policy.source)
@@ -7711,6 +7748,7 @@ def run_collect(
         def announce(line: str) -> None:
             logins_stopped.append(line)
             log.error("%s", line)
+            tell("logins-stopped", line=line)
 
         governor = (
             LoginGovernor(
@@ -7748,6 +7786,7 @@ def run_collect(
             name: str, arrived: Callable[[DeviceResult], None] | None = None, alone: bool = False,
         ) -> DeviceResult:
             in_session.add(name)
+            tell("device-started", name=name)
             try:
                 device = testbed.devices[name]
                 # A crawled switch joins the testbed mid-run, after the pins
@@ -7798,6 +7837,7 @@ def run_collect(
                 in_session.discard(name)
             if arrived is not None:
                 arrived(result)
+            tell("device", result=result)
             return result
 
         def collect_wave(
@@ -7808,9 +7848,11 @@ def run_collect(
             if governor is not None or resilient.connect_retries:
                 return governed_wave(pool, names, arrived)
             futures = [pool.submit(collect_one, name, arrived) for name in names]
+            stopping = False
             try:
                 return [future.result() for future in futures]
-            except BaseException:
+            except BaseException as stopped:
+                stopping = isinstance(stopped, KeyboardInterrupt)
                 # Ctrl-C: a device not yet started is not started. One already
                 # in a session finishes it, so its transcript is redacted and
                 # its answers are kept; the drain below waits for it.
@@ -7818,7 +7860,7 @@ def run_collect(
                     future.cancel()
                 raise
             finally:
-                _drain(pool, futures, in_session)
+                _drain(pool, futures, in_session, patience, tell, stopping)
 
         def governed_wave(
             pool: ThreadPoolExecutor, names: list[str],
@@ -7865,6 +7907,7 @@ def run_collect(
                         # Its login is waited for, not its collection: once
                         # the credential is known to work the others start,
                         # and this device is read beside them.
+                        tell("canary", name=name, credential=credential_names.get(credential, "its credential"))
                         future = alone[name] = pool.submit(collect_one, name, arrived, True)
                         futures.append(future)
                         governor.wait_for_verdict(
@@ -7878,6 +7921,7 @@ def run_collect(
                         latest[name] = alone.pop(name).result()
                 return rest
 
+            stopping = False
             try:
                 pending = list(names)
                 if resilient.canary and governor is not None:
@@ -7904,12 +7948,14 @@ def run_collect(
                         "; ".join(sorted({TRANSIENT_LABELS[latest[name].transient or TRANSIENT_TIMEOUT] for name in again})),
                         delay, ", ".join(again),
                     )
+                    tell("retry-wait", names=list(again), seconds=delay)
                     resilient.sleep(delay)
                     for name in again:
                         earlier.setdefault(name, []).append(latest[name].error or "")
                     run(again)
                 return [latest[name] for name in names]
-            except BaseException:
+            except BaseException as stopped:
+                stopping = isinstance(stopped, KeyboardInterrupt)
                 # No login that has not started is started now: a worker
                 # waiting at a gate or for a place through a jump host gives
                 # up there, and its device is recorded as not attempted.
@@ -7922,7 +7968,7 @@ def run_collect(
                     future.cancel()
                 raise
             finally:
-                _drain(pool, futures, in_session)
+                _drain(pool, futures, in_session, patience, tell, stopping)
 
         with _hangup_as_interrupt():
             results = collect_wave(selected)
@@ -8059,7 +8105,10 @@ def run_recollect(
 DRAIN_PATIENCE = 1
 
 
-def _drain(pool: ThreadPoolExecutor, futures: Sequence[Any], in_session: set[str]) -> None:
+def _drain(
+    pool: ThreadPoolExecutor, futures: Sequence[Any], in_session: set[str],
+    patience: int = DRAIN_PATIENCE, tell: Callable[..., None] | None = None, stopping: bool = False,
+) -> None:
     """Wait for the devices still in a session to finish, through one more Ctrl-C.
 
     The pool used to be left by its `with` block, whose wait a second
@@ -8070,8 +8119,13 @@ def _drain(pool: ThreadPoolExecutor, futures: Sequence[Any], in_session: set[str
     names in `in_session` for the manifest of the run cut short, which
     lists them as still in session. The threads are not killed, which
     Python cannot do: a session left open on a device is worse than a wait.
+
+    ``patience`` is how many further interrupts are answered by waiting on;
+    ``tell`` is told "stopping" when the drain begins after an interrupt
+    (``stopping``) and "abandoned" when the waiting is given up.
     """
-    patience = DRAIN_PATIENCE
+    if stopping and tell is not None:
+        tell("stopping", waiting=sorted(in_session))
     while True:
         try:
             wait(futures)
@@ -8083,6 +8137,8 @@ def _drain(pool: ThreadPoolExecutor, futures: Sequence[Any], in_session: set[str
                     "stopped waiting for the device(s) still in a session (%s); the manifest "
                     "names them as not collected", running,
                 )
+                if tell is not None:
+                    tell("abandoned", waiting=sorted(in_session))
                 pool.shutdown(wait=False, cancel_futures=True)
                 return
             patience -= 1

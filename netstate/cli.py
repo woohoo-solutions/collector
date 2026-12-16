@@ -741,6 +741,14 @@ def _inspect_testbed(path: Path, known_os: Sequence[str]) -> _Testbed:
     in_a_block: set[int] = set()
     for key_node, block in devices.value:
         name = str(getattr(key_node, "value", ""))
+        if isinstance(key_node, yaml.ScalarNode) and key_node.tag != "tag:yaml.org,2002:str":
+            # `2960:` is a number to YAML, `true:` a boolean, `2026-12-16:` a
+            # date, and a device's name must be text: pyATS takes the key as
+            # it is and the run then knows the device under no name at all.
+            raise _Refused(
+                f"the device name {name} (line {key_node.start_mark.line + 1} of {path}) is read by YAML "
+                f"as a {key_node.tag.rsplit(':', 1)[-1]}, not as a name. Write it in quotes: \"{name}\":"
+            )
         span = range(key_node.start_mark.line, max(block.end_mark.line, key_node.start_mark.line + 1))
         in_a_block.update(span)
         found.refs[name] = credentials.referenced("\n".join(lines[span.start:span.stop]))

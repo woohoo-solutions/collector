@@ -446,7 +446,9 @@ def render_device(
 ) -> list[str]:
     """One device block."""
     os_name = host.os or plan.default_os
-    lines = [f"{indent}{name}:"]
+    # Quoted where YAML would read the name as a number, a date or a boolean
+    # (a switch whose hostname is `2960`): a device's name must be text.
+    lines = [f"{indent}{_scalar(name)}:"]
     if host.name and safe_name(host.name, host.address) != name:
         lines.append(f"{indent}  # named {host.name} in {host.source or 'the source list'}")
     guessed = "" if host.os else f"   # guessed — `{FINALIZE}` corrects it"
@@ -601,7 +603,7 @@ def render_crawled_device(entry: dict[str, Any], indent: str = "  ") -> list[str
     that named the switch; the block says where it came from so the file
     reads as a history.
     """
-    lines = [f"{indent}{entry['name']}:"]
+    lines = [f"{indent}{_scalar(str(entry['name']))}:"]
     reported = entry.get("reported_as") or ""
     lines.append(
         f"{indent}  # found by the crawl: named {reported + ' ' if reported else ''}by "
@@ -1131,7 +1133,7 @@ def _edit_block(
             # An anchor stays on the name: the devices that refer to it
             # would not load without it.
             anchor = f" {named['anchor']}" if named["anchor"] else ""
-            out.append(f"  {new_name}:{anchor}")
+            out.append(f"  {_scalar(new_name)}:{anchor}")
             out.append(f"    # was {outcome.name} before the device gave its own hostname")
             report.renamed[outcome.name] = new_name
             continue

@@ -1,9 +1,91 @@
 # Changelog
 
-Notable changes per release, newest first. The README describes each release
-at more length under its number; the full history is in git.
+Notable changes per release, newest first. `README.md` is the operator's
+guide to the current release; the full history is in git.
 
 ## 0.5.0
+
+The pilot-readiness release. The Collector now writes its own testbed
+(`init`), reaches old equipment with the access that equipment has and
+records how (access policy), survives fragile devices without locking an
+account (robustness), and tells the operator what happened and what to run
+next (operator experience). The sections below are in the order an operator
+meets them: the testbed, the login, the run, the result. The operator's
+guide is `README.md`; this entry is the record of what changed.
+
+Verified by the test suite against fake devices and unicon's mock device.
+Not yet run against real equipment: the lab run is
+`docs/pilot-hardening/LAB-RUN-0.5.md`.
+
+### Upgrading from 0.4.x
+What an operator who ran 0.4.5 will notice. Each item is described in full
+further down.
+
+- **Legacy SSH algorithms and Telnet are tried by default.** They were
+  opt-ins (`--allow-legacy-ssh`, `--allow-telnet`); those two flags are still
+  accepted and change nothing. To get the 0.4 behaviour, pass
+  `--no-legacy-ssh --no-telnet`.
+- **A new host key is pinned on first use without a question.** To be asked
+  about each, as before, pass `--strict-host-keys`.
+- **`collect` corrects the testbed after the run**, keeping the file as it
+  was as a backup. `--no-finalize` switches that off.
+- **`collect` asks one question at a terminal** before it starts, and asks
+  for logins that are not set. `--yes` skips the question; without a
+  terminal nothing is asked. `--testbed` defaults to `testbed.yaml`.
+- **The run's log is no longer printed** unless `-v` is given: the terminal
+  gets one line per device and a summary, `collect.log` gets the rest.
+- **Exit codes changed**: `collect` that reached no device exits 3 (was 1),
+  an interrupt exits 130 (was a traceback), an internal error exits 70 (was
+  1 and a traceback).
+- **`export` without `--snapshot`** takes the newest run of the whole
+  testbed, not the newest directory.
+- **Data carries over.** Snapshots, manifests, archives, `known_hosts` and
+  the database written by 0.4.x are read as before; every manifest field
+  added is additive, and the database schema is unchanged. No dependency
+  changed.
+- **A program that imports `netstate`** sees no change of behaviour: the
+  engine's defaults are what they were, and the command line passes the new
+  position explicitly (`allow_legacy_ssh`, `allow_telnet`, `host_keys`,
+  `resilience=`, `notify=`, `routine=`).
+
+### The testbed is written for you
+- **`disconet-collector init`** writes a pyATS testbed from management
+  subnets (`--subnet`, repeatable) and/or a file of addresses
+  (`--addresses`: text, CSV or `.xlsx`; optional name, `os` and protocol
+  columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
+  silent, and written as `protocol: ssh` or `protocol: telnet` with the port
+  that answered; an address from a file is probed like a swept one, and
+  written, marked, even when it is silent. A line of the file that names no
+  usable device (a hostname, an address or prefix out of range, IPv6) is
+  printed with its line number and makes the exit status 1. `os` comes from the SSH banner
+  where it names one, otherwise `--default-os`, marked as a guess. The code
+  is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
+  three changes: **no limit** on the size or number of ranges (the count is
+  printed, then probed), what did not answer is reported as **refused,
+  timed out or no route**, and a jump host that cannot run the sweep
+  (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
+  becoming a sweep from this machine. The jump host's own address is never
+  swept or written as a device, also when it is given by name. IPv4 only, and said where IPv6 is
+  given.
+- **`init --check`** logs in to each device once, in turn, sends nothing,
+  and writes the `os` the prompt proved. It stops after **two password
+  refusals in a row** for one credential and says so in one line, so a
+  wrong password does not lock the account out.
+- **`disconet-collector finalize`** reads the last collect run and writes
+  back what it proved: hostname, platform, corrected `os`, the protocol and
+  `ssh_options` the login needed, `double_enable` where the run used
+  `--double-enable`; a device not reached is commented out with the reason.
+  Without `--snapshot` it reads the newest run of the whole testbed and
+  every run after it, and prints each. The previous file is kept as
+  `<testbed>.bak`, and a backup already there is never overwritten (`.bak.1`,
+  `.bak.2`, ...; `init --force` the same). Also a function,
+  `netstate.testbedgen.finalize_run`.
+- `netstate.credentials`: at a terminal, asks (passwords without echo) for
+  the `DISCONET_*` variables a testbed refers to and the environment lacks,
+  holds them in the process and writes them nowhere. Used by `init` and by
+  `collect` (see "Operator experience").
+- With `--subnet` or `--addresses` given, `init` asks nothing. Without a
+  terminal, a missing input is one line naming the flag, exit 2.
 
 ### Access policy: use the access the customer has, and record it
 The Collector is run by an operator against their own equipment, much of it
@@ -170,45 +252,6 @@ what it did, for the product that imports `netstate`.
   device needed, how many logins, what was tried again, what timed out.
   What the terminal prints is unchanged.
 
-### Added: the testbed is written for you
-- **`disconet-collector init`** writes a pyATS testbed from management
-  subnets (`--subnet`, repeatable) and/or a file of addresses
-  (`--addresses`: text, CSV or `.xlsx`; optional name, `os` and protocol
-  columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
-  silent, and written as `protocol: ssh` or `protocol: telnet` with the port
-  that answered; an address from a file is probed like a swept one, and
-  written, marked, even when it is silent. A line of the file that names no
-  usable device (a hostname, an address or prefix out of range, IPv6) is
-  printed with its line number and makes the exit status 1. `os` comes from the SSH banner
-  where it names one, otherwise `--default-os`, marked as a guess. The code
-  is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
-  three changes: **no limit** on the size or number of ranges (the count is
-  printed, then probed), what did not answer is reported as **refused,
-  timed out or no route**, and a jump host that cannot run the sweep
-  (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
-  becoming a sweep from this machine. The jump host's own address is never
-  swept or written as a device, also when it is given by name. IPv4 only, and said where IPv6 is
-  given.
-- **`init --check`** logs in to each device once, in turn, sends nothing,
-  and writes the `os` the prompt proved. It stops after **two password
-  refusals in a row** for one credential and says so in one line, so a
-  wrong password does not lock the account out.
-- **`disconet-collector finalize`** reads the last collect run and writes
-  back what it proved: hostname, platform, corrected `os`, the protocol and
-  `ssh_options` the login needed, `double_enable` where the run used
-  `--double-enable`; a device not reached is commented out with the reason.
-  Without `--snapshot` it reads the newest run of the whole testbed and
-  every run after it, and prints each. The previous file is kept as
-  `<testbed>.bak`, and a backup already there is never overwritten (`.bak.1`,
-  `.bak.2`, ...; `init --force` the same). Also a function,
-  `netstate.testbedgen.finalize_run`.
-- `netstate.credentials`: at a terminal, asks (passwords without echo) for
-  the `DISCONET_*` variables a testbed refers to and the environment lacks,
-  holds them in the process and writes them nowhere. Used by `init` and by
-  `collect` (below).
-- With `--subnet` or `--addresses` given, `init` asks nothing. Without a
-  terminal, a missing input is one line naming the flag, exit 2.
-
 ### Operator experience: what a run looks like, and what to do next
 All of it is in the command line (`netstate/cli.py`) and three new modules
 beside the engine (`runreport`, `merge`, `bundle`). The engine has three new
@@ -353,6 +396,44 @@ keeps its two values and its meaning.
   or `pip install`. A new host-key comment in `known_hosts` reads `pinned by
   the Collector`; the earlier wording is still read. A test scans the
   package's string literals so they cannot come back.
+
+### Documents, an example testbed, and two fixes
+- **The documents are rewritten to 0.5 behaviour.** `README.md` is the
+  operator's guide. `SECURITY.md` and `docs/SECURITY-POSTURE.md` state the
+  position above (the operator's network, the operator's access, recorded
+  per device) and no longer describe Telnet, legacy SSH or first-use host
+  keys as opt-ins or as vulnerabilities. Field status is stated once, in a
+  section of that name. `docs/INSTALL-OFFLINE.md` leads with the
+  prerequisites and says what happens when `ssh`, `ssh-keyscan` or `telnet`
+  is missing. `tests/test_documents.py` fails when a document names a
+  subcommand, a flag, a repository file, a test, an exit code or a default
+  the code does not have.
+- **An annotated example testbed** is installed with the package
+  (`netstate/testbed.example.yaml`) and copied into the offline bundle: a
+  direct SSH device, a Telnet device, a line-password VTY, a second
+  credential set with `enable` twice, a Linux jump host and a device behind
+  it, a numeric device name, and every `custom:` key the Collector reads.
+  `init --help` and the header of a generated testbed name it.
+- **Fixed: an export carried the testbed's own SSH options.** A device's
+  `ssh_options` in `manifest.json` is the whole option line its login ran
+  with, which `finalize` writes back: the testbed's own text (a ProxyCommand
+  with a bastion's address and login, a key's path, a password on an
+  `sshpass` command line) and then what the run added. `export` packed the
+  manifest as it was. The file on disk is unchanged; `export` and
+  `support-bundle` now carry `ssh_options` as the options the run added
+  only, and a crawled switch's proxy `command:` with its password replaced,
+  as the exported testbed holds one. The summary's note and `collect.log`
+  name the added options only. An archive made by an earlier release still
+  verifies; one made from an earlier manifest is held to the same rule.
+- **Fixed: a device whose name YAML reads as a number.** `init`, `finalize`
+  and the crawl wrote a device's key as it was, so a switch whose hostname
+  is `2960` (or `true`, or a date) was not text to YAML or to pyATS. Such a
+  name is now written in quotes, the reader `finalize` edits the file
+  through reads a quoted name line, and `collect` refuses a hand-written
+  unquoted one in one line that says how to write it.
+- The comments `init` writes into a testbed, and the help of `init
+  --allow-legacy-ssh` / `--allow-telnet`, no longer describe the two ways in
+  as off by default.
 
 ## 0.4.5
 

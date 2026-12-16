@@ -456,7 +456,7 @@ on the collecting host; and the access record below. Of the SSH options a
 login ran with, it carries only the ones the run itself added; options the
 testbed supplies (a ProxyCommand, a key's path) stay in the manifest on the
 collecting host, where `finalize` reads them, and are not exported
-(`tests/test_access_policy.py`, `TheTestbedsOwnOptionsStayOnTheMachine`).
+(held by the test class `TheTestbedsOwnOptionsStayOnTheMachine`).
 
 **The access record.** For each device that was logged in to, `access` in
 the manifest holds:
@@ -479,14 +479,14 @@ descriptive: nothing in the Collector acts on it or grades it.
 **What a support bundle contains.** `version.txt` (the Collector's, Python's
 and pyATS's versions, the platform of the collecting host), the manifest as
 an export would carry it, `failures.txt`, `collect.log` (its last 20 MB), the
-login dialog of each device that failed, and any internal-error report found
-in the working directory. Of a device that logged in and then failed a
+login dialog of each device that failed, and, under `errors/`, up to five
+internal-error reports found in the working directory. Of a device that logged in and then failed a
 command, only the dialog up to the first show command is packed; where that
 point cannot be told, the dialog is left out and the command says so. It
 holds no `raw/` or `state/` file, no testbed and no `known_hosts`, and packs
 nothing through a link that leads out of the run's directory. Each file was
 redacted when the run wrote it and is redacted again as it is packed. The
-command prints every member (`tests/test_operator_ux.py`).
+command prints every member.
 
 ## Dependencies
 

@@ -899,7 +899,7 @@ def manifest_to_send(manifest: dict[str, Any], literals: list[str] | None = None
         sent["devices"] = kept
     crawl = manifest.get("crawl")
     visited = crawl.get("visited") if isinstance(crawl, dict) else None
-    if isinstance(visited, list):
+    if isinstance(crawl, dict) and isinstance(visited, list):
         literals = list(literals or [])
         visits = []
         for visit in visited:

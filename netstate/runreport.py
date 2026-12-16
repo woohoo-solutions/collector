@@ -473,9 +473,10 @@ def device_note(device: dict[str, Any]) -> str:
         # Only what the run added: the rest of that line is the testbed's own
         # text (a ProxyCommand, a key's path), and this note is printed, kept
         # in failures.txt and packed by support-bundle.
-        from netstate.export import run_added_ssh_options  # imported late: export imports the engine
+        # Imported late: export imports the engine.
+        from netstate import export
 
-        added = run_added_ssh_options(device)
+        added = export.run_added_ssh_options(device)
         notes.append("logged in only after adding legacy SSH algorithms" + (f" ({added})" if added else ""))
     if device.get("protocol"):
         notes.append(f"logged in over {device['protocol']}, in clear, after no ssh route reached "

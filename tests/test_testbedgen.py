@@ -1622,20 +1622,41 @@ class ADeviceLineWithAnAnchorIsADevice(unittest.TestCase):
         self.assertIn("  PE1: &xr\n", path.read_text())
 
     def test_a_device_written_in_another_form_is_refused_not_folded_into_its_neighbour(self):
+        # Flow style, an alias: a device the name line does not match. Its lines
+        # would join the device above and be commented out with it.
+        for other_form in ("  R1: {os: iosxr, type: router}\n", '  ? "R1"\n  : {os: iosxr, type: router}\n'):
+            with self.subTest(form=other_form):
+                path = Path(tempfile.mkdtemp()) / "testbed.yaml"
+                text = (
+                    "testbed:\n  name: lab\ndevices:\n"
+                    "  R0:\n" + self.BLOCK.format("192.0.2.10") + other_form
+                )
+                path.write_text(text)
+                with self.assertRaises(TestbedError) as caught:
+                    finalize(path, FakeSnapshot(devices={
+                        "R0": {"os": "iosxr", "connected": False, "error": "connect failed: timed out"},
+                        "R1": {"os": "iosxr", "connected": True},
+                    }))
+                self.assertIn("R1", str(caught.exception))
+                self.assertEqual(path.read_text(), text)
+
+    def test_a_quoted_name_is_a_device_of_its_own_and_is_not_folded_into_its_neighbour(self):
+        """Up to 0.4.5 a quoted name line was refused as "another form". A name YAML would read as a
+        number has to be quoted, so from 0.5.0 it is read: its block is its own, and disabling the
+        device above leaves it live, line for line."""
         path = Path(tempfile.mkdtemp()) / "testbed.yaml"
-        text = (
-            "testbed:\n  name: lab\ndevices:\n"
-            "  R0:\n" + self.BLOCK.format("192.0.2.10")
-            + '  "R1":\n' + self.BLOCK.format("192.0.2.11")
-        )
+        quoted = '  "R1":\n' + self.BLOCK.format("192.0.2.11")
+        text = "testbed:\n  name: lab\ndevices:\n" + "  R0:\n" + self.BLOCK.format("192.0.2.10") + quoted
         path.write_text(text)
-        with self.assertRaises(TestbedError) as caught:
-            finalize(path, FakeSnapshot(devices={
-                "R0": {"os": "iosxr", "connected": False, "error": "connect failed: timed out"},
-                "R1": {"os": "iosxr", "connected": True},
-            }))
-        self.assertIn("R1", str(caught.exception))
-        self.assertEqual(path.read_text(), text)
+        finalize(path, FakeSnapshot(devices={
+            "R0": {"os": "iosxr", "connected": False, "error": "connect failed: timed out"},
+            "R1": {"os": "iosxr", "connected": True},
+        }))
+        after = path.read_text()
+        self.assertEqual(list(yaml.safe_load(after)["devices"]), ["R1"])
+        self.assertIn("  # R0:", after)
+        self.assertIn(quoted, after)
+        self.assertEqual(testbedgen.disabled_devices(after), {"R0": "192.0.2.10"})
 
 
 class ADeviceWhoseAnchorOthersUseStaysLive(unittest.TestCase):

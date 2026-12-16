@@ -529,8 +529,8 @@ devices as a list that pastes into `--devices`:
 | `session-lost`, `command-timeout`, `command-failed` | logged in, but not every command was collected |
 
 Every message in full is in `failures.txt` in the snapshot. The run's own
-log, login dialogs included, is `collect.log`; `-v` also prints it to the
-terminal.
+log, login dialogs included, is `collect.log`; `-v` (`--verbose`) also
+prints it to the terminal.
 
 After the retry, the merged run is the one to export:
 

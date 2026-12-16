@@ -94,15 +94,38 @@ class _Refused(Exception):
 
 
 def _interactive() -> bool:
-    """Whether somebody is at a terminal to be asked."""
+    """Whether somebody is at a terminal to be asked: stdin to answer on, and stdout to read the question on.
+
+    `collect > run.txt` has a keyboard and nobody who can see a question;
+    it is asked nothing, as a run from cron is.
+    """
     try:
-        return bool(sys.stdin.isatty())
+        return bool(sys.stdin.isatty()) and bool(sys.stdout.isatty())
     except (AttributeError, ValueError):
         return False
 
 
+# Set once stdout cannot be written to any more (`collect | head`, a terminal
+# that hung up). The command goes on and ends with its own exit code; it
+# just has nobody left to tell.
+_stdout_gone = False
+
+
 def _out(text: str = "", stream: TextIO | None = None) -> None:
-    print(text, file=stream or sys.stdout)
+    """One line, written through at once so a piped run shows it as it happens."""
+    global _stdout_gone
+    if _stdout_gone and stream is None:
+        return
+    try:
+        print(text, file=stream or sys.stdout, flush=True)
+    except (OSError, ValueError):
+        if stream is not None:
+            return
+        _stdout_gone = True
+        # Python flushes stdout once more as it exits, and would report the
+        # same dead pipe then: point it somewhere that takes the bytes.
+        with contextlib.suppress(Exception):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def _feature_list(value: str) -> list[str]:
@@ -116,18 +139,20 @@ def _feature_list(value: str) -> list[str]:
     parts = [part.strip() for part in value.strip().lower().split(",") if part.strip()]
     excluded = [part[1:].strip() for part in parts if part.startswith("-")]
     included = [part for part in parts if not part.startswith("-")]
+    names = f"Choose from {', '.join(ALL_FEATURES)}, or 'all' or 'none'"
+    if not parts:
+        raise argparse.ArgumentTypeError(f"no feature group was named. {names}.")
     unknown = [key for key in [*included, *excluded] if key not in ALL_FEATURES and key not in ("all", "none")]
-    if unknown or "all" in excluded or "none" in excluded:
+    if unknown:
+        raise argparse.ArgumentTypeError(f"unknown feature group(s): {', '.join(unknown)}. {names}.")
+    if "all" in excluded or "none" in excluded:
         raise argparse.ArgumentTypeError(
-            f"unknown feature(s) {', '.join(unknown) or 'all/none cannot be left out'}. "
-            f"Choose from {', '.join(ALL_FEATURES)}, or 'all' or 'none'; "
-            f"put - before a name to leave it out (all,-multicast)."
+            "'-all' and '-none' mean nothing: write 'none' to collect the base state only, or put - before "
+            "the groups to leave out (all,-multicast)."
         )
     if "none" in included:
         if len(included) > 1 or excluded:
             raise argparse.ArgumentTypeError("'none' stands alone: it collects the base state only")
-        return []
-    if not parts:
         return []
     wanted = list(ALL_FEATURES) if "all" in included or not included else \
         [key for key in ALL_FEATURES if key in included]
@@ -194,7 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--features", type=_feature_list, metavar="LIST",
                          help=f"optional groups to collect, comma-separated ({', '.join(ALL_FEATURES)}), "
                               f"or 'all' or 'none'; a name after - is left out, as in "
-                              f"all,-multicast,-lsdb (default: all the allowlist offers). Given, "
+                              f"all,-multicast,-lsdb. A value that begins with - needs the = form: "
+                              f"--features=-multicast (default: all the allowlist offers). Given, "
                               f"the start question is not asked")
     collect.add_argument("-y", "--yes", action="store_true",
                          help="start without the question at the terminal, with everything the flags "
@@ -634,6 +660,28 @@ class _Testbed:
     jump_hosts: set[str] = field(default_factory=set)
     # Device name -> the line that says why its `os:` cannot be collected.
     unknown_os: dict[str, str] = field(default_factory=dict)
+    # Device name -> the jump hosts on its way, the DISCONET_* variables its
+    # own block refers to, and whether it carries a default login of its own.
+    proxies: dict[str, set[str]] = field(default_factory=dict)
+    refs: dict[str, list[str]] = field(default_factory=dict)
+    own_login: set[str] = field(default_factory=set)
+    # The variables everything outside the device blocks refers to.
+    common_refs: list[str] = field(default_factory=list)
+
+    def targets(self, named: Sequence[str] | None = None) -> list[str]:
+        """The devices a run logs in to and collects: the ones named, or every one that is no jump host."""
+        return list(named) if named else [name for name in self.devices if name not in self.jump_hosts]
+
+    def needed_variables(self, targets: Sequence[str]) -> list[str]:
+        """The DISCONET_* variables the logins of these devices, and of the jump hosts on their way, resolve."""
+        names: list[str] = []
+        blocks = list(targets)
+        blocks += [hop for name in targets for hop in sorted(self.proxies.get(name, ())) if hop not in blocks]
+        if not self.devices or any(name not in self.own_login for name in targets if name in self.devices):
+            names += self.common_refs
+        for name in blocks:
+            names += self.refs.get(name, [])
+        return list(dict.fromkeys(names))
 
 
 def _yaml_get(node: Any, key: str) -> Any:
@@ -679,15 +727,25 @@ def _inspect_testbed(path: Path, known_os: Sequence[str]) -> _Testbed:
     except yaml.YAMLError as exc:
         raise _Refused(f"the testbed {path} is not valid YAML: {exports.yaml_problem(exc)}. "
                        f"Correct that line and run again.") from None
+    from netstate import credentials
+
     found = _Testbed(path=path, text=text)
     devices = _yaml_get(root, "devices")
     if not isinstance(devices, yaml.MappingNode) or not devices.value:
         if _yaml_get(root, "extends") is not None:
+            found.common_refs = credentials.referenced(text)
             return found  # its devices are in the file it extends; pyATS reads that
         raise _Refused(f"the testbed {path} defines no devices: it has no `devices:` section with a "
                        f"device in it. `{PROGRAM} init` writes one.")
+    lines = text.splitlines()
+    in_a_block: set[int] = set()
     for key_node, block in devices.value:
         name = str(getattr(key_node, "value", ""))
+        span = range(key_node.start_mark.line, max(block.end_mark.line, key_node.start_mark.line + 1))
+        in_a_block.update(span)
+        found.refs[name] = credentials.referenced("\n".join(lines[span.start:span.stop]))
+        if _yaml_get(_yaml_get(block, "credentials"), "default") is not None:
+            found.own_login.add(name)
         os_node = _yaml_get(block, "os")
         os_name = str(os_node.value).strip() if isinstance(os_node, yaml.ScalarNode) else ""
         found.devices[name] = "" if "%" in os_name else os_name
@@ -703,7 +761,11 @@ def _inspect_testbed(path: Path, known_os: Sequence[str]) -> _Testbed:
             for hop in hops:
                 if isinstance(hop, yaml.ScalarNode):
                     found.jump_hosts.add(str(hop.value))
+                    found.proxies.setdefault(name, set()).add(str(hop.value))
     found.jump_hosts &= set(found.devices)
+    found.common_refs = credentials.referenced(
+        "\n".join(line for number, line in enumerate(lines) if number not in in_a_block)
+    )
     return found
 
 
@@ -805,35 +867,87 @@ def _retry_base(args: argparse.Namespace) -> Any:
 
     if args.snapshot:
         try:
-            return merge.Run(Path(args.snapshot), merge.read_manifest(args.snapshot))
+            run = merge.Run(Path(args.snapshot), merge.read_manifest(args.snapshot))
         except merge.MergeError as exc:
             raise _Refused(f"{exc}. Point --snapshot at a directory `{PROGRAM} collect` wrote.") from None
-    run = merge.choose_run(args.base_dir)
-    if run is None:
+        if args.testbed is not None and not merge.same_testbed(run.manifest, args.testbed):
+            raise _Refused(
+                f"{run.root} was collected from {run.manifest.get('testbed')}, not from {args.testbed}: a retry "
+                f"merges into the run it goes back to, so both must be of one testbed. Leave --testbed out "
+                f"to use that run's, or name a run of {args.testbed} with --snapshot."
+            )
+        return run
+    # The newest run of the whole testbed in use, never one of another testbed.
+    chosen = merge.choose_run(args.base_dir, testbed=args.testbed)
+    if chosen is None:
+        other = merge.choose_run(args.base_dir)
+        if other is not None:
+            raise _Refused(
+                f"no run under {args.base_dir} was collected from {args.testbed}; the newest there, "
+                f"{other.snapshot_id}, is of {other.manifest.get('testbed')}. Leave --testbed out to retry "
+                f"that one, or run `{PROGRAM} collect --testbed {args.testbed}` first."
+            )
         raise _Refused(f"nothing under {args.base_dir} looks like a collect run, so there is nothing "
                        f"to retry. Run `{PROGRAM} collect` first.")
-    return run
+    return chosen
 
 
-def _ensure_credentials(testbed: _Testbed, interactive: bool) -> None:
-    """Ask at the terminal for the logins the testbed refers to and the environment lacks."""
+class _AskInterrupted(Exception):
+    """Ctrl-C at a question about a login: carried past `credentials.ensure`, which reads it as no answer."""
+
+
+def _ensure_credentials(testbed: _Testbed, targets: Sequence[str], interactive: bool) -> None:
+    """The logins this run's devices need and the environment lacks: asked for at a terminal, named without one.
+
+    Only the variables the selected devices' own logins (and their jump
+    hosts') refer to are looked at. A variable set to nothing is set: that
+    is an answer. An enable password is never required: without one a
+    device that asks for it is collected in user EXEC, and that is said.
+    """
+    import getpass
+
     from netstate import credentials
+    from netstate.testbed import ENV_ENABLE
 
-    wanted = credentials.missing(credentials.referenced(testbed.text))
-    if not wanted:
+    unset = [name for name in testbed.needed_variables(targets) if name not in os.environ]
+    optional = [name for name in unset if name.startswith(ENV_ENABLE)]
+    required = [name for name in unset if name not in optional]
+    if not unset:
         return
     if not interactive:
-        raise _Refused(
-            f"{', '.join(wanted)} {'is' if len(wanted) == 1 else 'are'} not set, and {testbed.path} "
-            f"refers to {'it' if len(wanted) == 1 else 'them'}. Set "
-            f"{'it' if len(wanted) == 1 else 'them'} in the environment first "
-            f"(export {wanted[0]}=...), or run this at a terminal to be asked."
-        )
+        if required:
+            one = len(required) == 1
+            raise _Refused(
+                f"{', '.join(required)} {'is' if one else 'are'} not set, and {testbed.path} "
+                f"refers to {'it' if one else 'them'}. Set {'it' if one else 'them'} in the environment "
+                f"first (export {required[0]}=...), or run this at a terminal to be asked."
+            )
+        _out(f"Note:       {', '.join(optional)} {'is' if len(optional) == 1 else 'are'} not set: a device "
+             f"that asks for an enable password is collected without privileged mode")
+        return
+
+    def guarded(ask: Any) -> Any:
+        def asking(prompt: str) -> str:
+            try:
+                return ask(prompt)
+            except KeyboardInterrupt:
+                raise _AskInterrupted from None
+        return asking
+
     _out()
     _out(f"Logins {testbed.path} refers to that are not set. Typed here, they are kept in memory "
          f"for this run and written nowhere:")
     try:
-        credentials.ensure(wanted, interactive=True)
+        credentials.ensure(required, interactive=True, ask=guarded(input), ask_secret=guarded(getpass.getpass))
+        for name in optional:
+            # Optional: an empty answer means the login password, or no enable at all.
+            try:
+                credentials.ensure([name], interactive=True, ask=guarded(input),
+                                   ask_secret=guarded(getpass.getpass))
+            except credentials.CredentialsError:
+                os.environ.setdefault(name, "")
+    except _AskInterrupted:
+        raise KeyboardInterrupt from None
     except credentials.CredentialsError as exc:
         raise _Refused(f"{exc}. Nothing was started.") from None
 
@@ -887,8 +1001,9 @@ def _collect(args: argparse.Namespace) -> int:
         args.testbed = DEFAULT_TESTBED
     testbed = _inspect_testbed(Path(args.testbed), policy.os_names)
 
-    # What to collect and how wide: a flag, then what was remembered, then
-    # (for a retry) what the run that is retried collected, then everything.
+    # What to collect and how wide: a flag; then, for a retry, what the run
+    # it goes back to collected, so that the merged result is one reading;
+    # then what was remembered; then everything.
     available = list(policy.available_features)
     remembered_file = settings_path(testbed.path)
     remembered = _load_settings(remembered_file)
@@ -896,15 +1011,20 @@ def _collect(args: argparse.Namespace) -> int:
     source = ""
     if args.features is not None:
         features = [key for key in args.features if key in available]
-    elif "features" in remembered:
-        features = [key for key in remembered["features"] if key in available]
-        source = f" (remembered in {remembered_file}; delete it to collect everything)"
+        if base is not None and isinstance(base.manifest.get("features"), list) \
+                and set(features) != set(base.manifest["features"]):
+            source = (f" (run {base.snapshot_id} collected other groups; the merged result records "
+                      f"which device was asked for what)")
     elif base is not None and isinstance(base.manifest.get("features"), list):
         features = [key for key in base.manifest["features"] if key in available]
         source = f" (as in {base.snapshot_id})"
+    elif "features" in remembered:
+        features = [key for key in remembered["features"] if key in available]
+        source = f" (remembered in {remembered_file}; delete it to collect everything)"
     workers = args.workers or remembered.get("workers") or DEFAULT_WORKERS
 
     # Which devices. A retry names them from the run it goes back to.
+    same_device: dict[str, str] = {}
     devices = args.devices
     if base is not None:
         wanted = runreport.retry_names(base.manifest)
@@ -914,7 +1034,7 @@ def _collect(args: argparse.Namespace) -> int:
             _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
             return EXIT_COMPLETE
-        names, gone = merge.current_names(base, wanted, set(testbed.devices)) if testbed.devices else \
+        names, gone = merge.current_names(wanted, set(testbed.devices), testbed.text) if testbed.devices else \
             ({name: name for name in wanted}, [])
         if gone:
             _out(f"Note:       not retried, no longer live in {testbed.path} (commented out or removed): "
@@ -923,11 +1043,18 @@ def _collect(args: argparse.Namespace) -> int:
             raise _Refused(f"none of the {len(wanted)} device(s) to retry is live in {testbed.path}. "
                            f"Uncomment their blocks, or pass the testbed that run used with --testbed.")
         devices = list(dict.fromkeys(names.values()))
+        same_device = {old: new for old, new in names.items() if old != new}
 
-    # An `os:` the Collector does not know, on a device this run would log in to.
-    unknown = [line for name, line in testbed.unknown_os.items() if not devices or name in devices]
-    if unknown:
-        raise _Refused(*unknown)
+    # An `os:` the Collector does not know matters only on a device this run
+    # logs in to: never on a jump host (`os: linux`), never on one --devices
+    # left out. Such a device is skipped by the engine and reported with the
+    # rest; the run is refused only where it would have nothing to collect.
+    targets = testbed.targets(devices)
+    unknown = [name for name in targets if name in testbed.unknown_os]
+    if unknown and len(unknown) == len(targets):
+        raise _Refused(*(testbed.unknown_os[name] for name in unknown))
+    for name in unknown:
+        _out(f"Note:       {testbed.unknown_os[name]} It is skipped and reported with the failures.")
 
     crawl_scope = [part for group in (args.crawl_scope or []) for part in group]
     strict = bool(args.strict_host_keys)
@@ -964,7 +1091,7 @@ def _collect(args: argparse.Namespace) -> int:
             what = "base state and " + ", ".join(feature_label(key) for key in features)
         _out(f"Collecting: {what}{source}")
         counts = []
-        for os_name in sorted(by_os):
+        for os_name in sorted(os_name for os_name in by_os if os_name in policy.os_names):
             plan = policy.plan_for(os_name)
             counts.append(f"{os_name} {len(plan.selected_parse(features)) + len(plan.raw_only)}")
         if counts:
@@ -997,7 +1124,17 @@ def _collect(args: argparse.Namespace) -> int:
     # an explicit --features, --yes or a retry is an answer.
     if interactive and not args.yes and args.features is None and base is None:
         _out()
-        answer = _ask("Press Enter to start, or type s and Enter for settings (q: quit): ").lower()
+        # Only an empty answer starts. Ctrl-D, or input that has ended, is
+        # not an answer and starts nothing; anything unrecognised is asked again.
+        while True:
+            try:
+                answer = input("Press Enter to start, or type s and Enter for settings (q: quit): ").strip().lower()
+            except EOFError:
+                answer = "q"
+                _out()
+            if answer in ("", "q", "quit", "n", "no", "s", "settings"):
+                break
+            _out(f"  Not an answer: {answer!r}. Enter alone starts the run; s opens the settings; q quits.")
         if answer in ("q", "quit", "n", "no"):
             _out("Nothing was started.")
             return EXIT_REFUSED
@@ -1013,7 +1150,7 @@ def _collect(args: argparse.Namespace) -> int:
                          f"({exc.strerror or exc}).")
             _out()
             say_plan(changed_only=True)
-    _ensure_credentials(testbed, interactive)
+    _ensure_credentials(testbed, targets, interactive)
 
     resilience = Resilience.collector(
         login_interval=max(0.0, args.login_interval),
@@ -1068,6 +1205,8 @@ def _collect(args: argparse.Namespace) -> int:
             # One line per finished device, and a second Ctrl-C abandons.
             notify=progress,
             drain_patience=0,
+            # Ordinary on old equipment, counted in the summary: INFO in collect.log.
+            routine=("unsupported", "unparsed"),
         )
     except KeyboardInterrupt:
         interrupted = True
@@ -1108,12 +1247,15 @@ def _collect(args: argparse.Namespace) -> int:
     merged_note = ""
     if base is not None:
         try:
-            merged = merge.merge_runs(base.root, root, args.base_dir)
+            merged = merge.merge_runs(base.root, root, args.base_dir, same_device=same_device)
             result_root, result = merged.root, merged.manifest
+            answers = sum(len(commands) for commands in merged.commands_kept.values())
             merged_note = (
                 f"  Merged:   {base.snapshot_id} and this retry ({root.name}) into {merged.root.name}: "
                 f"{len(merged.replaced)} device(s) taken from the retry"
                 + (f", {len(merged.kept)} kept as first collected" if merged.kept else "")
+                + (f"; {answers} answer(s) on {len(merged.commands_kept)} device(s) kept from the earlier "
+                   f"run where the retry got none" if answers else "")
             )
         except (merge.MergeError, OSError) as exc:
             merged_note = (f"  Not merged: {exc}. The retry stands alone in {root}; "
@@ -1123,7 +1265,9 @@ def _collect(args: argparse.Namespace) -> int:
 
     finalized: list[str] = []
     renamed: dict[str, str] = {}
-    if not args.no_finalize and not interrupted:
+    # Only from a run that finished and logged in somewhere: a run that
+    # reached nothing proved nothing about the testbed.
+    if not args.no_finalize and not interrupted and runreport.exit_state(result) != "nothing":
         finalized, renamed = _finalize_after(Path(args.testbed), result_root)
 
     summary = result["summary"]
@@ -1180,6 +1324,10 @@ def _collect(args: argparse.Namespace) -> int:
     retry = _command_line("collect", f"--testbed {args.testbed}", "--retry-failed", _base_flag(args))
     export = _command_line("export", _base_flag(args))
     again = len(runreport.retry_names(result))
+    if interrupted and not again:
+        _out("Every device had finished when the run was stopped; nothing is left to collect.")
+        _out(f"Next: {export}")
+        return _leave(EXIT_INTERRUPTED, progress)
     if interrupted:
         _out(f"What finished is kept. The {again} device(s) not finished can be collected on their own "
              f"and merged with it:")
@@ -1212,7 +1360,10 @@ def _finalize_after(testbed: Path, snapshot: Path) -> tuple[list[str], dict[str,
     from netstate import testbedgen
 
     try:
-        done = testbedgen.finalize_run(testbed_path=testbed, snapshot=snapshot, disable_unreached=False)
+        # Only what a login proved is written; a fix a failure merely suggests goes in as a comment.
+        done = testbedgen.finalize_run(
+            testbed_path=testbed, snapshot=snapshot, disable_unreached=False, apply_suggestions=False,
+        )
     except (testbedgen.TestbedError, OSError) as exc:
         reason = " ".join(str(exc).split())
         return [f"  Testbed:  not corrected: {reason}"], {}
@@ -1264,6 +1415,18 @@ def cmd_export(args: argparse.Namespace) -> int:
                 else "the newest run of the whole testbed" if chosen.kind in (merge.WHOLE, merge.CUT_SHORT)
                 else "the newest run there")
         _out(f"  Snapshot: {chosen.root}, {what}")
+        if not merge.connected(chosen.manifest):
+            # Never by default: an archive of a run that logged in nowhere holds nothing.
+            good = [run for run in merge.runs_under(args.base_dir) if merge.connected(run.manifest)]
+            _out(f"Export refused: {chosen.snapshot_id} logged in to none of its "
+                 f"{len(chosen.manifest.get('devices') or {})} device(s); there is nothing in it to send.")
+            if good:
+                best = max(good, key=lambda run: (run.kind == merge.WHOLE, merge.connected(run.manifest), run.key))
+                _out(f"  An earlier run logged in to {merge.connected(best.manifest)} device(s): "
+                     f"`{PROGRAM} export --snapshot {best.root}` ships that one.")
+            _out(f"  `{PROGRAM} export --snapshot {chosen.root}` exports this run all the same.")
+            _out("  Nothing was written.")
+            return EXIT_REFUSED
         warnings = merge.shipping_warnings(chosen, args.base_dir)
     else:
         try:
@@ -1376,7 +1539,9 @@ def cmd_support_bundle(args: argparse.Namespace) -> int:
         _out(f"    {name}  ({exports.human_size(size)})")
     for name in packed.missing:
         _out(f"  Not there to pack: {name}")
-    _out("  It holds no device output (raw/, state/) and no testbed.")
+    _out("  It holds no raw/ or state/ file and no testbed. Of a device that logged in, only the login is")
+    _out("  packed, not what it answered; the log and the manifest quote a device only inside a failure")
+    _out("  message, redacted.")
     _out()
     _out("  Nothing was sent. Read it if you wish (tar -tzf lists it, tar -xzf unpacks it), then")
     _out("  send the file to your contact yourself.")
@@ -1492,7 +1657,11 @@ def _internal_error(exc: BaseException, argv: Sequence[str] | None) -> int:
         f"when: {datetime.now(UTC).isoformat()}\n\n{report}"
     )
     name = f"{ERROR_LOG_PREFIX}{datetime.now(UTC):%Y%m%dT%H%M%SZ}.log"
-    for folder in (Path.cwd(), Path(tempfile.gettempdir())):
+    try:
+        here = Path.cwd()
+    except OSError:
+        here = Path(tempfile.gettempdir())
+    for folder in (here, Path(tempfile.gettempdir())):
         path = folder / name
         try:
             path.write_text(text, encoding="utf-8")
@@ -1514,9 +1683,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     owner_only_umask()
     args = build_parser().parse_args(argv)
     _setup_logging(getattr(args, "verbose", False), quiet=getattr(args, "command", "") == "collect")
+    global _stdout_gone
+    _stdout_gone = False
     with _signals_as_interrupt():
         try:
             return args.func(args)
+        except BrokenPipeError:
+            # Whoever read the output went away (`... | head`); not a defect,
+            # and nothing more can be said to them.
+            _stdout_gone = True
+            return EXIT_PARTIAL
         except KeyboardInterrupt:
             # Ctrl-C at a question, or while a command that is not a run was
             # working. A run handles its own, and says what it kept.

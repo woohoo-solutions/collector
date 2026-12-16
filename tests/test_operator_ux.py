@@ -50,9 +50,14 @@ def answered(name: str, os_name: str = "ios", commands: int = 3, unsupported=(),
     return result
 
 
-def unreached(name: str, error: str, kind: str | None = None, os_name: str = "ios"):
+def unreached(name: str, error: str, kind: str | None = None, os_name: str = "ios", cause: str | None = None):
+    """A device that was not logged in to, with the cause the engine records for that error."""
+    if cause is None:
+        cause = (collector.CAUSE_AUTH if "Permission denied" in error else collector.CAUSE_NO_ANSWER
+                 if kind == FAILURE_NO_ANSWER else collector.CAUSE_TIMEOUT if "timeout" in error
+                 else collector.CAUSE_OTHER)
     return collector.DeviceResult(name=name, os=os_name, connected=False, error=error.format(name=name),
-                                  failure_kind=kind)
+                                  failure_kind=kind, failure_cause=cause)
 
 
 class Terminal(io.StringIO):
@@ -123,11 +128,13 @@ class OperatorCase(unittest.TestCase):
                 gate.verdict(True if refused else False if result.connected else None, "the password")
         except LoginsStopped:
             return collector.DeviceResult(name=device.name, os=device.os, error=collector.NOT_ATTEMPTED_ERROR,
-                                          failure_kind=FAILURE_NOT_ATTEMPTED)
+                                          failure_kind=FAILURE_NOT_ATTEMPTED,
+                                          failure_cause=collector.CAUSE_NOT_ATTEMPTED)
         return result
 
-    def main(self, *argv: str, typed: str = "", tty: bool = False, env=None) -> tuple[int, str]:
-        out = io.StringIO()
+    def main(self, *argv: str, typed: str = "", tty: bool = False, env=None, screen=None) -> tuple[int, str]:
+        """Run the command line. `tty` is the keyboard; `screen` is stdout, a terminal too unless said otherwise."""
+        out = Terminal(tty=tty if screen is None else screen)
         stdin = Terminal(typed, tty)
         environment = dict(ENVIRONMENT if env is None else env)
         with mock.patch.object(sys, "stdin", stdin), mock.patch.dict(os.environ, environment), \
@@ -411,11 +418,37 @@ class Progress(OperatorCase):
         self.assertIn("Login invalid", (root / "collect.log").read_text(encoding="utf-8"))
 
 
-class UnsupportedIsNotAWarning(unittest.TestCase):
-    def test_unsupported_and_unparsed_are_logged_at_info(self):
-        self.assertEqual(collector._status_level("unsupported"), logging.INFO)
-        self.assertEqual(collector._status_level("unparsed"), logging.INFO)
-        self.assertEqual(collector._status_level("failed"), logging.WARNING)
+class UnsupportedIsNotAWarning(OperatorCase):
+    def test_the_engine_s_own_levels_are_what_they_were(self):
+        # For the product that imports netstate: every command without a parsed answer is a warning.
+        for status in ("unsupported", "unparsed", "failed"):
+            self.assertEqual(collector._status_level(status), logging.WARNING)
+        import inspect
+
+        self.assertEqual(inspect.signature(collector.run_collect).parameters["routine"].default, ())
+
+    def test_a_run_that_calls_them_routine_logs_them_at_info_and_only_while_it_runs(self):
+        with collector.routine_statuses(("unsupported", "unparsed")):
+            self.assertEqual(collector._status_level("unsupported"), logging.INFO)
+            self.assertEqual(collector._status_level("unparsed"), logging.INFO)
+            self.assertEqual(collector._status_level("failed"), logging.WARNING)
+        self.assertEqual(collector._status_level("unsupported"), logging.WARNING)
+
+    def test_the_command_line_asks_for_it(self):
+        engine = self.engine()
+        seen = []
+        self.behaviour = {"R1": lambda name, root: (seen.append(collector._status_level("unsupported")),
+                                                    answered(name))[1]}
+        self.collect()
+        self.assertEqual(engine.call_args.kwargs["routine"], ("unsupported", "unparsed"))
+        self.assertEqual(seen, [logging.INFO])
+        self.assertEqual(collector._status_level("unsupported"), logging.WARNING)
+
+    def test_the_release_is_0_5_0(self):
+        from netstate import __version__
+
+        self.assertEqual(__version__, "0.5.0")
+        self.assertIn("## 0.5.0", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------
@@ -704,13 +737,24 @@ class RetryIntoOneResult(OperatorCase):
         self.assertEqual(manifest["device_sources"]["R4"], first.name)
         self.assertIn("1 kept as first collected", said)
 
-    def test_retry_follows_a_device_finalize_renamed(self):
-        first = self.first_run()
-        run = merge.Run(first, merge.read_manifest(first))
-        with mock.patch.object(merge, "_hostnames", return_value={"R4": "core-4"}):
-            found, gone = merge.current_names(run, ["R2", "R4", "R9"], {"R1", "R2", "R3", "core-4"})
-        self.assertEqual(found, {"R2": "R2", "R4": "core-4"})
+    def test_a_rename_is_followed_only_where_the_testbed_itself_records_it(self):
+        text = (
+            "devices:\n"
+            "  R2:\n    os: ios\n\n"
+            "  core-4:\n    # was R4 before the device gave its own hostname\n    os: ios\n\n"
+            "  Router:\n    os: ios\n\n"
+            "  edge-9:\n    # was dev_192_0_2_9 before the device gave its own hostname\n"
+            "    # was edge before the device gave its own hostname\n    os: ios\n"
+        )
+        self.assertEqual(merge.renames_in(text), {"R4": "core-4", "dev_192_0_2_9": "edge-9", "edge": "edge-9"})
+        names = {"R2", "core-4", "Router", "edge-9"}
+        found, gone = merge.current_names(["R2", "R4", "R9", "dev_192_0_2_9"], names, text)
+        self.assertEqual(found, {"R2": "R2", "R4": "core-4", "dev_192_0_2_9": "edge-9"})
+        # R9 gave the hostname "Router" in its run; that proves nothing about the block called Router.
         self.assertEqual(gone, ["R9"])
+        # A name that is live again is itself, whatever a comment says.
+        self.assertEqual(merge.renames_in(text + "  R4:\n    os: ios\n"),
+                         {"dev_192_0_2_9": "edge-9", "edge": "edge-9"})
 
     def test_a_device_the_run_renamed_in_the_testbed_is_retried_and_merged_under_its_new_name(self):
         def names_itself(name, root):
@@ -976,7 +1020,7 @@ class TheEngineTellsWhoeverWatches(OperatorCase):
         self.assertIsNone(parameters["notify"].default)
         self.assertIsNone(parameters["drain_patience"].default)
         self.assertEqual(collector.DRAIN_PATIENCE, 1)
-        self.assertEqual(list(parameters)[-2:], ["notify", "drain_patience"])
+        self.assertEqual(list(parameters)[-3:], ["notify", "drain_patience", "routine"])
 
     def test_a_run_reports_its_start_and_each_device_and_survives_an_observer_that_fails(self):
         events: list[tuple[str, dict]] = []
@@ -1129,13 +1173,57 @@ class PlainErrors(OperatorCase):
         self.assertRegex(said, r"is not valid YAML: .*at line \d+, column \d+")
         self.assertNotIn("s3cret-typed-here", said)
 
-    def test_an_unknown_os_names_the_device_the_line_and_the_known_ones(self):
-        self.write_testbed((("R1", "ios"), ("R2", "iosx"), ("R3", "cisco")))
+    def test_an_unknown_os_on_every_device_is_refused_naming_the_device_the_line_and_the_known_ones(self):
+        self.write_testbed((("R2", "iosx"), ("R3", "cisco")))
         said = self.refused()
         first, second = said.splitlines()
-        self.assertEqual(first, f"Refused: R2 has os: iosx (line 18 of {self.testbed_path}), which the Collector "
+        self.assertEqual(first, f"Refused: R2 has os: iosx (line 10 of {self.testbed_path}), which the Collector "
                                 f"does not know. Known: {', '.join(collector.CommandPolicy.load().os_names)}.")
-        self.assertIn("R3 has os: cisco (line 26", second)
+        self.assertIn("R3 has os: cisco (line 18", second)
+
+    def test_an_unknown_os_on_one_device_is_a_note_and_the_engine_skips_it_as_before(self):
+        self.write_testbed((("R1", "ios"), ("R2", "iosx")))
+        self.behaviour = {"R2": lambda name, root: unreached(
+            name, "no allowlist entry for OS 'iosx'", os_name="iosx", cause=collector.CAUSE_TESTBED)}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertIn(f"Note:       R2 has os: iosx (line 18 of {self.testbed_path}), which the Collector does "
+                      f"not know.", said)
+        self.assertIn("It is skipped and reported with the failures.", said)
+        self.assertEqual(sorted(self.collected), ["R1", "R2"])
+        self.assertIn("  testbed: 1 device(s), the device's block in the testbed cannot be used", said)
+
+    def test_a_testbed_init_wrote_with_a_linux_jump_host_is_collected(self):
+        # 0.4.5 collected such an estate; the jump host's `os: linux` is no device's os.
+        from netstate.inventory import Host
+        from netstate.testbedgen import EstatePlan, JumpHost, render
+
+        plan = EstatePlan(name="lab", hosts=[Host("192.0.2.31", os="iosxe"), Host("192.0.2.32", os="ios")],
+                          jump=JumpHost(address="198.51.100.7", username="ops"))
+        text = render(plan)
+        self.testbed_path.write_text(text, encoding="utf-8")
+        self.assertIn("os: linux", text)
+        inspected = cli._inspect_testbed(self.testbed_path, collector.CommandPolicy.load().os_names)
+        self.assertEqual(len(inspected.jump_hosts), 1)
+        [jump] = inspected.jump_hosts
+        targets = inspected.targets()
+        self.assertEqual(len(targets), 2)
+        self.assertNotIn(jump, targets)
+        self.testbed = SimpleNamespace(devices={
+            name: SimpleNamespace(name=name, os=inspected.devices[name], connections={}, custom={}, credentials={})
+            for name in targets
+        })
+        env = {**ENVIRONMENT, "DISCONET_ENABLE_PASSWORD": "e", "DISCONET_JUMP_PASSWORD": "j"}
+        code, said = self.collect(env=env)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("Refused", said)
+        self.assertNotIn("linux", said)
+        self.assertIn("Devices:    2 in", said)
+        self.assertEqual(sorted(self.collected), sorted(targets))
+        # The jump host's own login is needed by the devices behind it, and is asked for by name.
+        code, said = self.collect(env={**ENVIRONMENT, "DISCONET_ENABLE_PASSWORD": "e"})
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn("DISCONET_JUMP_PASSWORD is not set", said)
 
     def test_an_unknown_os_on_a_device_the_run_does_not_touch_stops_nothing(self):
         self.write_testbed((("R1", "ios"), ("R2", "iosx")))
@@ -1160,7 +1248,7 @@ class PlainErrors(OperatorCase):
         self.assertIn("defines no devices", self.refused())
 
     def test_no_testbed_at_a_terminal_points_to_init(self):
-        out = io.StringIO()
+        out = Terminal(tty=True)
         with mock.patch.object(sys, "stdin", Terminal(tty=True)), redirect_stdout(out), \
                 mock.patch.object(cli, "DEFAULT_TESTBED", str(self.dir / "absent.yaml")):
             code = cli.main(["collect"])
@@ -1256,7 +1344,7 @@ class SupportBundle(OperatorCase):
             self.assertRegex(said, rf"\n    {re.escape(name)}  \(")
         self.assertIn("Holds 5 file(s)", said)
         self.assertIn("Nothing was sent.", said)
-        self.assertIn("It holds no device output (raw/, state/) and no testbed.", said)
+        self.assertIn("It holds no raw/ or state/ file and no testbed.", said)
         from netstate import __version__
 
         self.assertIn(f"disconet-collector {__version__}", files[f"{top}/version.txt"])
@@ -1349,6 +1437,599 @@ class ExitCodes(OperatorCase):
             for code in ("  0 ", "  1 ", "  2 ", "  3 ", "  70 ", "  130 "):
                 self.assertIn(code, text)
         self.assertIn("interrupted", parser.format_help())
+
+
+# --------------------------------------------------------------------------
+# What the review of the first version found, a test for each
+# --------------------------------------------------------------------------
+
+
+class TheCauseIsTheOneTheRunRecorded(OperatorCase):
+    """Failures are grouped by `failure_cause`, which the engine writes; the error's words are not read."""
+
+    FAILED = RuntimeError("failed to connect to R1")
+    HOP = ("ssh -l ops 198.51.100.7\nops@jump:~$ \nssh -l netops 198.51.100.33\n")
+    # (what the dialog says, via a jump host, host-key policy, double enable used) -> the cause
+    HINTS = (
+        ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n", False, "accept-new", False, "host-key-changed"),
+        ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n", True, "strict", False, "host-key-changed"),
+        ("No ED25519 host key is known for 192.0.2.1 and you have requested strict checking.\n"
+         "Host key verification failed.\n", False, "strict", False, "host-key"),
+        ("No ED25519 host key is known for 192.0.2.1 and you have requested strict checking.\n"
+         "Host key verification failed.\n", False, "accept-new", False, "host-key-unpinned"),
+        ("The authenticity of host '192.0.2.1' can't be established.\n"
+         "Are you sure you want to continue connecting (yes/no/[fingerprint])?\n", False, "strict", False, "host-key"),
+        ("Host key verification failed.\n", True, "accept-new", False, "host-key-jump"),
+        ("Host key verification failed.\n", True, "strict", False, "host-key-jump"),
+        ("Bad server host key: Invalid key length\n", False, "accept-new", False, "negotiation"),
+        ("Unable to negotiate with 192.0.2.1 port 22: no matching key exchange method found. "
+         "Their offer: diffie-hellman-group1-sha1\n", False, "accept-new", False, "negotiation"),
+        ("Unable to negotiate with 192.0.2.1 port 22: no matching host key type found. Their offer: ssh-rsa\n",
+         False, "accept-new", True, "negotiation"),
+        ("Router>terminal length 0\n% Authorization failed.\n", False, "accept-new", False, "enable"),
+        ("Router>terminal width 0\n% Invalid input detected at '^' marker.\n", False, "accept-new", False, "enable"),
+        (HOP, True, "accept-new", False, "jump-host"),
+        ("Router>\n% Authorization failed.\n", False, "accept-new", True, None),
+        ("Permission denied, please try again.\n", False, "accept-new", False, None),
+        ("", False, "accept-new", False, None),
+    )
+
+    def test_every_hint_the_engine_can_give_has_its_cause_and_the_two_never_disagree(self):
+        seen = set()
+        for dialog, jump, policy, double, expected in self.HINTS:
+            with self.subTest(dialog=dialog[:40], jump=jump, policy=policy):
+                cause = collector.connect_failure_cause(self.FAILED, double, dialog, via_jump_host=jump,
+                                                        host_keys=policy)
+                hint = collector.connect_failure_hint(self.FAILED, double, dialog, 90, known_hosts="known_hosts",
+                                                      via_jump_host=jump, host_keys=policy)
+                self.assertEqual(cause, expected)
+                self.assertEqual(hint is None, cause is None, hint)
+                seen.add(cause)
+        # Every cause the hint function can come to was fed.
+        self.assertEqual(seen - {None}, {"host-key-changed", "host-key", "host-key-unpinned", "host-key-jump",
+                                         "negotiation", "enable", "jump-host"})
+
+    def test_every_cause_the_engine_records_has_a_group_a_title_and_a_fix(self):
+        causes = {value for name, value in vars(collector).items() if name.startswith("CAUSE_")}
+        self.assertGreaterEqual(len(causes), 19)
+        for cause in causes:
+            self.assertIn(cause, runreport.REASONS, cause)
+            self.assertIn(cause, runreport.ORDER, cause)
+            self.assertEqual(runreport.reason_code({"connected": False, "failure_cause": cause, "error": "x"}), cause)
+
+    def test_the_recorded_cause_wins_over_whatever_the_words_of_the_error_suggest(self):
+        # The accept-new host-key text names --strict-host-keys; a defect's text may quote a timeout.
+        unpinned = {"connected": False, "failure_cause": "host-key-unpinned",
+                    "error": "connect failed: x — its host key is not pinned in known_hosts: the Collector accepts "
+                             "a new key on first use, and none was pinned for this address."}
+        self.assertEqual(runreport.reason_code(unpinned), "host-key-unpinned")
+        self.assertNotIn("--strict-host-keys", runreport.REASONS["host-key-unpinned"][1])
+        defect = {"connected": False, "failure_cause": "internal",
+                  "error": "collection stopped by an unexpected error: TimeoutError: timeout while reading "
+                           "Permission denied"}
+        self.assertEqual(runreport.reason_code(defect), "internal")
+        self.assertIn("known_hosts", runreport.REASONS["host-key-jump"][1])
+        self.assertIn("jump host", runreport.REASONS["host-key-jump"][0])
+        # A cause this release does not know is not guessed at.
+        self.assertEqual(runreport.reason_code({"connected": False, "failure_cause": "something-new",
+                                                "error": "Permission denied, please try again."}), "other")
+        # Only a manifest written before the field existed is read by its words.
+        self.assertEqual(runreport.reason_code({"connected": False,
+                                                "error": "Permission denied, please try again."}), "auth")
+
+    def test_the_manifest_carries_the_cause_only_for_a_device_that_was_not_logged_in_to(self):
+        failed = unreached("R1", TIMED_OUT).as_dict()
+        self.assertEqual(failed["failure_cause"], "timeout")
+        self.assertNotIn("failure_kind", failed)      # its two values and its meaning are as they were
+        self.assertNotIn("failure_cause", answered("R1").as_dict())
+        self.assertEqual(collector.DeviceResult(name="R1").failure_cause, None)
+
+
+class MergeKeepsEveryDeviceAndEveryAnswer(unittest.TestCase):
+    """The merge on its own, over snapshots on disk."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name) / "snapshots"
+        patcher = mock.patch.object(collector, "record_snapshot")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_on_disk(self, name: str, created: str, devices: dict[str, dict], **extra) -> Path:
+        """A run: device -> {"commands": {command: status}, plus whatever the entry carries}."""
+        root = self.base / name
+        entries = {}
+        for device, spec in devices.items():
+            commands = []
+            for command, status in spec.get("commands", {}).items():
+                entry = {"command": command, "status": status, "raw_file": None, "state_file": None,
+                         "detail": None if status in merge.ANSWERED else "timed out after 120s"}
+                if status in merge.ANSWERED:
+                    relative = f"{device}/raw/{command.replace(' ', '_')}.txt"
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (root / relative).write_text(f"{name}: {device}: {command}\n", encoding="utf-8")
+                    entry["raw_file"] = relative
+                commands.append(entry)
+            connected = spec.get("connected", bool(commands))
+            entries[device] = {"name": device, "os": "ios", "connected": connected, "commands": commands,
+                               "error": None if connected else spec.get("error", "connect failed: timeout"),
+                               "connect_log": None,
+                               **{key: value for key, value in spec.items()
+                                  if key not in ("commands", "connected", "error")}}
+        root.mkdir(parents=True, exist_ok=True)
+        manifest = {"netstate_version": "0.5.0", "snapshot_id": name, "created_at": created,
+                    "finished_at": created, "testbed": "testbed.yaml", "commands_sha256": "a" * 64,
+                    "features": ["ospf", "bgp"], "features_skipped": ["multicast"], "retry_of": "",
+                    "devices_not_requested": [], "partial": False, "devices": entries, **extra}
+        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (root / "collect.log").write_text(f"log of {name}\n", encoding="utf-8")
+        return root
+
+    def merged(self, first: Path, retry: Path, **kwargs):
+        return merge.merge_runs(first, retry, self.base, **kwargs)
+
+    def test_two_devices_that_give_the_same_hostname_stay_two_devices(self):
+        """A base device's hostname was taken for the name of another device the retry held."""
+        config = {"show running-config": "raw", "show version": "parsed"}
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00", {
+            # sw1 calls itself "Router" (a factory name) and was collected in full.
+            "sw1": {"commands": config},
+            # A different device is NAMED Router in the testbed, and failed.
+            "Router": {"connected": False},
+            "sw3": {"commands": config},
+        })
+        (first / "sw1" / "raw" / "show_running-config.txt").write_text("hostname Router\n", encoding="utf-8")
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00", {"Router": {"commands": config}},
+                                 retry_of="a")
+        done = self.merged(first, retry)
+        devices = done.manifest["devices"]
+        self.assertEqual(sorted(devices), ["Router", "sw1", "sw3"])
+        self.assertEqual(done.manifest["device_sources"], {"sw1": "a", "Router": "b", "sw3": "a"})
+        # The retry's good reading of Router is in, and sw1's own reading is untouched.
+        self.assertTrue(devices["Router"]["connected"])
+        self.assertEqual((done.root / "sw1/raw/show_running-config.txt").read_text(encoding="utf-8"),
+                         "hostname Router\n")
+        self.assertEqual(done.manifest["summary"]["devices_total"], 3)
+
+    def test_a_name_is_followed_only_where_the_caller_proved_it_and_never_onto_another_device(self):
+        config = {"show version": "parsed"}
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00", {
+            "R4": {"commands": {"show version": "parsed", "show ip route": "failed"}}, "core-4": {"commands": config},
+            "R5": {"commands": {"show version": "failed"}},
+        })
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00",
+                                 {"core-5": {"commands": config}, "core-4": {"commands": config}}, retry_of="a")
+        # R5 is core-5 now (proved). R4 -> core-4 is refused: the earlier run holds core-4 as another device.
+        done = self.merged(first, retry, same_device={"R5": "core-5", "R4": "core-4"})
+        self.assertEqual(sorted(done.manifest["devices"]), ["R4", "core-4", "core-5"])
+        self.assertEqual(done.manifest["device_sources"], {"R4": "a", "core-4": "b", "core-5": "b"})
+        # Without the proof nothing is joined, and no device is lost.
+        done = self.merged(first, retry)
+        self.assertEqual(sorted(done.manifest["devices"]), ["R4", "R5", "core-4", "core-5"])
+
+    def test_the_merge_never_holds_fewer_devices_than_the_run_it_started_from(self):
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00", {
+            f"R{number}": {"commands": {"show version": "parsed"}} for number in range(1, 30)})
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00", {"R3": {"connected": False}}, retry_of="a")
+        done = self.merged(first, retry, same_device={f"R{n}": "R3" for n in range(1, 30)})
+        self.assertEqual(len(done.manifest["devices"]), 29)
+
+    def test_a_retry_that_logs_in_but_answers_less_does_not_cost_an_earlier_answer(self):
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00", {"R1": {"commands": {
+            "show version": "parsed", "show running-config": "raw", "show ip route": "parsed",
+            "show ip ospf neighbor": "failed", "show mpls ldp neighbor": "unsupported"}}})
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00", {"R1": {"commands": {
+            "show version": "parsed", "show running-config": "failed", "show ip route": "failed",
+            "show ip ospf neighbor": "parsed", "show mpls ldp neighbor": "unsupported"}}}, retry_of="a")
+        done = self.merged(first, retry)
+        commands = {c["command"]: c for c in done.manifest["devices"]["R1"]["commands"]}
+        self.assertEqual({command: entry["status"] for command, entry in commands.items()}, {
+            "show version": "parsed", "show running-config": "raw", "show ip route": "parsed",
+            "show ip ospf neighbor": "parsed", "show mpls ldp neighbor": "unsupported"})
+        # Each answer's file is the one of the run that gave it.
+        read = {command: (done.root / entry["raw_file"]).read_text(encoding="utf-8").split(":")[0]
+                for command, entry in commands.items() if entry["raw_file"]}
+        self.assertEqual(read, {"show version": "b", "show running-config": "a", "show ip route": "a",
+                                "show ip ospf neighbor": "b"})
+        # What was kept is recorded, and counted by the summary as answered.
+        self.assertEqual(done.commands_kept, {"R1": ["show running-config", "show ip route"]})
+        self.assertEqual(done.manifest["commands_kept"],
+                         {"R1": {"from": "a", "commands": ["show running-config", "show ip route"]}})
+        self.assertEqual(done.manifest["summary"]["commands_failed"], 0)
+        self.assertEqual(runreport.retry_names(done.manifest), [])
+
+    def test_a_device_the_retry_never_tried_keeps_the_cause_the_earlier_run_found(self):
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00", {
+            "R1": {"connected": False, "error": "connect failed: Permission denied", "failure_cause": "auth"},
+            "R2": {"connected": False, "error": "connect failed: timeout", "failure_cause": "timeout"},
+            "R3": {"connected": False, "error": "not attempted", "failure_kind": "not-attempted",
+                   "failure_cause": "not-attempted"},
+        })
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00", {
+            "R1": {"connected": False, "error": "not attempted: logins stopped", "failure_kind": "not-attempted",
+                   "failure_cause": "not-attempted"},
+            "R2": {"connected": False, "error": "not attempted: interrupted", "failure_kind": "not-attempted",
+                   "failure_cause": "interrupted"},
+            "R3": {"connected": False, "error": "no answer on TCP/22", "failure_kind": "no-answer",
+                   "failure_cause": "no-answer"},
+        }, retry_of="a")
+        done = self.merged(first, retry)
+        causes = {name: entry["failure_cause"] for name, entry in done.manifest["devices"].items()}
+        # A real cause is not replaced by "not tried"; a real cause does replace "not tried".
+        self.assertEqual(causes, {"R1": "auth", "R2": "timeout", "R3": "no-answer"})
+        self.assertEqual(done.manifest["device_sources"], {"R1": "a", "R2": "a", "R3": "b"})
+
+    def test_feature_groups_that_differ_between_the_runs_are_recorded_as_they_were(self):
+        config = {"show version": "parsed"}
+        first = self.run_on_disk("a", "2026-12-01T10:00:00+00:00",
+                                 {"R1": {"commands": config}, "R2": {"connected": False}})
+        retry = self.run_on_disk("b", "2026-12-01T11:00:00+00:00", {"R2": {"commands": config}}, retry_of="a",
+                                 features=["ospf"], features_skipped=["bgp", "multicast"])
+        done = self.merged(first, retry)
+        # `features` is what every device in the result was asked for; the rest is said per device.
+        self.assertEqual(done.manifest["features"], ["ospf"])
+        self.assertEqual(done.manifest["features_skipped"], ["bgp", "multicast"])
+        self.assertEqual(done.manifest["device_features"], {"R1": ["ospf", "bgp"]})
+        # The same groups in both: nothing extra is written.
+        again = self.run_on_disk("c", "2026-12-01T12:00:00+00:00", {"R2": {"commands": config}}, retry_of="a")
+        same = self.merged(first, again)
+        self.assertEqual(same.manifest["features"], ["ospf", "bgp"])
+        self.assertNotIn("device_features", same.manifest)
+
+
+class WhatTheReviewFound(OperatorCase):
+    def test_a_retry_uses_the_earlier_run_s_feature_groups_ahead_of_the_remembered_file(self):
+        engine = self.engine()
+        self.fail_some()
+        self.collect("--features", "all,-multicast")
+        cli.settings_path(self.testbed_path).write_text("features: none\nworkers: 2\n", encoding="utf-8")
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(set(ALL_FEATURES) - set(engine.call_args.kwargs["features"]), {"multicast"})
+        self.assertEqual(engine.call_args.kwargs["workers"], 2)      # the rest of the file still applies
+        merged = self.manifest(self.runs()[-1])
+        self.assertNotIn("multicast", merged["features"])
+        self.assertNotIn("device_features", merged)
+        # A flag still wins, and the merged manifest then says what each device was asked for.
+        self.fail_some()
+        for run in self.runs():
+            (run / "manifest.json").unlink()
+        self.collect("--features", "all")
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed", "--features", "none")
+        self.assertIn("the merged result records which device was asked for what", said)
+        merged = self.manifest(self.runs()[-1])
+        self.assertEqual(merged["features"], [])
+        self.assertEqual(sorted(merged["device_features"]), ["R1"])
+
+    def test_a_retry_is_refused_against_another_testbed(self):
+        self.fail_some()
+        self.collect()
+        [first] = self.runs()
+        other = self.dir / "elsewhere" / "other.yaml"
+        other.parent.mkdir()
+        other.write_text(self.testbed_path.read_text(encoding="utf-8"), encoding="utf-8")
+        engine = self.engine()
+        code, said = self.main("collect", "--testbed", str(other), "--base-dir", str(self.base), "--retry-failed")
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn(f"no run under {self.base} was collected from {other}", said)
+        code, said = self.main("collect", "--testbed", str(other), "--base-dir", str(self.base),
+                               "--retry-failed", "--snapshot", str(first))
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn(f"was collected from {self.testbed_path}, not from {other}", said)
+        engine.assert_not_called()
+        # A run of the testbed in use is preferred to a newer run of another one.
+        manifest = self.manifest(first)
+        newer = self.base / "20991231T000000Z"
+        newer.mkdir()
+        (newer / "manifest.json").write_text(json.dumps({
+            **manifest, "snapshot_id": newer.name, "created_at": "2099-12-31T00:00:00+00:00",
+            "testbed": str(other)}), encoding="utf-8")
+        self.assertEqual(merge.choose_run(self.base, testbed=self.testbed_path).root, first)
+        self.assertEqual(merge.choose_run(self.base).root, newer)
+
+    def test_the_bundle_holds_only_the_login_of_a_device_that_logged_in(self):
+        session = ("Username: netops\nPassword: \nR1#\n"
+                   "2026-12-16 10:00:00,000: %UNICON-INFO: +++ R1 with via 'cli': executing command "
+                   "'terminal length 0' +++\nterminal length 0\nR1#\n"
+                   "2026-12-16 10:00:01,000: %UNICON-INFO: +++ R1 with via 'cli': executing command "
+                   "'show running-config' +++\nshow running-config\nhostname R1\n"
+                   "interface Loopback0\n ip address 192.0.2.99 255.255.255.255\nR1#\n")
+
+        def logged_in_then_failed(name, root):
+            (Path(root) / name).mkdir(parents=True, exist_ok=True)
+            (Path(root) / name / "connect.log").write_text(session, encoding="utf-8")
+            result = answered(name, failed=("show ip route",))
+            result.connect_log = f"{name}/connect.log"
+            return result
+
+        def unmarked(name, root):
+            (Path(root) / name).mkdir(parents=True, exist_ok=True)
+            (Path(root) / name / "connect.log").write_text("R2#\nshow running-config\nhostname R2\n", encoding="utf-8")
+            result = answered(name, failed=("show ip route",))
+            result.connect_log = f"{name}/connect.log"
+            return result
+
+        self.behaviour = {"R1": logged_in_then_failed, "R2": unmarked}
+        self.collect("--workers", "1")
+        [root] = self.runs()
+        code, said = self.main("support-bundle", "--snapshot", str(root))
+        self.assertEqual(code, 0, said)
+        with tarfile.open(self.base / f"{root.name}.support.tar.gz") as tar:
+            files = {info.name.split("/", 1)[1]: tar.extractfile(info).read().decode("utf-8")
+                     for info in tar.getmembers()}
+        kept = files["R1/connect.log"]
+        self.assertIn("Username: netops", kept)
+        self.assertIn("terminal length 0", kept)
+        self.assertIn(bundle.LOGIN_ONLY_NOTE, kept)
+        for output in ("hostname R1", "192.0.2.99", "interface Loopback0"):
+            self.assertNotIn(output, "\n".join(files.values()))
+        # Where the end of the login cannot be told, the transcript is left out and that is said.
+        self.assertNotIn("R2/connect.log", files)
+        self.assertNotIn("hostname R2", "\n".join(files.values()))
+        self.assertIn("R2 logged in, and where its login ends cannot be told", said)
+        # And the statement printed is the true one.
+        self.assertIn("Of a device that logged in, only the login is", said)
+        self.assertNotIn("holds no device output", said)
+
+    def test_the_bundle_packs_nothing_through_a_link_out_of_the_run(self):
+        self.fail_some()
+        self.collect()
+        [root] = self.runs()
+        secret = self.dir / "outside.txt"
+        secret.write_text("a file that is not the run's\n", encoding="utf-8")
+        (root / "collect.log").unlink()
+        (root / "collect.log").symlink_to(secret)
+        code, said = self.main("support-bundle", "--snapshot", str(root))
+        self.assertEqual(code, 0, said)
+        with tarfile.open(self.base / f"{root.name}.support.tar.gz") as tar:
+            everything = "\n".join(tar.extractfile(info).read().decode("utf-8") for info in tar.getmembers())
+            names = tar.getnames()
+        self.assertNotIn("a file that is not the run's", everything)
+        self.assertFalse(any(name.endswith("collect.log") for name in names))
+        self.assertIn("collect.log (it is a link, or leads outside the run; not packed)", said)
+
+    def test_the_run_writes_into_the_testbed_only_what_a_login_proved(self):
+        negotiation = ("connect failed: failed to connect to {name} — the SSH client and the device share no "
+                       "algorithm, so no login was ever attempted. Unable to negotiate: no matching key exchange "
+                       "method found")
+        self.behaviour = {"R2": lambda name, root: unreached(name, negotiation, cause=collector.CAUSE_NEGOTIATION)}
+        code, said = self.collect("--no-legacy-ssh")
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        text = self.testbed_path.read_text(encoding="utf-8")
+        block = text.split("  R2:")[1].split("  R3:")[0]
+        # No live ssh_options: the run was told not to use them, and nothing proved they work.
+        self.assertNotRegex(block, r"(?m)^\s+ssh_options")
+        self.assertNotIn("legacy_ssh", "\n".join(line for line in text.splitlines() if not line.strip().startswith("#")))
+        self.assertIn("# suggested by the last run, not applied: legacy SSH algorithms", block)
+        self.assertIn("suggested  R2: legacy SSH algorithms (ssh_options) may be what this device needs", said)
+        # Said once, however many runs suggest it.
+        self.collect("--no-legacy-ssh")
+        self.assertEqual(self.testbed_path.read_text(encoding="utf-8").count("# suggested by the last run"), 1)
+        # The finalize command, asked for by name, still applies the suggestion as it did.
+        report = testbedgen.finalize_run(testbed_path=self.testbed_path, snapshot=self.runs()[-1])
+        self.assertEqual(report.report.ssh_options_added, ["R2"])
+
+    def test_a_run_that_reached_nothing_changes_nothing_in_the_testbed(self):
+        negotiation = "connect failed: x — Unable to negotiate: no matching key exchange method found"
+        self.behaviour = {name: (lambda name, root: unreached(name, negotiation, cause="negotiation"))
+                          for name, _os in self.DEVICES}
+        before = self.testbed_path.read_text(encoding="utf-8")
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_NOTHING, said)
+        self.assertEqual(self.testbed_path.read_text(encoding="utf-8"), before)
+        self.assertNotIn("Testbed:", said)
+        self.assertEqual(list(self.dir.glob("testbed.yaml.bak*")), [])
+
+    def test_export_refuses_a_run_that_reached_nothing_and_names_the_good_one(self):
+        self.collect()
+        [good] = self.runs()
+        self.behaviour = {name: (lambda name, root: unreached(name, TIMED_OUT)) for name, _os in self.DEVICES}
+        self.collect()
+        empty = self.runs()[-1]
+        code, said = self.main("export", "--base-dir", str(self.base))
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn(f"Export refused: {empty.name} logged in to none of its 4 device(s)", said)
+        self.assertIn(f"`disconet-collector export --snapshot {good}` ships that one.", said)
+        self.assertEqual(list(self.base.glob("*.export.tar.gz")), [])
+        # Named, it is exported: that is a decision.
+        code, said = self.main("export", "--snapshot", str(empty))
+        self.assertEqual(code, 0, said)
+
+    def test_export_warns_when_an_earlier_run_of_the_testbed_reached_more(self):
+        self.collect()
+        [good] = self.runs()
+        self.behaviour = {name: (lambda name, root: unreached(name, TIMED_OUT)) for name in ("R2", "R3", "R4")}
+        self.collect()
+        code, said = self.main("export", "--base-dir", str(self.base))
+        self.assertEqual(code, 0, said)
+        self.assertIn("WARNING: THIS IS NOT THE WHOLE ESTATE.", said)
+        self.assertIn(f"WARNING: an earlier run of this testbed reached more devices: {good.name} logged in to 4, "
+                      f"this one to 1. To ship that one: --snapshot {good}", said)
+
+    def test_an_unattended_run_needs_only_the_logins_its_devices_use(self):
+        text = self.testbed_path.read_text(encoding="utf-8")
+        text = text.replace('      password: "%ENV{DISCONET_PASSWORD}"\n',
+                            '      password: "%ENV{DISCONET_PASSWORD}"\n    enable:\n'
+                            '      password: "%ENV{DISCONET_ENABLE_PASSWORD}"\n')
+        # R4 alone logs in with another account.
+        text = text.replace("  R4:\n    os: ios\n", "  R4:\n    os: ios\n    credentials:\n      default:\n"
+                            '        username: "%ENV{DISCONET_USERNAME_2}"\n'
+                            '        password: "%ENV{DISCONET_PASSWORD_2}"\n')
+        self.testbed_path.write_text(text, encoding="utf-8")
+        engine = self.engine()
+        # No enable password set: a note, not a refusal (0.4.5 ran such a script).
+        code, said = self.collect("--devices", "R1,R2")
+        self.assertEqual(code, 0, said)
+        self.assertIn("Note:       DISCONET_ENABLE_PASSWORD is not set: a device that asks for an enable "
+                      "password is collected without privileged mode", said)
+        self.assertNotIn("DISCONET_USERNAME_2", said)     # R4's login is not this run's concern
+        # A variable set to nothing is set.
+        code, said = self.collect("--devices", "R1", env={**ENVIRONMENT, "DISCONET_ENABLE_PASSWORD": "",
+                                                           "DISCONET_PASSWORD": ""})
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("is not set", said)
+        # The whole testbed does need R4's own login.
+        engine.reset_mock()
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn("DISCONET_USERNAME_2, DISCONET_PASSWORD_2 are not set", said)
+        self.assertNotIn("DISCONET_ENABLE_PASSWORD,", said)
+        engine.assert_not_called()
+
+    def test_nothing_is_asked_when_the_output_is_not_a_terminal(self):
+        # `collect > run.txt` at a keyboard: a question there would wait where nobody can see it.
+        with mock.patch("builtins.input", side_effect=AssertionError("asked into a file")), \
+                mock.patch("getpass.getpass", side_effect=AssertionError("asked into a file")):
+            code, said = self.collect(tty=True, screen=False)
+            self.assertEqual(code, 0, said)
+            self.assertNotIn("Press Enter", said)
+            code, said = self.collect(tty=True, screen=False, env={})
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn("DISCONET_USERNAME, DISCONET_PASSWORD are not set", said)
+
+    def test_only_an_empty_answer_starts_the_run(self):
+        # Ctrl-D: the input ended. That is not Enter.
+        code, said = self.collect(typed="", tty=True)
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertIn("Nothing was started.", said)
+        self.assertEqual(self.collected, [])
+        # Anything unrecognised is asked again, and what follows decides.
+        code, said = self.collect(typed="yes please\nx\nq\n", tty=True)
+        self.assertEqual(code, cli.EXIT_REFUSED, said)
+        self.assertEqual(said.count("Not an answer:"), 2)
+        self.assertEqual(self.collected, [])
+        code, said = self.collect(typed="what\n\n", tty=True)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said.count("Not an answer:"), 1)
+        self.assertEqual(len(self.collected), 4)
+
+    def test_ctrl_c_at_a_login_question_is_an_interrupt_not_a_refusal(self):
+        with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+            code, said = self.collect("--yes", tty=True, env={})
+        self.assertEqual(code, cli.EXIT_INTERRUPTED, said)
+        self.assertNotIn("Refused", said)
+        self.assertIn("Interrupted; nothing more was done.", said)
+        with mock.patch("builtins.input", return_value="netops"), \
+                mock.patch("getpass.getpass", side_effect=KeyboardInterrupt):
+            code, said = self.collect("--yes", tty=True, env={})
+        self.assertEqual(code, cli.EXIT_INTERRUPTED, said)
+        self.assertEqual(self.collected, [])
+
+    def test_a_reader_that_went_away_ends_the_run_with_its_own_code_and_no_error_report(self):
+        class Gone(Terminal):
+            """stdout whose reader left after a few lines: `collect | head`."""
+
+            written = 0
+
+            def write(self, text):
+                Gone.written += 1
+                if Gone.written > 6:
+                    raise BrokenPipeError(32, "Broken pipe")
+                return super().write(text)
+
+        self.fail_some()
+        self.collected.clear()
+        out = Gone(tty=False)      # a pipe
+        with mock.patch.object(sys, "stdin", Terminal(tty=False)), mock.patch.dict(os.environ, ENVIRONMENT), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()) as errors:
+            code = cli.main(["collect", "--testbed", str(self.testbed_path), "--base-dir", str(self.base),
+                             "--login-interval", "0"])
+        # The run went on to its end and says, by its code, what it came to.
+        self.assertEqual(code, cli.EXIT_PARTIAL)
+        self.assertEqual(len(self.collected), 4)
+        [root] = self.runs()
+        self.assertTrue((root / "failures.txt").is_file())
+        self.assertEqual(list(self.dir.glob("disconet-collector-error-*")), [])
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("Internal error", out.getvalue())
+        self.assertTrue(cli._stdout_gone)
+        # The next command in the same process speaks again.
+        code, said = self.main("export", "--base-dir", str(self.base))
+        self.assertIn("Exporting", said)
+
+    def test_an_internal_error_report_survives_a_dead_stdout_too(self):
+        dead = mock.Mock(write=mock.Mock(side_effect=BrokenPipeError(32, "Broken pipe")),
+                         flush=mock.Mock(side_effect=BrokenPipeError(32, "Broken pipe")),
+                         isatty=lambda: False, fileno=mock.Mock(side_effect=OSError))
+        with redirect_stdout(dead):
+            code = cli._internal_error(RuntimeError("a defect"), ["collect"])
+        self.assertEqual(code, cli.EXIT_INTERNAL)
+
+    def test_features_is_documented_in_the_form_argparse_accepts(self):
+        parser = cli.build_parser()
+        self.assertEqual(parser.parse_args(["collect", "--features=-multicast"]).features,
+                         [key for key in ALL_FEATURES if key != "multicast"])
+        self.assertEqual(parser.parse_args(["collect", "--features", "all,-multicast"]).features,
+                         [key for key in ALL_FEATURES if key != "multicast"])
+        sub = next(action for action in parser._actions if action.dest == "command")
+        self.assertIn("--features=-multicast", " ".join(sub.choices["collect"].format_help().split()))
+        for value, words in (("", "no feature group was named"), (" , ", "no feature group was named"),
+                             ("bogus,-nope", "unknown feature group(s): bogus, nope"),
+                             ("-all", "'-all' and '-none' mean nothing"), ("ospf,-none", "'-all' and '-none'")):
+            with self.subTest(value=value), self.assertRaises(cli.argparse.ArgumentTypeError) as refused:
+                cli._feature_list(value)
+            self.assertIn(words, str(refused.exception))
+        self.assertNotIn("all/none cannot be left out", str(refused.exception))
+
+    def test_a_device_list_is_quoted_for_the_shell_only_where_a_name_needs_it(self):
+        self.assertEqual(runreport.paste_list(["R1", "core-4", "sw_3.lab"]), "R1,core-4,sw_3.lab")
+        self.assertEqual(runreport.paste_list(["R1", "sw(old)", "a b"]), "'R1,sw(old),a b'")
+        manifest = {"devices": {"sw(old)": unreached("sw(old)", TIMED_OUT).as_dict()}}
+        self.assertIn("    Devices: 'sw(old)'", runreport.group_lines(manifest))
+
+    def test_progress_lines_are_written_through_as_they_happen(self):
+        flushed = []
+
+        class Piped(io.StringIO):
+            def flush(self):
+                flushed.append(self.getvalue().count("\n"))
+
+        with redirect_stdout(Piped()):
+            cli._out("[1/4] R1 ok")
+            cli._out("[2/4] R2 ok")
+        self.assertEqual(flushed, [1, 2])
+
+
+class InterruptedDetails(Interrupted):
+    def test_an_interrupt_after_the_last_device_offers_no_retry_of_nothing(self):
+        real = collector._build_manifest
+        calls = []
+
+        def interrupted_at_the_end(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return real(*args, **kwargs)
+
+        with mock.patch.object(collector, "_build_manifest", side_effect=interrupted_at_the_end):
+            code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_INTERRUPTED, said)
+        self.assertNotIn("0 device(s) not finished", said)
+        self.assertNotIn("--retry-failed", said)
+        self.assertIn("Every device had finished when the run was stopped; nothing is left to collect.", said)
+        self.assertEqual(said.rstrip().splitlines()[-1], f"Next: disconet-collector export --base-dir {self.base}")
+        # And export ships it without calling it part of the estate.
+        code, said = self.main("export", "--base-dir", str(self.base))
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("WARNING", said)
+
+    def test_abandoned_devices_have_their_own_words_in_failures_txt(self):
+        self.interrupt_while(presses=2)
+        [root] = self.runs()
+        text = (root / "failures.txt").read_text(encoding="utf-8")
+        abandoned = text.split("\nR3\n")[1].split("\n\n")[0]
+        self.assertIn("abandoned: still in a session when the run stopped waiting for it", abandoned)
+        waiting = text.split("\nR2\n")[1].split("\n\n")[0]
+        self.assertIn("not collected: the run was stopped before this device was logged in to", waiting)
+
+
+class NoTestWritesIntoTheRepository(unittest.TestCase):
+    def test_the_error_reports_of_earlier_test_runs_are_gone_and_ignored(self):
+        self.assertEqual(sorted(path.name for path in ROOT.glob("disconet-collector-error-*")), [])
+        self.assertIn("disconet-collector-error-*.log", (ROOT / ".gitignore").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

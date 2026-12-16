@@ -789,6 +789,14 @@ SECOND_ENABLE_MARKERS = ("second enable", "secondenableerror")
 OS_MISMATCH_MARKERS = ("login prompt is ios-xr", "login prompt is ios-xe", "set os:")
 
 
+# What a failure suggests as its own fix, in the words of the comment that
+# says so where the fix is not applied.
+SUGGESTION_NOTES = {
+    "legacy_ssh": "legacy SSH algorithms (ssh_options) may be what this device needs",
+    "double_enable": "a second enable (custom: {double_enable: true}) may be what this device needs",
+}
+
+
 @dataclass
 class Outcome:
     """What one run proved about one device in the testbed."""
@@ -987,6 +995,9 @@ class FinalizeReport:
     # cannot extend; said, so the fix found is not lost. Not a change.
     double_enable_withheld: dict[str, str] = field(default_factory=dict)
     revived: list[str] = field(default_factory=list)
+    # The devices left live with a comment naming the fix their failure
+    # suggests ("legacy_ssh", "double_enable"), which was not applied.
+    suggested: dict[str, str] = field(default_factory=dict)
     # The devices that failed and were left live, with why they failed:
     # their name line defines an anchor other devices refer to, and
     # commented out with it, those devices would no longer load.
@@ -1003,7 +1014,7 @@ class FinalizeReport:
             len(self.renamed) + len(self.platform_set) + len(self.os_corrected) + len(self.os_confirmed)
             + len(self.disabled) + len(self.ssh_options_added) + len(self.ssh_options_set)
             + len(self.protocol_set) + len(self.double_enable_added) + len(self.revived)
-            + len(self.kept_for_anchor)
+            + len(self.kept_for_anchor) + len(self.suggested)
         )
 
 
@@ -1373,6 +1384,15 @@ def finalize(
                 elif withheld:
                     report.double_enable_withheld[name] = withheld
             if not disable_unreached:
+                if not apply_suggestions and outcome.suggests in SUGGESTION_NOTES and repair == lines:
+                    # A fix the failure only suggests is said, not applied:
+                    # nothing proved it, and the run may have been told not
+                    # to use it. Once, however many runs suggest it.
+                    note = f"    # suggested by the last run, not applied: {SUGGESTION_NOTES[outcome.suggests]}"
+                    if not any(line.strip() == note.strip() for line in lines):
+                        repair = list(lines)
+                        _note_under_name(repair, note)
+                        report.suggested[name] = outcome.suggests
                 rendered.extend(repair)
                 if repair == lines:
                     report.unchanged.append(name)
@@ -2011,6 +2031,8 @@ def report_lines(report: FinalizeReport) -> list[str]:
         )
     for name in sorted(report.revived):
         lines.append(f"revived    {name}: brought back from its disabled block")
+    for name, what in sorted(report.suggested.items()):
+        lines.append(f"suggested  {name}: {SUGGESTION_NOTES.get(what, what)}; written as a comment, not applied")
     for name, reason in sorted(report.disabled.items()):
         lines.append(f"disabled   {name}: not reached ({' '.join(str(reason or 'unknown').split())[:160]})")
     for name, reason in sorted(report.kept_for_anchor.items()):

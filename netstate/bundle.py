@@ -1,8 +1,12 @@
 """`support-bundle`: one archive of what a failed run left behind, for whoever is asked for help.
 
-It holds the run's own log, the login dialogs of the devices that failed,
-the manifest, ``failures.txt`` and the versions involved, and nothing a
-device answered to a show command: no ``raw/``, no ``state/``, no testbed.
+It holds the run's own log, the manifest, ``failures.txt``, the versions
+involved, and for each device that failed the dialog of its login: the whole
+dialog of a device that was never logged in to, and of one that was logged
+in to only the part before the first show command was sent. What a device
+answered to a show command is not packed: no ``raw/``, no ``state/``, no
+session past the login, no testbed. (The log and the manifest quote a device
+only inside a failure message, redacted.)
 It is written to a file and sent nowhere; whether and how it leaves the
 machine is the operator's decision, and the command prints every file in it
 so that decision can be made by reading.
@@ -20,6 +24,7 @@ import io
 import json
 import os
 import platform
+import re
 import sys
 import tarfile
 import time
@@ -88,6 +93,38 @@ def version_text(manifest: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# unicon's line for a command it is about to send. The session setup
+# (`terminal length 0`, `terminal width 0`) belongs to the login; the first
+# other command is where the collection, and so the device's output, begins.
+_EXECUTING = re.compile(r"executing command '(?P<command>[^']*)'")
+LOGIN_ONLY_NOTE = "[the rest of this session is what the device answered to show commands; it is not packed]"
+
+
+def login_part(transcript: str) -> str | None:
+    """A session transcript up to the first command of the collection; None where that point cannot be told."""
+    kept: list[str] = []
+    for line in transcript.splitlines():
+        sent = _EXECUTING.search(line)
+        if sent and not sent["command"].strip().lower().startswith(("terminal ", "set cli ", "screen-length")):
+            return "\n".join([*kept, LOGIN_ONLY_NOTE]) + "\n"
+        kept.append(line)
+    return None
+
+
+def _inside(root: Path, path: Path) -> bool:
+    """A regular file of the run itself: not a link, and nowhere outside the run's directory."""
+    try:
+        return not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
+def _head(path: Path, limit: int = 2 << 20) -> str:
+    """The start of a session transcript: the login is there."""
+    with path.open("rb") as handle:
+        return handle.read(limit).decode("utf-8", errors="replace")
+
+
 def _tail(path: Path) -> str:
     with path.open("rb") as handle:
         size = path.stat().st_size
@@ -104,13 +141,15 @@ def build_bundle(
     manifest_path = root / "manifest.json"
     manifest: dict[str, Any] = {}
     missing: list[str] = []
-    if manifest_path.is_file():
+    if manifest_path.exists() and not _inside(root, manifest_path):
+        missing.append("manifest.json (it is a link, or leads outside the run; not packed)")
+    elif manifest_path.is_file():
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
             missing.append("manifest.json (unreadable)")
-    elif not (root / "collect.log").is_file():
+    elif not _inside(root, root / "collect.log"):
         raise BundleError(f"{snapshot} is not a collect run: it has neither a manifest.json nor a collect.log")
     else:
         missing.append("manifest.json (the run stopped before it was written)")
@@ -123,19 +162,31 @@ def build_bundle(
         texts.append(("manifest.json", redact_values(manifest_path.read_text(encoding="utf-8"), secrets)))
         texts.append((runreport.FAILURES_NAME, redact_log(runreport.failures_text(manifest, root), secrets)))
     log_path = root / "collect.log"
-    if log_path.is_file():
+    if _inside(root, log_path):
         texts.append(("collect.log", redact_log(_tail(log_path), secrets)))
+    elif log_path.exists() or log_path.is_symlink():
+        missing.append("collect.log (it is a link, or leads outside the run; not packed)")
     else:
         missing.append("collect.log")
     for device, entry in sorted((manifest.get("devices") or {}).items()):
         relative = str(entry.get("connect_log") or "")
         if not relative or not runreport.device_code(entry):
             continue
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        path = root / relative
+        if not _inside(root, path):
             missing.append(f"{relative} ({device}'s login dialog)")
             continue
-        texts.append((relative, redact_log(_tail(path), secrets)))
+        dialog = redact_log(_head(path) if entry.get("connected") else _tail(path), secrets)
+        if entry.get("connected"):
+            # It logged in: past the login the transcript is the device's
+            # answers, running configuration included. Only the login goes.
+            login = login_part(dialog)
+            if login is None:
+                missing.append(f"{relative} ({device} logged in, and where its login ends cannot be told; "
+                               f"not packed)")
+                continue
+            dialog = login
+        texts.append((relative, dialog))
     where = Path(error_logs) if error_logs is not None else Path.cwd()
     try:
         reports = sorted(where.glob(f"{ERROR_LOG_PREFIX}*.log"))[-5:]

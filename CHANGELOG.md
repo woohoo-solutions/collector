@@ -211,10 +211,12 @@ what it did, for the product that imports `netstate`.
 
 ### Operator experience: what a run looks like, and what to do next
 All of it is in the command line (`netstate/cli.py`) and three new modules
-beside the engine (`runreport`, `merge`, `bundle`). The engine has two new
-parameters, `notify=` and `drain_patience=`, and `finalize` one,
+beside the engine (`runreport`, `merge`, `bundle`). The engine has three new
+parameters, `notify=`, `drain_patience=` and `routine=`, and `finalize` one,
 `disable_unreached=`; with their defaults a run and a finalize are what they
-were for a product that imports `netstate`.
+were for a product that imports `netstate`. One additive manifest field,
+`failure_cause`, says why a device was not logged in to; `failure_kind`
+keeps its two values and its meaning.
 
 - **One question at the start of `collect`.** It prints what will happen
   (how many devices of which OS, the access order, what is collected, how
@@ -228,12 +230,20 @@ were for a product that imports `netstate`.
   it is written to `<testbed>.settings.yaml` beside the testbed, a file of
   two lines and a comment saying what wrote it and that deleting it brings
   the defaults back; the next run says it used it, and a flag always wins.
-  `--testbed` defaults to `testbed.yaml` in the current directory.
+  `--testbed` defaults to `testbed.yaml` in the current directory. A
+  question is put only where stdin and stdout are both terminals (`collect >
+  run.txt` asks nothing); only an empty answer starts the run, Ctrl-D starts
+  nothing, and anything else is asked again. A value that begins with `-`
+  needs the `=` form: `--features=-multicast`.
 - **Logins that are not set are asked for.** Where the testbed refers to
   `DISCONET_*` variables the environment lacks, `collect` asks for them at
   the terminal (`netstate.credentials`: passwords without echo, held in the
   process, written nowhere). Without a terminal it is one line naming each
-  variable, exit 2, before anything is contacted.
+  variable, exit 2, before anything is contacted. Only the variables the
+  logins of this run's devices and of their jump hosts refer to are required;
+  a variable set to nothing is set; an enable password is never required
+  (a note says such devices are collected without privileged mode). Ctrl-C
+  at a login question is an interrupt, exit 130.
 - **One line per finished device**: `[17/300] R17 ok — 42 commands, 38 s`,
   `[18/300] SW3 FAILED — auth: the device refused the username or password`,
   `PARTIAL` where commands failed; a device tried again is marked `[again]`
@@ -251,18 +261,37 @@ were for a product that imports `netstate`.
   `no-client`, `testbed`, `interrupted`, `internal`, `other`, and for
   devices that were logged in to `session-lost`, `command-timeout`,
   `command-failed`), one line on what to do, and the devices as a list that
-  pastes into `--devices`. Every message in full is in `failures.txt` in the
+  pastes into `--devices` (quoted for the shell where a name needs it).
+  The cause is the one the run recorded (`failure_cause`, set where the
+  engine tells the causes apart: the login verdict, the host-key policy and
+  whether a jump host was on the way, the TCP probe), not a reading of the
+  error's words; only a manifest written before the field existed is read by
+  its text. A host key has three causes with three fixes: `host-key` (strict
+  policy), `host-key-unpinned` (accept-new) and `host-key-jump` (the jump
+  host's own client). Every message in full is in `failures.txt` in the
   snapshot. The last line is the command to run next.
-- **A command an old image lacks is not a warning.** `unsupported` and
-  `unparsed (no Genie parser)` are logged at INFO, and the summary says
-  `not supported on N device(s): <command>` per command. A parser refused
-  for trying to send a command is still a warning.
+- **A command an old image lacks is not a warning in the Collector's runs.**
+  The command line passes `routine=("unsupported", "unparsed")`, so those
+  are logged at INFO in `collect.log`, and the summary says `not supported
+  on N device(s): <command>` per command. The engine's own levels are
+  unchanged (a warning each); a parser refused for trying to send a command
+  is a warning either way.
 - **`collect --retry-failed [--snapshot DIR]`** collects again only the
   devices of a run that were not logged in to, have commands that failed or
   were never sent, or were not reached before an interrupt, and writes a
-  third snapshot that holds the whole estate: each device the retry logged
-  in to is taken from it, every other device from the earlier run, and an
-  earlier reading is never replaced by a failure. The merged manifest
+  third snapshot that holds the whole estate. Every device of the earlier
+  run is in it. Where both runs logged in to a device it is merged command
+  by command: an answer the retry did not get is kept from the earlier run,
+  with its file, and recorded (`commands_kept`); an earlier reading is never
+  replaced by a failure, and a real failure cause is never replaced by "not
+  attempted". A device is the same device only under the same name, or where
+  the testbed itself records the rename (`# was <old> ...` under the block
+  `finalize` renamed); a hostname alone joins nothing, so two devices that
+  both call themselves `Router` stay two. The retry collects the feature
+  groups the earlier run collected (ahead of the remembered file; a flag
+  still wins, and the merged manifest then records `features` as what every
+  device was asked and `device_features` for the rest), and is refused
+  against a run of another testbed. The merged manifest
   follows the contract `export` and `verify` already read (`merged_from`
   with each run's id, start, finish, version and allowlist hash,
   `device_sources`, `device_read_at`, `collected_from`); a merge of a merge
@@ -275,30 +304,45 @@ were for a product that imports `netstate`.
   `collect --devices r5,r6` made the next export ship two devices. It says
   `WARNING: THIS IS NOT THE WHOLE ESTATE`, before and after the export, when
   what it ships is a retry round, a `--devices` run, a re-collect or a run
-  that was interrupted, and when later runs are not in the archive.
+  that was interrupted, when later runs are not in the archive, and when an
+  earlier run of the same testbed logged in to more devices (it names that
+  run). A run that logged in nowhere is not exported unless `--snapshot`
+  names it: exit 2, naming the earlier run that did.
 - **The testbed is corrected after every `collect`**, as `finalize` does
   (os, hostname, platform, the ssh options or protocol a login needed), with
   the file as it was kept as a backup that is never overwritten and each
   change printed. Unlike the `finalize` command it comments no device out,
-  so a retry and the next run still find a device that failed.
-  `--no-finalize` switches it off; it runs without a terminal too, and not
-  after a run that was interrupted.
+  so a retry and the next run still find a device that failed, and it writes
+  only what a login proved: a fix a failure merely suggests (legacy SSH
+  algorithms, a second enable) goes in as a comment, once, never as live
+  configuration. `--no-finalize` switches it off; it runs without a terminal
+  too, and not after a run that was interrupted or that logged in nowhere.
 - **Ctrl-C prints no traceback.** The first press says `Stopping: waiting
   for R1, R2 to finish (press Ctrl-C again to abandon)`; the second abandons
   them. Either way the run ends with what finished, where the partial
   snapshot is and the retry command, exit 130. SIGTERM and SIGHUP do the
-  same, in every command.
+  same, in every command. A reader that went away (`collect | head`, a
+  terminal that hung up) is not an error: the run goes on, ends with its own
+  exit code and writes no error report. Lines are written through as they
+  happen, so a piped run shows its progress live.
 - **Errors in plain words.** A testbed that is missing, a directory,
   unreadable or not UTF-8; a YAML mistake, by line and column and without
   the text of the line; an `os:` the Collector does not know, by device and
-  line: one line each, exit 2, before anything is contacted. `collect` with
-  no testbed points to `init`. An internal defect prints `Internal error;
+  line: one line each, exit 2, before anything is contacted. An unknown
+  `os:` stops the run only where no device of the run could be collected:
+  a jump host (`os: linux`) and a device `--devices` left out are never
+  looked at, and one unknown device among others is a note and is skipped
+  and reported, as before. `collect` with no testbed points to `init`. An internal defect prints `Internal error;
   details written to <file>` and the redacted traceback goes to that file.
-- **`disconet-collector support-bundle`** packs `collect.log`, the login
-  dialogs of the devices that failed, the manifest, `failures.txt`, version
-  information and any internal-error report into one archive, redacts each
-  again as it packs it, lists what it holds and sends nothing. It holds no
-  device output and no testbed.
+- **`disconet-collector support-bundle`** packs `collect.log`, the manifest,
+  `failures.txt`, version information, any internal-error report and the
+  login dialogs of the devices that failed into one archive, redacts each
+  again as it packs it, lists what it holds and sends nothing. Of a device
+  that logged in and then failed a command, only the session up to the
+  first show command is packed, never what the device answered; where that
+  point cannot be told the transcript is left out and that is said. It holds
+  no `raw/` or `state/` file and no testbed, and packs nothing through a
+  link that leads out of the run's directory.
 - **Exit codes**, documented in `--help`: 0 everything held; 1 done in
   part; 2 refused before starting; 3 `collect` reached no device (was 1);
   130 interrupted (was a traceback); 70 internal error (was 1 and a

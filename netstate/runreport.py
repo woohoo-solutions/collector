@@ -34,6 +34,8 @@ AUTH = "auth"
 NOT_ATTEMPTED = "not-attempted"
 NO_ANSWER = "no-answer"
 HOST_KEY = "host-key"
+HOST_KEY_UNPINNED = "host-key-unpinned"
+HOST_KEY_JUMP = "host-key-jump"
 HOST_KEY_CHANGED = "host-key-changed"
 NEGOTIATION = "negotiation"
 OS_MISMATCH = "os-mismatch"
@@ -75,9 +77,19 @@ REASONS: dict[str, tuple[str, str]] = {
         "find out what answered on that address.",
     ),
     HOST_KEY: (
-        "the SSH host key is not pinned and was not accepted",
-        "Run without --strict-host-keys to accept new keys on first use, or answer the "
-        "question at a terminal, then retry.",
+        "the SSH host key is not pinned, and --strict-host-keys asks before pinning one",
+        "Run collect at a terminal and answer the question for each key, or run without "
+        "--strict-host-keys to accept new keys on first use. Then retry.",
+    ),
+    HOST_KEY_UNPINNED: (
+        "the SSH host key could not be pinned on first use",
+        "Retry. If it repeats, each device's message in failures.txt says how to read its key "
+        "and add it to known_hosts beside the testbed by hand.",
+    ),
+    HOST_KEY_JUMP: (
+        "the jump host's own ssh client did not accept the device's host key",
+        "That is the jump host's known_hosts, not this machine's: on the jump host, read each "
+        "device's key and add it there (failures.txt has the commands), then retry.",
     ),
     NEGOTIATION: (
         "SSH could not be negotiated with the device",
@@ -104,9 +116,9 @@ REASONS: dict[str, tuple[str, str]] = {
         "--double-enable. Then retry.",
     ),
     JUMP_HOST: (
-        "the jump host could not reach the device",
-        "The login to the jump host worked; the device behind it did not answer. Check "
-        "routing and ACLs between the jump host and these devices, then retry.",
+        "the login ended at the jump host, or the device behind it never answered",
+        "Check the jump host's own login (DISCONET_JUMP_USERNAME, DISCONET_JUMP_PASSWORD or "
+        "its block in the testbed), then routing and ACLs from it to these devices. Then retry.",
     ),
     NO_CREDENTIAL: (
         "the testbed gives no username for the device",
@@ -152,7 +164,7 @@ REASONS: dict[str, tuple[str, str]] = {
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
     AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
-    HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
+    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
     SESSION_LOST, COMMAND_TIMEOUT, COMMAND_FAILED,
 )
 
@@ -182,7 +194,20 @@ def _is_probe(command: dict[str, Any]) -> bool:
 
 
 def reason_code(entry: dict[str, Any]) -> str:
-    """Why a device was not logged in to, as one of the codes in :data:`REASONS`."""
+    """Why a device was not logged in to, as one of the codes in :data:`REASONS`.
+
+    The run recorded it (`failure_cause`, the engine's CAUSE_*) and that is
+    what is used. Only a manifest written before the field existed is read
+    by the words of its error, which is a guess and is kept to that case.
+    """
+    recorded = str(entry.get("failure_cause") or "")
+    if recorded:
+        return recorded if recorded in REASONS else OTHER
+    return _guessed_code(entry)
+
+
+def _guessed_code(entry: dict[str, Any]) -> str:
+    """The cause of a failure in a manifest that records none, from its error text."""
     kind = str(entry.get("failure_kind") or "")
     error = str(entry.get("error") or "")
     lowered = error.lower()
@@ -427,8 +452,15 @@ def group_lines(manifest: dict[str, Any], renamed: dict[str, str] | None = None)
     for group in failure_groups(manifest):
         lines.append(f"  {group.code}: {len(group.devices)} device(s), {group.title}")
         lines.extend(_wrapped(f"Fix: {group.fix}", "    "))
-        lines.append(f"    Devices: {','.join(renamed.get(name, name) for name in group.devices)}")
+        lines.append(f"    Devices: {paste_list(renamed.get(name, name) for name in group.devices)}")
     return lines
+
+
+def paste_list(names: Iterable[str]) -> str:
+    """Device names as one `--devices` value, quoted for the shell where a name needs it."""
+    import shlex
+
+    return shlex.quote(",".join(names))
 
 
 def device_note(device: dict[str, Any]) -> str:
@@ -538,18 +570,23 @@ def failures_text(manifest: dict[str, Any], snapshot: Path | str | None = None) 
         "",
     ]
     groups = failure_groups(manifest)
+    cut = manifest.get("interrupted")
+    abandoned = {str(name) for name in (cut.get("in_session") or [] if isinstance(cut, dict) else [])}
     if not groups:
         out.append("No device failed.")
     for group in groups:
         out.append(f"== {group.code}: {group.title} ({len(group.devices)} device(s))")
         out.append(f"Fix: {group.fix}")
-        out.append(f"Devices: {','.join(group.devices)}")
+        out.append(f"Devices: {paste_list(group.devices)}")
         out.append("")
         for name in group.devices:
             entry = devices.get(name) or {}
             out.append(f"{name}")
-            if not entry:
-                out.append("  not collected: the run was stopped before this device was finished")
+            if not entry and name in abandoned:
+                out.append("  abandoned: still in a session when the run stopped waiting for it; whatever "
+                           "it answered is on disk and in no result. A retry collects it from the start")
+            elif not entry:
+                out.append("  not collected: the run was stopped before this device was logged in to")
             elif not entry.get("connected"):
                 out.append(f"  {entry.get('error') or 'no message was recorded'}")
                 for number, earlier in enumerate(entry.get("earlier_errors") or [], 1):

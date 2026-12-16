@@ -556,6 +556,38 @@ class ATransientFailureIsTriedAgainAndARefusalIsNot(RobustRunTestCase):
         self.assertTrue(said[waiting + 1].startswith("[again] R2 ok"), said)
         self.assertEqual(sum(line.startswith("[3/3]") for line in said), 1)
 
+    def test_the_manifest_records_why_each_device_was_not_logged_in_to(self):
+        """0.5: `failure_cause`, written by the run that told the causes apart, over the real login path."""
+        self.answering("R1")
+        self.refusing("R2")
+        self.add("R3", PORT_CLOSED, PORT_CLOSED, PORT_CLOSED, errors=[CONNECT_FAILED] * 5)
+        self.add("R4", "", errors=[TimeoutError("timeout occurred: no prompt")] * 5)
+        self.answering("R5")
+        manifest = self.run_collect(workers=1)
+        causes = {name: entry.get("failure_cause") for name, entry in manifest["devices"].items()}
+        self.assertEqual(causes["R1"], None)
+        self.assertEqual(causes["R2"], collector.CAUSE_AUTH)
+        self.assertEqual(causes["R3"], collector.CAUSE_BUSY)
+        self.assertEqual(causes["R4"], collector.CAUSE_TIMEOUT)
+        self.assertTrue(manifest["devices"]["R5"]["connected"])
+        # `failure_kind` is what it was: set for the two cases it always named, and no other.
+        self.assertEqual({name for name, entry in manifest["devices"].items() if entry.get("failure_kind")}, set())
+
+    def test_a_device_never_tried_and_one_nothing_listens_at_record_their_cause_too(self):
+        for number in range(1, 4):
+            self.refusing(f"R{number}")
+        manifest = self.run_collect()
+        self.assertEqual(manifest["devices"]["R1"]["failure_cause"], collector.CAUSE_AUTH)
+        self.assertEqual(manifest["devices"]["R2"]["failure_cause"], collector.CAUSE_NOT_ATTEMPTED)
+        self.assertEqual(manifest["devices"]["R2"]["failure_kind"], FAILURE_NOT_ATTEMPTED)
+        self.devices.clear()
+        self.answering("R8")
+        self.answering("R9")
+        self.probe.side_effect = lambda *args, **kwargs: (probe.REFUSED, "")
+        manifest = self.run_collect(resilience=self.resilience(connect_retries=0))
+        self.assertEqual({entry.get("failure_cause") for entry in manifest["devices"].values()},
+                         {collector.CAUSE_NO_ANSWER})
+
     def test_logins_stopped_reaches_whoever_watches(self):
         for number in range(1, 4):
             self.refusing(f"R{number}")

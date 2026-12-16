@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -68,8 +69,10 @@ def run_kind(manifest: dict[str, Any]) -> str:
         return PARTIAL
     if manifest.get("retry_of") or manifest.get("devices_not_requested"):
         return SUBSET
-    if store.cut_short(manifest) or still_missing(manifest):
+    if still_missing(manifest):
         return CUT_SHORT
+    if store.cut_short(manifest) and (manifest.get("crawl") or {}).get("enabled"):
+        return CUT_SHORT   # every listed device finished, but the crawl below them did not
     return WHOLE
 
 
@@ -121,16 +124,23 @@ def runs_under(base_dir: Path | str) -> list[Run]:
     return sorted(runs, key=lambda run: run.key)
 
 
-def choose_run(base_dir: Path | str) -> Run | None:
+def connected(manifest: dict[str, Any]) -> int:
+    """How many devices of a run were logged in to."""
+    return sum(1 for entry in (manifest.get("devices") or {}).values() if entry.get("connected"))
+
+
+def choose_run(base_dir: Path | str, testbed: Path | str | None = None) -> Run | None:
     """The run that stands for the estate: what `export` ships and `--retry-failed` goes back to.
 
     The newest run of the whole testbed, a merge included, whether it
     reached its end or was cut short: a later run of a few devices is never
     chosen over it. Only where no run was of the whole testbed is the
     newest run of any other kind taken, and :func:`shipping_warnings` then
-    says what it is.
+    says what it is. With ``testbed``, only runs collected from that file.
     """
     runs = runs_under(base_dir)
+    if testbed is not None:
+        runs = [run for run in runs if same_testbed(run.manifest, testbed)]
     for kinds in ((WHOLE, CUT_SHORT), (SUBSET,), (PARTIAL,)):
         found = [run for run in runs if run.kind in kinds]
         if found:
@@ -183,6 +193,18 @@ def shipping_warnings(run: Run, base_dir: Path | str | None = None) -> list[str]
             if other.key > run.key and other.root != run.root and other.kind != PARTIAL
             and not merged_into(other, runs)
         ]
+        better = [
+            other for other in runs
+            if other.key < run.key and other.kind == WHOLE and connected(other.manifest) > connected(manifest)
+            and same_testbed(other.manifest, str(manifest.get("testbed") or ""))
+        ]
+        if better:
+            best = max(better, key=lambda other: (connected(other.manifest), other.key))
+            warnings.append(
+                f"an earlier run of this testbed reached more devices: {best.snapshot_id} logged in to "
+                f"{connected(best.manifest)}, this one to {connected(manifest)}. To ship that one: "
+                f"--snapshot {best.root}"
+            )
         if later:
             warnings.append(
                 f"{len(later)} later run(s) are not in this archive: "
@@ -220,72 +242,106 @@ def _read_by(run: Run, name: str) -> tuple[str, str]:
     return run.snapshot_id, str(entry.get("read_at") or run.manifest.get("created_at") or "")
 
 
-def _hostnames(run: Run) -> dict[str, str]:
-    """`device as the run names it -> the name the device gave`, cleaned as a testbed name is."""
-    from netstate.collector import CollectionError, Snapshot, learned_hostname
-    from netstate.testbedgen import safe_name
-
-    names: dict[str, str] = {}
-    try:
-        snapshot = Snapshot.load(run.root)
-    except CollectionError:
-        return names
-    try:
-        for shown, entry in (snapshot.devices or {}).items():
-            raw = str(entry.get("testbed_name") or shown)
-            try:
-                hostname = learned_hostname(snapshot, shown) if entry.get("connected") else ""
-            except Exception:  # noqa: BLE001 - a name is a convenience, never a reason to fail
-                hostname = ""
-            if hostname:
-                names[raw] = safe_name(hostname)
-    finally:
-        snapshot.close()
-    return names
+# The comment `finalize` leaves under a block it renamed, the one record of
+# what the block was called before.
+_BLOCK_LINE = re.compile(r"^  (?P<name>[^\s#:][^\s:]*):(?:\s|$)")
+_WAS_LINE = re.compile(r"^\s+#\s*was (?P<old>\S+) before the device gave its own hostname\s*$")
 
 
-def current_names(base: Run, wanted: list[str], testbed_names: set[str]) -> tuple[dict[str, str], list[str]]:
+def renames_in(testbed_text: str) -> dict[str, str]:
+    """`the name a block had -> the name it has now`, for the blocks `finalize` renamed.
+
+    Read from the testbed itself: under the name of a block it renamed,
+    `finalize` writes `# was <old> before the device gave its own hostname`.
+    That line is the proof that a device a run called by its old name is the
+    block that now carries the new one; a hostname alone proves nothing,
+    since two devices may give the same one. A name that is still (or
+    again) the name of a live block is not a rename.
+    """
+    renamed: dict[str, str] = {}
+    live: set[str] = set()
+    current = ""
+    for line in testbed_text.splitlines():
+        block = _BLOCK_LINE.match(line)
+        if block:
+            current = block["name"]
+            live.add(current)
+            continue
+        if line and not line.startswith(" "):
+            current = ""    # another top-level section
+            continue
+        was = _WAS_LINE.match(line)
+        if was and current:
+            renamed[was["old"]] = current
+    return {old: new for old, new in renamed.items() if old not in live}
+
+
+def current_names(wanted: list[str], testbed_names: set[str], testbed_text: str = "") -> tuple[dict[str, str], list[str]]:
     """The names the testbed has today for devices a run names: (found, gone).
 
-    `finalize` renames a device's block to the hostname the device gave, so
-    a run made before it calls the device by its old name. ``found`` maps
-    each wanted name to the block that is the same device; ``gone`` are the
-    ones the testbed no longer has live (commented out, or removed).
+    ``found`` maps each wanted name to the live block that is provably the
+    same device: the block of that name, or the one :func:`renames_in`
+    says was renamed from it. ``gone`` are the ones the testbed no longer
+    has live (commented out, or removed).
     """
-    hostnames: dict[str, str] | None = None
+    renamed = renames_in(testbed_text) if testbed_text else {}
     found: dict[str, str] = {}
     gone: list[str] = []
     for name in wanted:
-        if name in testbed_names:
-            found[name] = name
-            continue
-        if hostnames is None:
-            hostnames = _hostnames(base)
-        renamed = hostnames.get(name, "")
-        if renamed and renamed in testbed_names:
-            found[name] = renamed
+        now = name
+        for _step in range(8):     # a block renamed more than once
+            if now in testbed_names or now not in renamed:
+                break
+            now = renamed[now]
+        if now in testbed_names and now not in found.values():
+            found[name] = now
         else:
             gone.append(name)
     return found, gone
 
 
-def _place(source: Path, target: Path) -> None:
+def same_testbed(manifest: dict[str, Any], testbed: Path | str) -> bool:
+    """Whether a run was collected from this testbed file, as far as its manifest can say."""
+    recorded = str(manifest.get("testbed") or "")
+    if not recorded:
+        return True
+    try:
+        if Path(recorded).resolve() == Path(testbed).resolve():
+            return True
+    except OSError:
+        pass
+    # A relative path was recorded against the directory collect ran in then.
+    return not Path(recorded).is_absolute() and Path(recorded).name == Path(testbed).name
+
+
+def _place(source: Path, target: Path, replace: bool = False) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
-        return
+        if not replace:
+            return
+        target.unlink()
     try:
         os.link(source, target)
     except OSError:
         shutil.copy2(source, target)
 
 
-def _files_of(entry: dict[str, Any]) -> list[str]:
-    names = [str(entry["connect_log"])] if entry.get("connect_log") else []
-    for command in entry.get("commands") or []:
-        for key in ("raw_file", "state_file"):
-            if command.get(key):
-                names.append(str(command[key]))
-    return names
+ANSWERED = frozenset({"parsed", "empty", "unparsed", "raw"})
+_NO_VERDICT = ("not-attempted", "interrupted")
+
+
+def _command_files(command: dict[str, Any]) -> list[str]:
+    return [str(command[key]) for key in ("raw_file", "state_file") if command.get(key)]
+
+
+def _answered(command: dict[str, Any]) -> bool:
+    return str(command.get("status") or "") in ANSWERED
+
+
+def _no_verdict(entry: dict[str, Any]) -> bool:
+    """A device no login was tried on: the run says nothing about why it cannot be reached."""
+    return str(entry.get("failure_kind") or "") == "not-attempted" or \
+        str(entry.get("failure_cause") or "") in _NO_VERDICT
 
 
 def _join_logs(target: Path, runs: list[Run]) -> None:
@@ -311,16 +367,34 @@ class Merged:
     # run tried and whose earlier, better reading was kept.
     replaced: list[str] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
+    # Per device taken from the newer run, the commands whose earlier answer
+    # was kept because the newer run did not get one.
+    commands_kept: dict[str, list[str]] = field(default_factory=dict)
 
 
-def merge_runs(base_root: Path | str, newer_root: Path | str, base_dir: Path | str | None = None) -> Merged:
+def merge_runs(
+    base_root: Path | str, newer_root: Path | str, base_dir: Path | str | None = None,
+    same_device: dict[str, str] | None = None,
+) -> Merged:
     """Write one snapshot out of a run and a later run of some of its devices.
 
-    A device the newer run logged in to is taken from it whole. One it did
-    not log in to is taken from it too, as the newest word on why, unless
-    the older run had logged in: an earlier reading is never replaced by a
-    failure. Every file a taken entry names is hard-linked into the new
-    directory, or copied where a link cannot be made.
+    Every device of the earlier run is in the result. A device both runs
+    hold (under one name, or under the two names ``same_device`` maps:
+    earlier name to newer name, which the caller has proved) is merged:
+
+    * the newer run did not log in: the earlier entry stands if it had
+      logged in, or if the newer run never tried (logins stopped, an
+      interrupt) and the earlier one says why the device cannot be reached;
+      otherwise the newer failure is the newest word;
+    * the newer run logged in and the earlier had not: the newer entry;
+    * both logged in: the newer entry, with every command the newer run got
+      no answer to taken from the earlier run where that one has an answer.
+      A good reading is never replaced by a worse one, command by command.
+
+    No name is ever guessed to be another: two devices that give the same
+    hostname stay two devices. Every file a taken command names is
+    hard-linked into the new directory, or copied where a link cannot be
+    made. ``features`` is what every device in the result was asked for.
     """
     from netstate.collector import (
         _new_snapshot_root,
@@ -333,62 +407,129 @@ def merge_runs(base_root: Path | str, newer_root: Path | str, base_dir: Path | s
     newer = Run(Path(newer_root).resolve(), read_manifest(newer_root))
     if PARTIAL in (base.kind, newer.kind):
         raise MergeError("a re-collect of a few commands is not merged: it holds no device whole")
-    hostnames = _hostnames(base)
     base_devices: dict[str, Any] = dict(base.manifest["devices"])
     newer_devices: dict[str, Any] = dict(newer.manifest["devices"])
+    # Earlier name -> newer name, only where the newer run holds that name
+    # and the earlier run does not hold it as another device.
+    alias = {
+        old: new for old, new in (same_device or {}).items()
+        if old != new and old in base_devices and new in newer_devices and new not in base_devices
+    }
 
     devices: dict[str, Any] = {}
-    origin: dict[str, Run] = {}
-    origin_name: dict[str, str] = {}
+    # Per device: where each of its files is taken from, as (run, relative path).
+    files: dict[str, list[tuple[Run, str, bool]]] = {}
+    origin: dict[str, tuple[Run, str]] = {}
     merged = Merged(root=Path(), manifest={})
     used: set[str] = set()
-    for name, entry in base_devices.items():
-        # The same device under the name a finalize gave it since.
-        later = name if name in newer_devices else hostnames.get(name, "")
-        candidate = newer_devices.get(later) if later else None
-        if candidate is not None and later not in used and (candidate.get("connected") or not entry.get("connected")):
-            used.add(later)
-            devices[later] = candidate
-            origin[later], origin_name[later] = newer, later
-            merged.replaced.append(later)
+
+    def whole(run: Run, entry: dict[str, Any]) -> list[tuple[Run, str, bool]]:
+        found = [(run, str(entry["connect_log"]), False)] if entry.get("connect_log") else []
+        for command in entry.get("commands") or []:
+            found += [(run, relative, False) for relative in _command_files(command)]
+        return found
+
+    for name, earlier in base_devices.items():
+        later_name = name if name in newer_devices else alias.get(name, "")
+        later = newer_devices.get(later_name) if later_name and later_name not in used else None
+        if later is None:
+            devices[name], files[name], origin[name] = earlier, whole(base, earlier), (base, name)
             continue
-        if candidate is not None:
-            used.add(later)
-            merged.kept.append(name)
-        devices[name] = entry
-        origin[name], origin_name[name] = base, name
-    for name, entry in newer_devices.items():
+        used.add(later_name)
+        if not later.get("connected"):
+            keep_earlier = bool(earlier.get("connected")) or (_no_verdict(later) and not _no_verdict(earlier))
+            if keep_earlier:
+                devices[name], files[name], origin[name] = earlier, whole(base, earlier), (base, name)
+                merged.kept.append(name)
+            else:
+                devices[later_name], files[later_name] = later, whole(newer, later)
+                origin[later_name] = (newer, later_name)
+                merged.replaced.append(later_name)
+            continue
+        if not earlier.get("connected"):
+            devices[later_name], files[later_name] = later, whole(newer, later)
+            origin[later_name] = (newer, later_name)
+            merged.replaced.append(later_name)
+            continue
+        # Both logged in: command by command, an answer is never lost.
+        before = {str(command.get("command")): command for command in earlier.get("commands") or []}
+        commands: list[dict[str, Any]] = []
+        taken = [(newer, str(later["connect_log"]), False)] if later.get("connect_log") else []
+        kept: list[str] = []
+        seen: set[str] = set()
+        for command in later.get("commands") or []:
+            key = str(command.get("command"))
+            seen.add(key)
+            old = before.get(key)
+            if not _answered(command) and old is not None and _answered(old):
+                commands.append(old)
+                taken += [(base, relative, True) for relative in _command_files(old)]
+                kept.append(key)
+            else:
+                commands.append(command)
+                taken += [(newer, relative, False) for relative in _command_files(command)]
+        for key, old in before.items():
+            if key not in seen and _answered(old):
+                # Asked for by the earlier run only (other feature groups).
+                commands.append(old)
+                taken += [(base, relative, True) for relative in _command_files(old)]
+                kept.append(key)
+        devices[later_name] = {**later, "commands": commands}
+        files[later_name], origin[later_name] = taken, (newer, later_name)
+        merged.replaced.append(later_name)
+        if kept:
+            merged.commands_kept[later_name] = kept
+    for name, later in newer_devices.items():
         if name not in used:
-            devices[name] = entry
-            origin[name], origin_name[name] = newer, name
+            devices[name], files[name], origin[name] = later, whole(newer, later), (newer, name)
             merged.replaced.append(name)
+    if len(devices) < len(base_devices):
+        raise MergeError(
+            f"the merge would hold {len(devices)} device(s), fewer than the {len(base_devices)} of "
+            f"{base.snapshot_id}; nothing was written"
+        )
 
     root = _new_snapshot_root(base_dir if base_dir is not None else base.root.parent, datetime.now(UTC))
     try:
-        for name, entry in devices.items():
-            for relative in _files_of(entry):
-                held = origin[name].root / relative
+        for name in devices:
+            for run, relative, replace in files[name]:
+                held = run.root / relative
                 if held.is_file():
-                    _place(held, root / relative)
+                    _place(held, root / relative, replace)
 
-        taken: dict[str, list[str]] = {}
+        taken_by: dict[str, list[str]] = {}
         device_sources: dict[str, str] = {}
         device_read_at: dict[str, str] = {}
         for name in devices:
-            read_by, when = _read_by(origin[name], origin_name[name])
+            read_by, when = _read_by(*origin[name])
             device_sources[name], device_read_at[name] = read_by, when
-            taken.setdefault(read_by, []).append(name)
+            taken_by.setdefault(read_by, []).append(name)
         sources: list[dict[str, Any]] = []
         for run in (base, newer):
             for source in _sources_of(run, []):
-                if any(source.get("snapshot_id") == seen.get("snapshot_id") for seen in sources):
+                if any(source.get("snapshot_id") == seen_source.get("snapshot_id") for seen_source in sources):
                     continue
-                source["devices_taken"] = sorted(taken.get(str(source.get("snapshot_id")), []))
+                source["devices_taken"] = sorted(taken_by.get(str(source.get("snapshot_id")), []))
                 sources.append(source)
         sources.sort(key=lambda source: _instant(source.get("created_at")))
         starts = [source.get("created_at") for source in sources if source.get("created_at")]
         finishes = [source.get("finished_at") for source in sources]
         hashes = {source.get("commands_sha256") for source in sources}
+
+        # What every device in the result was asked for. A run that never
+        # recorded its feature groups collected them all.
+        asked_by = [run.manifest.get("features") for run in (base, newer)]
+        offered = list(dict.fromkeys(
+            str(key) for run in (base, newer)
+            for key in [*(run.manifest.get("features") or []), *(run.manifest.get("features_skipped") or [])]
+        ))
+        common = [key for key in offered if all(asked is None or key in asked for asked in asked_by)]
+        device_features = {
+            name: list(origin[name][0].manifest.get("features") or [])
+            for name in devices
+            if isinstance(origin[name][0].manifest.get("features"), list)
+            and list(origin[name][0].manifest["features"]) != common
+        }
 
         manifest = dict(base.manifest)
         manifest.update(
@@ -412,22 +553,37 @@ def merge_runs(base_root: Path | str, newer_root: Path | str, base_dir: Path | s
             devices=devices,
             summary=summarise_devices(devices),
         )
-        for key in ("logins_stopped",):
+        if all(asked is not None for asked in asked_by):
+            manifest["features"] = common
+            manifest["features_skipped"] = [key for key in offered if key not in common]
+        for key, value in (("device_features", device_features), ("commands_kept", {
+            name: {"from": _read_by(base, _earlier_name(name, alias))[0], "commands": kept}
+            for name, kept in merged.commands_kept.items()
+        })):
             manifest.pop(key, None)
-            if newer.manifest.get(key):
-                manifest[key] = newer.manifest[key]
+            if value:
+                manifest[key] = value
+        if not same_testbed(newer.manifest, str(base.manifest.get("testbed") or "")):
+            manifest["testbed"] = newer.manifest.get("testbed")
+        manifest.pop("logins_stopped", None)
+        if newer.manifest.get("logins_stopped"):
+            manifest["logins_stopped"] = newer.manifest["logins_stopped"]
         # A run cut short keeps its mark only for what no run has finished since.
         missing = [
             name for name in still_missing(base.manifest) + still_missing(newer.manifest)
-            if name not in devices and hostnames.get(name, "") not in devices
+            if name not in devices and alias.get(name, "") not in devices
         ]
         manifest.pop("interrupted", None)
         if missing:
-            earlier = base.manifest.get("interrupted") or newer.manifest.get("interrupted") or {}
+            earlier_mark = base.manifest.get("interrupted") or newer.manifest.get("interrupted") or {}
+            abandoned = [name for name in (newer.manifest.get("interrupted") or {}).get("in_session") or []
+                         if name in missing]
             manifest["interrupted"] = {
-                "reason": str(earlier.get("reason") or "interrupted"),
+                "reason": str(earlier_mark.get("reason") or "interrupted"),
                 "not_collected": list(dict.fromkeys(missing)),
             }
+            if abandoned:
+                manifest["interrupted"]["in_session"] = abandoned
         _write_json(root / "manifest.json", manifest)
         _join_logs(root / "collect.log", [base, newer])
     except BaseException:
@@ -443,3 +599,8 @@ def merge_runs(base_root: Path | str, newer_root: Path | str, base_dir: Path | s
     )
     merged.root, merged.manifest = root, manifest
     return merged
+
+
+def _earlier_name(name: str, alias: dict[str, str]) -> str:
+    """The name the earlier run called a device the newer run calls ``name``."""
+    return next((old for old, new in alias.items() if new == name), name)

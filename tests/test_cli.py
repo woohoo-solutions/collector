@@ -52,10 +52,15 @@ class Collect(unittest.TestCase):
                 f"        ip: 192.0.2.{number}\n" for number, name in enumerate(("R1", "R2"), 11)),
             encoding="utf-8")
 
-    def run_cli(self, *argv: str, returns=None, raises=None) -> tuple[int, str, mock.Mock]:
-        """`collect` with the engine replaced: the start question answered by --yes, the testbed left alone."""
+    def run_cli(self, *argv: str, returns=None, raises=None, screen: bool = False) -> tuple[int, str, mock.Mock]:
+        """`collect` with the engine replaced: the start question answered by --yes, the testbed left alone.
+
+        ``screen`` makes stdout a terminal: a question is put only where
+        there is one to read it on, as well as a keyboard to answer at.
+        """
         fake = mock.Mock(return_value=returns, side_effect=raises)
         out = io.StringIO()
+        out.isatty = lambda: screen
         with mock.patch("netstate.collector.run_collect", fake), redirect_stdout(out):
             code = cli.main(["collect", "--testbed", str(self.base / "testbed.yaml"),
                              "--base-dir", str(self.base / "snapshots"), "--yes", "--no-finalize", *argv])
@@ -192,9 +197,16 @@ class Collect(unittest.TestCase):
         self.assertIn("nobody is at a terminal to ask", said)
         with mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = True
-            _, _, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
+            _, _, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])),
+                                      screen=True)
         self.assertIs(fake.call_args.kwargs["confirm_host_key"], cli._confirm_host_key)
         self.assertEqual(fake.call_args.kwargs["host_keys"], "strict")
+        # A keyboard with the output sent to a file is not a terminal to ask at.
+        with mock.patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = True
+            _, said, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
+        self.assertIsNone(fake.call_args.kwargs["confirm_host_key"])
+        self.assertIn("nobody is at a terminal to ask", said)
 
     def test_a_missing_client_program_is_said_before_the_run(self):
         with mock.patch("shutil.which", side_effect=lambda name: None if name == "telnet" else f"/usr/bin/{name}"):

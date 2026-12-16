@@ -2281,6 +2281,11 @@ class DeviceResult:
     # probe found nothing listening ("no-answer"), or logins had been stopped
     # before this device's turn ("not-attempted").
     failure_kind: str | None = None
+    # Why the device was not logged in to, as the run itself told the causes
+    # apart (CAUSE_*): a refused login, a host key, a negotiation, a wrong
+    # `os:` and so on. Written to the manifest beside `error`, for whoever
+    # groups failures; `failure_kind` keeps its two values and its meaning.
+    failure_cause: str | None = None
     # Set on a connect failure another attempt may cure (netstate.resilience
     # TRANSIENT_*). For the run's scheduling; not written to the manifest.
     transient: str | None = None
@@ -2353,6 +2358,8 @@ class DeviceResult:
             entry["earlier_errors"] = list(self.earlier_errors)
         if self.failure_kind:
             entry["failure_kind"] = self.failure_kind
+        if self.failure_cause and not self.connected:
+            entry["failure_cause"] = self.failure_cause
         if self.relogins:
             entry["relogins"] = self.relogins
         return entry
@@ -3188,14 +3195,36 @@ class SessionCare:
         return None, "failed", NOT_SENT_DETAIL  # pragma: no cover - attempts is at least 1
 
 
-def _status_level(status: str) -> int:
-    """The level a command's outcome is logged at.
+# The command outcomes a run under way wants logged as routine (INFO), by
+# the runs that asked: see `routine_statuses`. Empty, the engine's own
+# levels stand: a warning for every command that gave no parsed answer.
+_ROUTINE_STATUSES: list[frozenset[str]] = []
+_ROUTINE_STATUSES_LOCK = threading.Lock()
 
-    A command an old image does not have, or whose answer no parser reads,
-    is an ordinary finding on old equipment and is counted in the summary:
-    INFO. A command that failed is a warning.
+
+@contextlib.contextmanager
+def routine_statuses(statuses: Iterable[str]):
+    """While this is open, a command that ends in one of these statuses is logged at INFO.
+
+    For a caller to whom they are ordinary: on old equipment a command the
+    image lacks (`unsupported`) or whose answer no parser reads (`unparsed`)
+    is counted in the summary, not warned about per command.
     """
-    return logging.INFO if status in ("unsupported", "unparsed") else logging.WARNING
+    entry = frozenset(str(status) for status in statuses)
+    with _ROUTINE_STATUSES_LOCK:
+        _ROUTINE_STATUSES.append(entry)
+    try:
+        yield
+    finally:
+        with _ROUTINE_STATUSES_LOCK:
+            _ROUTINE_STATUSES.remove(entry)
+
+
+def _status_level(status: str) -> int:
+    """The level a command's outcome is logged at: a warning, unless a run under way calls it routine."""
+    with _ROUTINE_STATUSES_LOCK:
+        routine = any(status in entry for entry in _ROUTINE_STATUSES)
+    return logging.INFO if routine else logging.WARNING
 
 
 def _collect_command(
@@ -3326,8 +3355,9 @@ def _collect_command(
         result.status = "empty" if type(exc).__name__ == "SchemaEmptyParserError" else "unparsed"
         result.detail = error_line(exc)
         if result.status == "unparsed":
-            log.info(
-                "%s: %s -> unparsed (no Genie parser), raw text kept", device_name, command
+            log.log(
+                _status_level("unparsed"),
+                "%s: %s -> unparsed (no Genie parser), raw text kept", device_name, command,
             )
         else:
             log.info("%s: %s -> empty", device_name, command)
@@ -5000,6 +5030,64 @@ def _stopped_at_host_key(evidence: str) -> bool:
     return any(marker in last for marker in HOST_KEY_PROMPT_MARKERS) and last.endswith("?")
 
 
+# Why a device was not logged in to, one word per cause the run tells apart.
+# `DeviceResult.failure_cause`, and `failure_cause` in a device's manifest entry.
+CAUSE_AUTH = "auth"                          # a credential was sent and refused
+CAUSE_NOT_ATTEMPTED = "not-attempted"        # logins with its credential had been stopped
+CAUSE_INTERRUPTED = "interrupted"            # the run was stopped before its login
+CAUSE_NO_ANSWER = "no-answer"                # the TCP probe: nothing listens
+CAUSE_BUSY = "closed"                        # refused or closed before a prompt: lines in use
+CAUSE_TIMEOUT = "timeout"                    # the login did not finish in time
+CAUSE_HOST_KEY_CHANGED = "host-key-changed"  # the key differs from its pin
+CAUSE_HOST_KEY_STRICT = "host-key"           # not pinned, and the policy is to ask
+CAUSE_HOST_KEY_UNPINNED = "host-key-unpinned"  # not pinned although new keys are accepted
+CAUSE_HOST_KEY_JUMP = "host-key-jump"        # the jump host's own client refused or asked
+CAUSE_NEGOTIATION = "negotiation"            # no shared SSH algorithm, or a key too short
+CAUSE_OS_MISMATCH = "os-mismatch"            # the login proved another OS than declared
+CAUSE_ENABLE = "enable"                      # logged in; privileged mode or setup refused
+CAUSE_JUMP_HOST = "jump-host"                # the login ended at a jump host, or behind it in silence
+CAUSE_NO_CREDENTIAL = "no-credential"        # the testbed resolves no username
+CAUSE_NO_CLIENT = "no-client"                # no ssh or telnet program on this machine
+CAUSE_TESTBED = "testbed"                    # the device's block cannot be collected (os)
+CAUSE_INTERNAL = "internal"                  # a defect of the collection itself
+CAUSE_OTHER = "other"                        # the connect failed and nothing above was read from it
+
+
+def connect_failure_cause(
+    exc: BaseException,
+    double_enable_used: bool,
+    dialog: str = "",
+    via_jump_host: bool = False,
+    host_keys: str = hostkeys.STRICT,
+) -> str | None:
+    """The CAUSE_* of a connect failure, read where :func:`connect_failure_hint` reads its advice.
+
+    The same evidence in the same order, so the cause recorded and the hint
+    printed never disagree; None where the hint is None too.
+    """
+    evidence = f"{exc}\n{dialog}"
+    message = evidence.lower()
+    if any(marker in message for marker in HOST_KEY_CHANGED_MARKERS):
+        return CAUSE_HOST_KEY_CHANGED
+    if _stopped_at_host_key(evidence):
+        if via_jump_host:
+            return CAUSE_HOST_KEY_JUMP
+        return CAUSE_HOST_KEY_UNPINNED if host_keys == hostkeys.ACCEPT_NEW else CAUSE_HOST_KEY_STRICT
+    if any(marker in message for marker in SHORT_HOST_KEY_MARKERS):
+        return CAUSE_NEGOTIATION
+    if any(marker in message for marker in SSH_NEGOTIATION_MARKERS):
+        return CAUSE_NEGOTIATION
+    if (
+        not double_enable_used
+        and any(marker in message for marker in PRIVILEGE_MARKERS)
+        and not any(marker in message for marker in AUTH_REFUSAL_MARKERS)
+    ):
+        return CAUSE_ENABLE
+    if _unanswered_hop(dialog) is not None:
+        return CAUSE_JUMP_HOST
+    return None
+
+
 def connect_failure_hint(
     exc: BaseException,
     double_enable_used: bool,
@@ -5486,6 +5574,9 @@ def _collect_device(
                 NOT_ATTEMPTED_INTERRUPTED if isinstance(stopped, LoginsInterrupted) else NOT_ATTEMPTED_ERROR
             )
             outcome.failure_kind = FAILURE_NOT_ATTEMPTED
+            outcome.failure_cause = (
+                CAUSE_INTERRUPTED if isinstance(stopped, LoginsInterrupted) else CAUSE_NOT_ATTEMPTED
+            )
             log.info("%s: no login was attempted, logins had been stopped", device.name)
         except Exception as exc:  # noqa: BLE001 - a defect stops one device, not the run
             # The traceback goes to the log through RedactingFilter, as every
@@ -5493,6 +5584,7 @@ def _collect_device(
             # where it happened is kept.
             log.error("%s: collection stopped by an unexpected error", device.name, exc_info=True)
             outcome.error = f"collection stopped by an unexpected error: {summarise_error(exc)}"
+            outcome.failure_cause = CAUSE_INTERNAL
         finally:
             # Every exit, an interrupt's included: the clear-text transcript is
             # redacted into connect.log and removed before anything else happens.
@@ -5696,12 +5788,14 @@ def _run_device(
         # to fill in a variable that is already there.
         suffix = "" if credential_set in (None, "1") else f"_{credential_set}"
         outcome.error = NO_USERNAME_HINT.format(env=f"{ENV_USERNAME}{suffix}")
+        outcome.failure_cause = CAUSE_NO_CREDENTIAL
         log.warning("%s: %s", device.name, outcome.error)
         return outcome
 
     os_name = getattr(device, "os", None)
     if not os_name:
         outcome.error = "device has no 'os' set in the testbed"
+        outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s: %s", device.name, outcome.error)
         return outcome
     outcome.os = os_name
@@ -5711,6 +5805,7 @@ def _run_device(
         plan = policy.plan_for(os_name, commands_for(commands, os_name))
     except (CollectionError, CommandNotAllowed) as exc:
         outcome.error = str(exc)
+        outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, exc)
         return outcome
     platform = platforms.platform_for(os_name)
@@ -5718,6 +5813,7 @@ def _run_device(
         # The allowlist and the registry are kept in step by a test; this is
         # what a run says if somebody edits one without the other.
         outcome.error = f"os '{os_name}' has an allowlist but no entry in platforms.py"
+        outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
         return outcome
     session_setup, second_enable = _session_steps(device, platform, asked_for_second_enable)
@@ -5821,8 +5917,10 @@ def _run_device(
             # The words of a refusal count only once a credential was asked
             # for: a banner that quotes them above a login that never got
             # that far is not one.
+            session["refused_at"] = hop or ""
             verdict(True, where, hop)
         elif closed_after_password(said):
+            session["refused_at"] = hop or ""
             # Some servers answer a wrong password with a closed connection
             # and no word: "Connection closed by", "Received disconnect ...
             # Too many authentication failures", telnet's "Connection closed
@@ -6480,6 +6578,7 @@ def _run_device(
         if silent is not None:
             outcome.error, refused = silent
             outcome.failure_kind = FAILURE_NO_ANSWER
+            outcome.failure_cause = CAUSE_NO_ANSWER
             # A port that refuses is a device that is there: on old IOS,
             # that is what every VTY line being in use looks like.
             outcome.transient = TRANSIENT_REFUSED if refused else None
@@ -6525,7 +6624,9 @@ def _run_device(
         # <name>", which names nothing. What the device actually said is on the
         # lines after it, so the whole message is collapsed and kept.
         missing = SPAWN_MISSING.search(_chain_text(exc))
+        cause: str | None = None
         if missing:
+            cause = CAUSE_NO_CLIENT
             program = missing.group("program")
             outcome.error = (
                 f"not logged in: no `{program}` client is installed on this machine "
@@ -6536,6 +6637,7 @@ def _run_device(
             # The login worked. Saying "unreachable" here would send the reader
             # to the network and the credentials, which are both fine.
             outcome.error = f"logged in, but {summarise_error(exc, CONNECT_ERROR_LIMIT)}"
+            cause = CAUSE_ENABLE
         else:
             outcome.error = f"connect failed: {summarise_error(exc, CONNECT_ERROR_LIMIT)}"
         outcome.detected_os = detect_os(transcript) or None
@@ -6545,11 +6647,20 @@ def _run_device(
             # refuses, a `terminal length` an XR plugin would not send — so it
             # replaces them rather than joining them.
             hint = os_mismatch_hint(os_name, outcome.detected_os, transcript)
+            cause = cause or CAUSE_OS_MISMATCH
         else:
             hint = connect_failure_hint(
                 exc, second_enable, transcript, connect_timeout, known_hosts=known_hosts,
                 via_jump_host=bool(proxy_names(device)), host_keys=host_keys,
             )
+            read = connect_failure_cause(
+                exc, second_enable, transcript, via_jump_host=bool(proxy_names(device)), host_keys=host_keys,
+            )
+            if "refused_at" in session and read in (None, CAUSE_ENABLE, CAUSE_JUMP_HOST):
+                # A credential was sent and refused: that is the cause,
+                # whatever else the dialog's words could be read as.
+                cause = cause or (CAUSE_JUMP_HOST if session["refused_at"] else CAUSE_AUTH)
+            cause = cause or read
         if hint:
             outcome.error = f"{outcome.error} — {hint}"
         if telnet_allowed and line_password_only(device) and outcome.protocol is None and (
@@ -6569,6 +6680,11 @@ def _run_device(
         outcome.transient = transient_connect_failure(
             exc, session["dialog"], bool(session["credential_sent"]), len(proxy_names(device)),
         )
+        if cause is None and hop_not_typed(session["dialog"], len(proxy_names(device))):
+            cause = CAUSE_JUMP_HOST
+        outcome.failure_cause = cause or {
+            TRANSIENT_REFUSED: CAUSE_BUSY, TRANSIENT_CLOSED: CAUSE_BUSY, TRANSIENT_TIMEOUT: CAUSE_TIMEOUT,
+        }.get(outcome.transient or "", CAUSE_TIMEOUT if is_timeout(exc) else CAUSE_OTHER)
         log.warning("%s unreachable: %s", device.name, outcome.error)
         log.log(
             logging.INFO if narrated else logging.NOTSET + 1,
@@ -6622,6 +6738,7 @@ def _run_device(
         outcome.error = "logged in, but " + os_mismatch_hint(
             declared, outcome.detected_os, transcript
         )
+        outcome.failure_cause = CAUSE_OS_MISMATCH
         log.warning("%s: %s", device.name, outcome.error)
         _log_connect_dialog(device, outcome.connect_log, transcript, secrets)
         # Once, and only from here: the login worked, so the credentials are
@@ -7385,6 +7502,7 @@ def run_collect(
     resilience: Resilience | None = None,
     notify: Callable[[str, dict[str, Any]], None] | None = None,
     drain_patience: int | None = None,
+    routine: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Collect structured + raw state for every selected device.
 
@@ -7474,6 +7592,10 @@ def run_collect(
     ``drain_patience`` is how many further interrupts are answered by
     waiting on for the devices still in a session before the run stops
     waiting; None is the engine's own (:data:`DRAIN_PATIENCE`).
+
+    ``routine`` names command statuses this run logs at INFO instead of as
+    warnings (:func:`routine_statuses`); empty, the default, every level is
+    the engine's own.
 
     ``commands`` narrows every device's plan to the named commands, a
     targeted re-collect (:func:`run_recollect`): each is checked against
@@ -7632,6 +7754,7 @@ def run_collect(
     # The testbed's credentials, known to `redact_message` from the moment
     # they are read until the run is over: see `known_secrets`.
     known = contextlib.ExitStack()
+    known.enter_context(routine_statuses(routine))
     # Everything after the run log is attached is inside this, so whatever
     # stops the run, however early, detaches it.
     try:
@@ -7802,6 +7925,8 @@ def run_collect(
                         name=name, os=getattr(device, "os", None) or None,
                         credential_set=credential_sets.get(name),
                         error=error, failure_kind=FAILURE_NOT_ATTEMPTED,
+                        failure_cause=CAUSE_INTERRUPTED if error == NOT_ATTEMPTED_INTERRUPTED
+                        else CAUSE_NOT_ATTEMPTED,
                     )
 
                 if governor is not None and blocked(name):

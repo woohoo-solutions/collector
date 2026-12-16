@@ -65,6 +65,7 @@ from netstate.collector import (
     DEFAULT_COMMANDS_FILE,
     LOGIN_PROMPTS_KEY,
     REDACTION_MARKER,
+    RUN_ADDED_SSH_OPTION,
     CollectionError,
     redact,
 )
@@ -167,16 +168,6 @@ COMMAND_SECRET = re.compile(
 # reads there as an SNMPv3 `sha1 <key>`: everything after the first `sha1`
 # went. Each option is read on its own, where no such pair forms.
 SSH_OPTION_START = re.compile(r"(\s+)(?=-o\s*[A-Za-z])")
-# An ssh option a run adds by itself where the client and a device share no
-# algorithm: one `-o <family>=+<algorithms>` per family (collector's
-# LEGACY_SSH_FAMILIES; the two Pubkey spellings are in the legacy line `init`
-# can write). It names algorithms and nothing else, which is why it is the
-# one part of a device's `ssh_options` a manifest may carry out of the
-# machine: the rest of that line is the testbed's own text.
-RUN_ADDED_SSH_OPTION = re.compile(
-    r"(?<!\S)-o\s*(?:KexAlgorithms|HostKeyAlgorithms|PubkeyAcceptedAlgorithms|PubkeyAcceptedKeyTypes|Ciphers|MACs)"
-    r"=\+[A-Za-z0-9@._,-]+(?!\S)"
-)
 # A literal found under a secret's key is also looked for in every other
 # string of the testbed (a jump host's command line that repeats it). Four
 # characters, as the collector's transcript sweep: shorter matches half a file.

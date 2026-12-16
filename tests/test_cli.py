@@ -358,6 +358,13 @@ class TheWaysInAreDisclosed(unittest.TestCase):
                       "held to the same pinned host key",
                       "only after every SSH route failed before a credential was sent",
                       "Never after a password prompt, a refused login or a refused host key",
+                      # The whole rule, not "where SSH is absent": what a reviewer must not be surprised by.
+                      "with TCP/23 answering", "That covers more than a device with no SSH at all",
+                      "TCP/22 refused or silent", "an SSH-1-only server",
+                      "SSH that neither the system's client nor the Collector's own could negotiate",
+                      "an SSH connection the device closed before the key exchange",
+                      "no `ssh` program on the collecting machine",
+                      "never after a failure the Collector does not recognise",
                       "Telnet sends the login in clear",
                       "Which rung reached each device is recorded in the manifest",
                       "Rung 2 is not tried, and rung 3 only for a short RSA host key",

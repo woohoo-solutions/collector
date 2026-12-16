@@ -137,6 +137,35 @@ class TheExampleIsTrue(unittest.TestCase):
         prompts = collector._declared_prompts(devices["jump-host"])
         self.assertEqual([(prompt.pattern, prompt.response) for prompt in prompts], [("Press ENTER to continue", "")])
 
+    def test_the_line_password_device_is_known_as_one_on_a_real_pyats_device(self):
+        """Up to d9d77f8 this was False for every device pyATS loads: a connection's
+        `credentials` is a chain that also reads the device's and the testbed's, never
+        empty, and it was taken for credentials of the connection's own. Only fakes
+        said True, so the note for a line password declared as ssh was never given."""
+        testbed = load_in_pyats()
+        self.assertEqual(
+            {name: collector.line_password_only(device) for name, device in testbed.devices.items()},
+            {name: name == "sw-access-2" for name in testbed.devices},
+        )
+        # Credentials written on the connection itself are a login of its own: not this case.
+        connection = collector._cli_connection(testbed.devices["sw-access-2"])
+        connection["credentials"] = {"default": {"username": "netops", "password": "x"}}
+        self.assertFalse(collector.line_password_only(testbed.devices["sw-access-2"]))
+
+    def test_what_such_a_device_is_told_when_it_is_declared_as_ssh(self):
+        from netstate import runreport
+
+        for words in ("a line password and no username", "SSH needs a username", "`protocol: telnet`",
+                      "give its credential a username"):
+            self.assertIn(words, collector.LINE_PASSWORD_OVER_SSH)
+        title, fix = runreport.REASONS[collector.CAUSE_LINE_PASSWORD]
+        self.assertIn("line password and no username", title)
+        self.assertIn("Write `protocol: telnet`", fix)
+        self.assertIn("or give its credential a username", fix)
+        self.assertNotIn("DISCONET_USERNAME", fix)      # there is no username to check
+        self.assertEqual(runreport.reason_code({"connected": False, "error": "x",
+                                                "failure_cause": collector.CAUSE_LINE_PASSWORD}), "line-password")
+
     def test_the_custom_keys_it_lists_are_the_ones_the_collector_reads(self):
         said = set(self.DATA["testbed"]["custom"])
         for device in self.DATA["devices"].values():

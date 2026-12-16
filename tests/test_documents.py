@@ -42,6 +42,7 @@ FOREIGN_FLAGS = {
     "--keyring": "gpgv",
     "--check": "sha256sum",
     "--strict": "sha256sum",
+    "--wildcards": "tar",
 }
 # `init --check` is the Collector's; sha256sum's is another program's flag of the same name.
 SHARED_WITH_THE_COLLECTOR = {"--check"}
@@ -272,7 +273,8 @@ class ThePositionOnAccessIsStatedAndNotApologisedFor(unittest.TestCase):
     def test_security_md_calls_no_default_a_vulnerability_and_still_names_what_is_one(self):
         text = self.squeezed("SECURITY.md")
         scope = text.split("## Scope", 1)[1].split("## What counts as a vulnerability", 1)[0]
-        for words in ("over Telnet where a device offers nothing else", "legacy algorithms",
+        for words in ("over Telnet wherever no SSH route got as far as asking for a credential and TCP/23 answers",
+                      "SSH that could not be negotiated", "closed before the key exchange", "legacy algorithms",
                       "pins a new SSH host key on first use without asking",
                       "It records, per device, which of these was used", "not a vulnerability"):
             self.assertIn(words, scope)
@@ -336,6 +338,142 @@ class ThePositionOnAccessIsStatedAndNotApologisedFor(unittest.TestCase):
         self.assertEqual(bundle.LOG_LIMIT, 20 << 20)
         for name in ("README.md", "docs/SECURITY-POSTURE.md"):
             self.assertIn("20 MB", text_of(name))
+
+
+# --------------------------------------------------------------------------
+# Claims, exit codes and credited flags, wherever a document writes them
+# --------------------------------------------------------------------------
+
+FIELD_SECTION = re.compile(r"\n## Field status\n.*?(?=\n## |\Z)", re.DOTALL)
+CLAIM = re.compile(
+    r"\b(verified|tested|proven|proved|validated|exercised|ran|(?:has|have|was|were|been) run)\b", re.IGNORECASE)
+REAL = re.compile(
+    r"\b(real (?:equipment|devices?|networks?|hardware|routers?|switch(?:es)?)|in the field|field[- ]tested|"
+    r"customer(?:'s)? networks?|production networks?|1841|2950|2960)\b", re.IGNORECASE)
+NEGATED = re.compile(r"\b(not|never|no|pending|only fakes|so far only|has to|must|should|to be|will be|"
+                     r"checklist|takes version)\b", re.IGNORECASE)
+EXIT_CODE = re.compile(r"\bexit(?:s|ed)?(?: with)?(?: code| status)?(?: is| of)? (\d+)\b", re.IGNORECASE)
+CREDITED = re.compile(r"`(--[a-z][a-z-]*)`(?: flag| option)? (?:on|of|to|for) `(?:disconet-collector )?([a-z][a-z-]*)`")
+
+
+def sentences(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r"(?<=[.!?:;])\s+|\n\s*\n|\s\|\s", text) if part.strip()]
+
+
+def real_device_claims(text: str) -> list[str]:
+    """Sentences outside "Field status" that say something was verified, tested or run on real equipment."""
+    found = []
+    for sentence in sentences(FIELD_SECTION.sub("\n", text)):
+        flat = " ".join(sentence.split())
+        if CLAIM.search(flat) and REAL.search(flat) and not NEGATED.search(flat):
+            found.append(flat)
+    return found
+
+
+def exit_codes_written(text: str) -> list[int]:
+    return [int(code) for code in EXIT_CODE.findall(text)]
+
+
+def wrongly_credited(text: str, flags: dict[str, set[str]]) -> list[str]:
+    """`--flag` on `command`, and `command --flag` across a line break, where the command takes no such flag."""
+    found = []
+    for flag, command in CREDITED.findall(" ".join(text.split())):
+        if command in flags and flag not in flags[command]:
+            found.append(f"{flag} on {command}")
+    for span in re.findall(r"`([^`\n]*(?:\n[^`\n]*)?)`", text):
+        for match in AFTER_SUBCOMMAND.finditer(" ".join(span.split())):
+            for flag in FLAG.findall(match.group(2)):
+                if flag not in flags[match.group(1)]:
+                    found.append(f"{flag} after {match.group(1)}")
+    return found
+
+
+class WhatAReviewerWouldCatchIsCaughtHere(unittest.TestCase):
+    """The three things the first version of this file let through, each proved caught on a planted sentence."""
+
+    ACTUAL = {cli.EXIT_COMPLETE, cli.EXIT_PARTIAL, cli.EXIT_REFUSED, cli.EXIT_NOTHING,
+              cli.EXIT_INTERNAL, cli.EXIT_INTERRUPTED}
+
+    def setUp(self):
+        self.flags, _top, _defaults = parser_facts()
+
+    def test_no_document_claims_a_real_device_outside_field_status(self):
+        for name in DOCUMENTS:
+            with self.subTest(document=name):
+                self.assertEqual(real_device_claims(text_of(name)), [])
+
+    def test_a_planted_claim_is_caught_and_an_honest_sentence_is_not(self):
+        for planted in (
+            "Version 0.5.0 was verified on a Cisco 1841 and a Catalyst 2960.",
+            "The access order has been tested against real equipment.",
+            "Proven in the field on three customer networks.",
+            "The Telnet path ran on real devices in the lab.",
+            "The retries have been run in the field.",
+        ):
+            with self.subTest(planted=planted):
+                self.assertEqual(real_device_claims(f"# Title\n\nSome text.\n\n{planted}\n"), [planted])
+                self.assertEqual(real_device_claims(text_of("README.md") + f"\n{planted}\n"), [planted])
+                self.assertEqual(real_device_claims(text_of("CHANGELOG.md") + f"\n{planted}\n"), [planted])
+                # Inside the one section that states field status it is that section's to say.
+                self.assertEqual(real_device_claims(f"\n## Field status\n\n{planted}\n\n## Next\n\nText.\n"), [])
+        for honest in (
+            "It has not been verified against real equipment.",
+            "The lab run on Cisco 1841 routers is pending.",
+            "Each row is a path that so far only fakes have exercised on a 2950.",
+            "A device that offers SSH can still be logged into over Telnet.",
+        ):
+            with self.subTest(honest=honest):
+                self.assertEqual(real_device_claims(honest), [])
+
+    def test_every_exit_code_a_document_writes_is_one_the_command_line_uses(self):
+        written = 0
+        for name in DOCUMENTS:
+            for code in exit_codes_written(text_of(name)):
+                written += 1
+                with self.subTest(document=name, code=code):
+                    self.assertIn(code, self.ACTUAL)
+        # The check read something outside the README's table.
+        self.assertGreater(written, 15)
+        self.assertEqual(exit_codes_written("it exits 4, or with exit code 64; exit status is 5; Exit 0"),
+                         [4, 64, 5, 0])
+
+    def test_what_each_exit_code_is_said_to_mean_is_what_it_means(self):
+        """A code that exists but is credited with another one's meaning."""
+        meaning = {
+            cli.EXIT_NOTHING: re.compile(r"no device|nothing was collected|logged in nowhere", re.IGNORECASE),
+            cli.EXIT_INTERRUPTED: re.compile(r"interrupt|Ctrl-C|SIGTERM|stopp", re.IGNORECASE),
+            cli.EXIT_INTERNAL: re.compile(r"internal|defect", re.IGNORECASE),
+        }
+        checked = 0
+        for name in DOCUMENTS:
+            # A paragraph, a list item or a table row: where a code is written, its meaning is beside it.
+            for block in re.split(r"\n\s*\n|\n(?=\||- )", text_of(name)):
+                flat = " ".join(block.split())
+                codes = set(exit_codes_written(flat))
+                for code in codes & set(meaning):
+                    if len(codes & set(meaning)) == 1:
+                        checked += 1
+                        with self.subTest(document=name, block=flat[:120]):
+                            self.assertRegex(flat, meaning[code])
+        self.assertGreaterEqual(checked, 4)
+        self.assertNotRegex("A run that was refused before it started exits 3.", meaning[cli.EXIT_NOTHING])
+        self.assertNotRegex("An archive that does not verify exits 130.", meaning[cli.EXIT_INTERRUPTED])
+
+    def test_a_flag_is_credited_only_to_a_command_that_takes_it(self):
+        for name in DOCUMENTS:
+            with self.subTest(document=name):
+                self.assertEqual(wrongly_credited(text_of(name), self.flags), [])
+        for planted, caught in (
+            ("Pass `--sign` to `collect` to sign it.", ["--sign on collect"]),
+            ("The `--retry-failed` flag of `export` does that.", ["--retry-failed on export"]),
+            ("Use `--dry-run` on `disconet-collector collect`.", ["--dry-run on collect"]),
+            ("Run `export\n--retry-failed` afterwards.", ["--retry-failed after export"]),
+            ("Run `finalize --strict-host-keys`.", ["--strict-host-keys after finalize"]),
+        ):
+            with self.subTest(planted=planted):
+                self.assertEqual(wrongly_credited(planted, self.flags), caught)
+        for fine in ("Pass `--sign` to `export`.", "`collect --retry-failed`", "`--yes` on `collect`"):
+            self.assertEqual(wrongly_credited(fine, self.flags), [])
 
 
 if __name__ == "__main__":

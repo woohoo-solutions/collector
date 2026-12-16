@@ -497,8 +497,14 @@ class ALinePasswordWithNoUsername(LadderTestCase):
 
         self.assertEqual(device.commands, ["<connect>"])
         self.patched["port_answers"].assert_not_called()
-        self.assertIn("the testbed's default credential has a password and no username, so the ssh client "
-                      "logged in under this machine's own user name", outcome.error)
+        # Said in the words that name the fix, and recorded as its own cause: the
+        # operator is not sent to check a username this block does not have.
+        self.assertIn("this device's credential has a line password and no username, and the device answered "
+                      "on SSH: SSH needs a username, so the ssh client logged in under this machine's own user "
+                      "name", outcome.error)
+        self.assertIn("write `protocol: telnet` in this device's block, or give its credential a username",
+                      outcome.error)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_LINE_PASSWORD)
     def test_a_testbed_that_says_telnet_logs_in_with_the_password_alone(self):
         device = self.device("Password: \nsw-1>\n", errors=[None], credentials=self.CREDENTIALS,
                              connection={"protocol": "telnet", "ip": ADDRESS})
@@ -2042,6 +2048,202 @@ class TheTestbedsOwnOptionsStayOnTheMachine(LadderTestCase):
         self.assertIn(f"logged in with {KEX_OPTION}", said)
         for private in self.PRIVATE:
             self.assertNotIn(private, said)
+
+
+class TheSpawnLineAndTheSshClientsOwnWords(LadderTestCase):
+    """unicon writes the program it starts, the device's whole ssh option line included, into every transcript.
+
+    `+++ connection to spawn: ssh 192.0.2.12 <policy> <the testbed's
+    ssh_options>, id: 1 +++` is in the session transcript and, through
+    unicon's logger, in collect.log, and the ssh client repeats what an option
+    names when it fails. Up to d9d77f8 none of that was touched, and a
+    support bundle shipped a ProxyCommand's sshpass password, the bastion's
+    address and a key's path. What the run itself decided stays readable:
+    the program, the address, the port, the host-key policy and the
+    algorithm options it added.
+    """
+
+    SECRET = "bastion-secret-9"
+    WRITTEN = (f"-o ProxyCommand='sshpass -p {SECRET} ssh -W %h:%p ops@bastion.example.net' "
+               f"-i /home/ops/.ssh/id_estate")
+    PRIVATE = (SECRET, "bastion.example.net", "id_estate", "ProxyCommand", "/home/ops")
+
+    def spawn(self, options: str) -> str:
+        return (f"2026-11-06 10:00:00,000: %UNICON-INFO: +++ connection to spawn: ssh {ADDRESS} -p 22 "
+                f"{options}, id: 140421369371088 +++\n")
+
+    def test_of_an_ssh_line_only_what_the_run_decided_is_kept(self):
+        policy = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/work/known_hosts -o GlobalKnownHostsFile=/dev/null"
+        for command, shown, cut in (
+            (f"ssh -l netops {ADDRESS} -p 22 {policy} {self.WRITTEN} {KEX_OPTION}",
+             f"ssh -l netops {ADDRESS} -p 22 {policy} {KEX_OPTION}", True),
+            (f"ssh {ADDRESS} {policy}", f"ssh {ADDRESS} {policy}", False),
+            (f"ssh -l netops {ADDRESS}", f"ssh -l netops {ADDRESS}", False),
+            (f"ssh -oCiphers=+aes128-cbc -J ops@bastion.example.net -v {ADDRESS} cat /etc/passwd",
+             f"ssh -oCiphers=+aes128-cbc {ADDRESS}", True),
+            (f"/usr/bin/ssh -F /home/ops/cfg -o SendEnv={self.SECRET} {ADDRESS}", f"ssh {ADDRESS}", True),
+            (f"telnet {ADDRESS} 23", f"telnet {ADDRESS} 23", False),
+            # An option that is not an addition to the client's defaults is not one a run writes.
+            (f"ssh {ADDRESS} -o KexAlgorithms=diffie-hellman-group1-sha1", f"ssh {ADDRESS}", True),
+            # A command the testbed spells out is the testbed's text, whole.
+            (f"sshpass -p {self.SECRET} ssh -l ops bastion.example.net", f"sshpass {collector.SPAWN_COMMAND_NOTE}", True),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(collector.spawn_command_to_show(command), (shown, cut))
+        # The Collector's own ssh client is a line the run built: kept as it is.
+        relay = legacyssh.relay_command(ADDRESS, 22, "netops", "/work/known_hosts")
+        self.assertEqual(collector.spawn_command_to_show(relay), (relay, False))
+
+    def test_a_transcript_and_a_log_record_lose_it_and_reading_again_changes_nothing(self):
+        text = self.spawn(f"-o StrictHostKeyChecking=yes {self.WRITTEN} {KEX_OPTION}") + "Password: \n"
+        for redact in (collector.redact_transcript, collector.redact_message, collector.without_testbed_options):
+            with self.subTest(redact=redact.__name__):
+                once = redact(text)
+                for private in self.PRIVATE:
+                    self.assertNotIn(private, once)
+                self.assertIn(f"connection to spawn: ssh {ADDRESS} -p 22 -o StrictHostKeyChecking=yes {KEX_OPTION}, "
+                              f"id: 140421369371088 +++{collector.SPAWN_OPTIONS_NOTE}", once)
+                self.assertEqual(collector.without_testbed_options(once), once)
+        # A hop a jump host's shell echoes: the password of its sshpass goes, the rest is the dialog.
+        echoed = f"jump$ sshpass -p '{self.SECRET}' ssh -l ops {ADDRESS}\nPassword: \n"
+        self.assertEqual(collector.without_testbed_options(echoed),
+                         f"jump$ sshpass -p {collector.REDACTION_MARKER} ssh -l ops {ADDRESS}\nPassword: \n")
+        # A spawn line with nothing of the testbed's in it is left as unicon wrote it.
+        plain = self.spawn("-o StrictHostKeyChecking=yes")
+        self.assertEqual(collector.without_testbed_options(plain), plain)
+
+    def test_what_the_options_name_is_looked_for_in_everything_the_ssh_client_says(self):
+        pins = self.root / "known_hosts"
+        words = collector.testbed_option_words(f"{hostkeys.policy_options(pins)} {self.WRITTEN} {KEX_OPTION}")
+        self.assertEqual(words, {self.SECRET, "ops@bastion.example.net", "bastion.example.net",
+                                 "/home/ops/.ssh/id_estate"})
+        # Nothing of the run's own: not the pin file's path, not an algorithm.
+        self.assertEqual(collector.testbed_option_words(f"{hostkeys.policy_options(pins)} {KEX_OPTION}"), set())
+        self.assertEqual(collector.testbed_option_words(""), set())
+        device = self.device(connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": self.WRITTEN})
+        self.assertLessEqual(words, collector.testbed_secrets(SimpleNamespace(devices={"R1": device})))
+
+    def whole_run(self) -> tuple[Path, Path]:
+        """collect, as the command line runs it, of one device that is refused and one that answers."""
+        base = self.root / "snapshots"
+        testbed_path = self.root / "testbed.yaml"
+        pins = hostkeys.known_hosts_path(testbed_path)
+        pins.write_text(f"{ADDRESS} ssh-ed25519 {ED25519_KEY}\n192.0.2.13 ssh-ed25519 {ED25519_KEY}\n")
+        options = f"{self.WRITTEN}"
+        testbed_path.write_text(
+            "testbed:\n  name: lab\n  credentials:\n    default:\n      username: netops\n"
+            "      password: \"%ENV{DISCONET_PASSWORD}\"\ndevices:\n"
+            + "".join(
+                f"  {name}:\n    os: iosxe\n    connections:\n      cli:\n        protocol: ssh\n"
+                f"        ip: {address}\n        ssh_options: \"{options}\"\n"
+                for name, address in (("R1", ADDRESS), ("R2", "192.0.2.13"))
+            ), encoding="utf-8")
+        said_by_ssh = "Warning: Identity file /home/ops/.ssh/id_estate not accessible: No such file or directory.\n"
+        policy = hostkeys.policy_options(pins)
+        refused = self.device(
+            self.spawn(f"{policy} {options}") + said_by_ssh + KEX_REFUSED,
+            self.spawn(f"{policy} {options} {KEX_OPTION}") + said_by_ssh
+            + "ssh: Could not resolve hostname bastion.example.net: Name or service not known\n" + LOGIN_REFUSED,
+            errors=[CONNECT_FAILED, CONNECT_FAILED],
+            connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options},
+        )
+        refused.name = "R1"
+        answers = self.device(
+            self.spawn(f"{policy} {options}") + KEX_REFUSED, self.spawn(f"{policy} {options} {KEX_OPTION}") + "pe-2#\n",
+            errors=[CONNECT_FAILED, None],
+            connection={"protocol": "ssh", "ip": "192.0.2.13", "ssh_options": options},
+        )
+        answers.name = "R2"
+        for device in (refused, answers):
+            device.default._logfile = str(self.root / f"{device.name}-dialog.log")
+        testbed = SimpleNamespace(devices={"R1": refused, "R2": answers})
+        genie, genie_testbed = types.ModuleType("genie"), types.ModuleType("genie.testbed")
+        genie_testbed.load = lambda path: testbed
+        with mock.patch.dict(sys.modules, {"genie": genie, "genie.testbed": genie_testbed}), \
+                mock.patch.object(collector, "record_snapshot"), \
+                mock.patch.object(collector, "missing_clients", return_value=[]), \
+                mock.patch.object(collector.tempfile, "gettempdir", new=lambda: str(self.root)):
+            manifest = collector.run_collect(
+                testbed_path, base_dir=base, workers=1, features=[], allow_legacy_ssh=True, allow_telnet=True,
+                host_keys=hostkeys.ACCEPT_NEW, tolerate_unprivileged=True,
+            )
+        self.assertEqual({name: entry["connected"] for name, entry in manifest["devices"].items()},
+                         {"R1": False, "R2": True})
+        return base / manifest["snapshot_id"], testbed_path
+
+    def test_collect_then_support_bundle_ships_none_of_it(self):
+        import tarfile
+
+        from netstate import bundle
+
+        snapshot, _testbed = self.whole_run()
+        # The run wrote none of it into its own directory either.
+        on_disk = {path: path.read_bytes() for path in snapshot.rglob("*") if path.is_file()}
+        self.assertIn(snapshot / "R1" / "connect.log", on_disk)
+        self.assertIn(snapshot / "collect.log", on_disk)
+        for path, data in on_disk.items():
+            if path.name == "manifest.json":
+                continue        # keeps the whole option line for finalize; never shipped as it is
+            for private in self.PRIVATE:
+                self.assertNotIn(private.encode(), data, f"{private} in {path}")
+        self.assertIn(b"connection to spawn: ssh 192.0.2.12 -p 22", on_disk[snapshot / "R1" / "connect.log"])
+        self.assertIn(KEX_OPTION.encode(), on_disk[snapshot / "R1" / "connect.log"])
+
+        packed = bundle.build_bundle(snapshot, output=self.root / "x.support.tar.gz", error_logs=self.root)
+        with tarfile.open(packed.path) as archive:
+            members = {info.name: archive.extractfile(info).read() for info in archive if info.isfile()}
+        self.assertIn(f"support-{snapshot.name}/R1/connect.log", members)
+        self.assertIn(f"support-{snapshot.name}/collect.log", members)
+        for member, data in members.items():
+            for private in self.PRIVATE:
+                self.assertNotIn(private.encode(), data, f"{private} in {member}")
+
+    def test_a_run_an_earlier_release_wrote_is_cut_as_it_is_packed(self):
+        import json
+        import tarfile
+
+        from netstate import bundle
+
+        snapshot = self.root / "snapshots" / "20261101T100000Z"
+        (snapshot / "R1").mkdir(parents=True)
+        whole = self.spawn(f"-o StrictHostKeyChecking=yes {self.WRITTEN}") + LOGIN_REFUSED
+        (snapshot / "R1" / "connect.log").write_text(whole, encoding="utf-8")
+        (snapshot / "collect.log").write_text(whole, encoding="utf-8")
+        (snapshot / "manifest.json").write_text(json.dumps({
+            "snapshot_id": snapshot.name, "created_at": "2026-11-01T10:00:00+00:00",
+            "devices": {"R1": {"name": "R1", "os": "iosxe", "connected": False, "connect_log": "R1/connect.log",
+                               "error": "connect failed", "failure_cause": "auth", "commands": []}},
+            "summary": {"devices_total": 1, "devices_connected": 0},
+        }), encoding="utf-8")
+        packed = bundle.build_bundle(snapshot, output=self.root / "old.support.tar.gz", error_logs=self.root)
+        with tarfile.open(packed.path) as archive:
+            members = {info.name: archive.extractfile(info).read() for info in archive if info.isfile()}
+        self.assertIn(f"support-{snapshot.name}/R1/connect.log", members)
+        for member, data in members.items():
+            for private in (self.SECRET, "bastion.example.net", "id_estate", "ProxyCommand"):
+                self.assertNotIn(private.encode(), data, f"{private} in {member}")
+
+    def test_collect_then_export_ships_no_password_and_no_option_text_in_the_manifest(self):
+        import json
+
+        from tests.test_collector_export import EXPORTED_AT, contents
+
+        snapshot, testbed_path = self.whole_run()
+        # On disk the manifest keeps the whole line: finalize writes it back.
+        local = json.loads((snapshot / "manifest.json").read_text())
+        self.assertEqual(local["devices"]["R2"]["ssh_options"], f"{self.WRITTEN} {KEX_OPTION}")
+        result = export.export_snapshot(snapshot, testbed=testbed_path, output=self.root / "x.export.tar.gz",
+                                        exported_at=EXPORTED_AT)
+        members = contents(result.path)
+        for member, data in members.items():
+            self.assertNotIn(self.SECRET.encode(), data, member)
+        manifest = members[f"{snapshot.name}/manifest.json"]
+        for private in self.PRIVATE:
+            self.assertNotIn(private.encode(), manifest, private)
+        self.assertEqual(json.loads(manifest)["devices"]["R2"]["ssh_options"], KEX_OPTION)
+        # The exported testbed is the one member that keeps the operator's own line, its password replaced.
+        self.assertIn(b"bastion.example.net", members[f"{snapshot.name}/testbed.yaml"])
+        self.assertTrue(export.verify_archive(result.path).ok)
 
 
 if __name__ == "__main__":

@@ -574,7 +574,7 @@ class LoginGovernor:
     def stop(self, credential: str, why: str, quiet: bool = False) -> str:
         """Stop starting logins with ``credential``; says so once. Returns the reason."""
         reason = (
-            f"logins stopped: {why}. No further login was attempted with it, so this run does "
+            f"{why}. No further login was attempted with it, so this run does "
             f"not lock the account. Check the username and password, then run collect again"
         )
         with self._lock:

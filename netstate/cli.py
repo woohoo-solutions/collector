@@ -353,10 +353,12 @@ def build_parser() -> argparse.ArgumentParser:
         "support-bundle",
         help="pack a run's log, failures and versions into one archive to send when asking for help",
         description=(
-            "Write one archive holding a run's collect.log, the login dialogs of the devices "
-            "that failed, the manifest, failures.txt and the versions involved. It holds no "
-            "device output and no testbed, every file in it is redacted again as it is packed, "
-            "and each is listed. Nothing is sent anywhere: the file is yours to read and to send."
+            "Write one archive holding a run's collect.log, the manifest, failures.txt, the "
+            "versions involved and, for each device that failed, the login part of its session "
+            "transcript. It holds no answer to a show command (no raw/ or state/ file) and no "
+            "testbed; it does hold failure messages that quote a device, redacted. Every file "
+            "in it is redacted again as it is packed, and each is listed. Nothing is sent "
+            "anywhere: the file is yours to read and to send."
         ),
         epilog=EXIT_CODES,
         formatter_class=argparse.RawDescriptionHelpFormatter,

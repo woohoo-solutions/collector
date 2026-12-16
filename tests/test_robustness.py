@@ -1796,10 +1796,12 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             testbed = Path(tmp) / "testbed.yaml"
             testbed.write_text("devices:\n  R1:\n    os: iosxe\n", encoding="utf-8")
+            # The line as the governor itself words it, not one written for this test.
+            self.stopped_line = resilience.LoginGovernor(Resilience.collector()).stop_after_canary("1", "R1")
             manifest = {
                 "snapshot_id": "20261215T000000Z", "devices": {},
                 "summary": {"devices_connected": 0, "devices_total": 0, "commands_failed": 0},
-                "logins_stopped": ["logins stopped: R1 refused the login. No further login was attempted with it"],
+                "logins_stopped": [self.stopped_line],
             }
             with mock.patch("netstate.collector.run_collect", return_value=manifest) as run, \
                     mock.patch("netstate.collector.missing_clients", return_value=[]), \
@@ -1820,7 +1822,17 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
         self.assertTrue(passed.config_first and passed.recover_in_place and passed.reopen_dead_session)
         self.assertTrue(passed.command_timeouts and passed.classify_rejections)
         # The one line that says why logins stopped is printed.
-        self.assertTrue(any("Stopped:" in line and "No further login was attempted" in line for line in printed))
+        self.assertIn(f"  Stopped:  {self.stopped_line}", printed)
+        self.assertTrue(self.stopped_line.startswith("R1, the one device logged in to before the others, refused"))
+        self.assertIn("No further login was attempted", self.stopped_line)
+        # The label is said once: the reason does not carry one of its own.
+        for line in printed:
+            self.assertNotIn("stopped: logins stopped", line.lower())
+        from netstate import runreport
+
+        said: list[str] = []
+        runreport.Progress(said.append, total=1)("logins-stopped", {"line": self.stopped_line})
+        self.assertEqual(said, [f"Logins stopped: {self.stopped_line}"])
 
     def test_not_attempted_is_said_apart_from_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:

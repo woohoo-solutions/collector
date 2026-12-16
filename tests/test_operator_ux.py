@@ -566,6 +566,8 @@ class ReasonCodes(unittest.TestCase):
         ({"error": "not logged in: no `ssh` client is installed on this machine (the openssh-client package)"},
          "no-client"),
         ({"error": collector.NO_USERNAME_HINT.format(env="DISCONET_USERNAME")}, "no-credential"),
+        ({"error": f"connect failed: x; {collector.LINE_PASSWORD_OVER_SSH}", "failure_cause": "line-password"},
+         "line-password"),
         ({"error": "device has no 'os' set in the testbed"}, "testbed"),
         ({"error": "collection stopped by an unexpected error: KeyError"}, "internal"),
         ({"error": "connect failed: something nobody has seen before"}, "other"),
@@ -784,6 +786,44 @@ class RetryIntoOneResult(OperatorCase):
         merged = self.manifest(self.runs()[-1])
         self.assertEqual(sorted(merged["devices"]), ["R1", "R2", "R3", "core-4"])
         self.assertEqual(merged["summary"]["devices_total"], 4)
+
+    def test_a_device_renamed_to_a_name_written_in_quotes_is_followed_too(self):
+        """A switch whose hostname is 2960: finalize writes the name in quotes, and the retry must
+        read the name between them. It read the quotes as part of the name, and the device was
+        "no longer live in the testbed"."""
+        text = (
+            "devices:\n"
+            '  "2960":\n    # was R4 before the device gave its own hostname\n    os: ios\n\n'
+            "  '2950':\n    # was R3 before the device gave its own hostname\n    os: ios\n"
+        )
+        self.assertEqual(merge.renames_in(text), {"R4": "2960", "R3": "2950"})
+        self.assertEqual(merge.current_names(["R4", "R3"], {"2960", "2950"}, text),
+                         ({"R4": "2960", "R3": "2950"}, []))
+
+        def names_itself(name, root):
+            result = answered(name, commands=0, failed=("show ip route",))
+            path = Path(root) / name / "raw" / "show_running-config.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("hostname 2960\n!\nend\n", encoding="utf-8")
+            result.commands.append(collector.CommandResult(
+                command="show running-config", status="raw", raw_file=str(path.relative_to(root))))
+            return result
+
+        self.behaviour = {"R4": names_itself}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertIn("renamed    R4 -> 2960", said)
+        self.assertIn('\n  "2960":\n', self.testbed_path.read_text(encoding="utf-8"))
+        self.testbed.devices["2960"] = SimpleNamespace(
+            name="2960", os="ios", connections={}, custom={}, credentials={})
+        del self.testbed.devices["R4"]
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("no longer live", said)
+        self.assertEqual(self.collected, ["2960"])
+        merged = self.manifest(self.runs()[-1])
+        self.assertEqual(sorted(merged["devices"]), ["2960", "R1", "R2", "R3"])
 
     def test_devices_no_longer_live_in_the_testbed_are_named_and_not_retried(self):
         self.first_run()

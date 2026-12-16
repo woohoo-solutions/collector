@@ -28,7 +28,9 @@ The Collector is run by its operator against the operator's own network, and
 it uses the access that network already has in place. By default it logs in
 over SSH, over SSH with the legacy algorithms an old device is limited to,
 to a device whose RSA host key is shorter than current clients accept, and
-over Telnet where a device offers nothing else; it pins a new SSH host key
+over Telnet wherever no SSH route got as far as asking for a credential and
+TCP/23 answers (a device with no SSH, SSH that could not be negotiated, an
+SSH connection closed before the key exchange); it pins a new SSH host key
 on first use without asking. It records, per device, which of these was
 used. This is the documented behaviour (`README.md`, "How devices are
 reached"; `docs/SECURITY-POSTURE.md`), not a vulnerability, and a report that

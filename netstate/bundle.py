@@ -64,9 +64,12 @@ def _environment_secrets() -> list[str]:
 
 def redact_log(text: str, secrets: list[str] | None = None) -> str:
     """A log or login dialog, redacted as the run redacts one."""
-    from netstate.collector import redact_transcript
+    from netstate.collector import redact_transcript, without_testbed_options
 
-    return redact_transcript(text, _environment_secrets() if secrets is None else secrets)
+    # A run made by a release before 0.5.0's last fix wrote unicon's spawn
+    # line whole, the testbed's own ssh options in it, into collect.log and
+    # each transcript: cut here too, whatever wrote the file.
+    return without_testbed_options(redact_transcript(text, _environment_secrets() if secrets is None else secrets))
 
 
 def redact_values(text: str, secrets: list[str] | None = None) -> str:

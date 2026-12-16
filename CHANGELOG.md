@@ -13,9 +13,7 @@ next (operator experience). The sections below are in the order an operator
 meets them: the testbed, the login, the run, the result. The operator's
 guide is `README.md`; this entry is the record of what changed.
 
-Verified by the test suite against fake devices and unicon's mock device.
-Not yet run against real equipment: the lab run is
-`docs/pilot-hardening/LAB-RUN-0.5.md`.
+Field status is kept in one place: `README.md`, "Field status".
 
 ### Upgrading from 0.4.x
 What an operator who ran 0.4.5 will notice. Each item is described in full
@@ -117,10 +115,12 @@ the new position explicitly.
   without or the added option did not get past, and a server that drops the
   connection before its banner. It cannot run behind a jump host, and the
   report says so in one sentence.
-- **Telnet where SSH is not there**: TCP/22 refused, TCP/22 silent (found by
-  one TCP connect when the dialog says nothing) or an SSH-1-only server
-  ("Protocol major versions differ", or an `SSH-1.x` banner), when TCP/23
-  answers. A missing `ssh`, `ssh-keyscan` or `telnet` program is said at the
+- **Telnet where no SSH login could be started**: TCP/22 refused, TCP/22
+  silent (found by one TCP connect when the dialog says nothing), an
+  SSH-1-only server ("Protocol major versions differ", or an `SSH-1.x`
+  banner), SSH that neither client could negotiate, a connection the device
+  closed before the key exchange, or no `ssh` program on the collecting
+  machine, when TCP/23 answers. A missing `ssh`, `ssh-keyscan` or `telnet` program is said at the
   start of the run by the command line, and in the device's report when
   spawning it failed; the engine itself never asks the machine what is
   installed.
@@ -300,7 +300,7 @@ keeps its two values and its meaning.
   privilege, failed); past 40 devices only the ones that are not plainly ok
   are listed. Then each cause with a short code (`auth`, `not-attempted`,
   `no-answer`, `timeout`, `closed`, `negotiation`, `host-key`,
-  `host-key-changed`, `os-mismatch`, `enable`, `jump-host`, `no-credential`,
+  `host-key-changed`, `os-mismatch`, `enable`, `jump-host`, `no-credential`, `line-password`,
   `no-client`, `testbed`, `interrupted`, `internal`, `other`, and for
   devices that were logged in to `session-lost`, `command-timeout`,
   `command-failed`), one line on what to do, and the devices as a list that
@@ -406,8 +406,13 @@ keeps its two values and its meaning.
   section of that name. `docs/INSTALL-OFFLINE.md` leads with the
   prerequisites and says what happens when `ssh`, `ssh-keyscan` or `telnet`
   is missing. `tests/test_documents.py` fails when a document names a
-  subcommand, a flag, a repository file, a test, an exit code or a default
-  the code does not have.
+  subcommand or a flag the parser does not have, credits a flag to a command
+  that does not take it, names a repository file or a test that is not
+  there, writes an exit code the command line does not use (or one of 3, 70
+  and 130 beside another meaning), gives a default the parser does not have
+  in the README's tables, or says outside "Field status" that something was
+  verified, tested or run on real equipment. It reads sentences, not
+  meaning: a wrong statement in words it does not look for passes it.
 - **An annotated example testbed** is installed with the package
   (`netstate/testbed.example.yaml`) and copied into the offline bundle: a
   direct SSH device, a Telnet device, a line-password VTY, a second
@@ -431,6 +436,28 @@ keeps its two values and its meaning.
   name is now written in quotes, the reader `finalize` edits the file
   through reads a quoted name line, and `collect` refuses a hand-written
   unquoted one in one line that says how to write it.
+- **Fixed: a support bundle carried the testbed's own SSH options.** The
+  session library writes the program it starts into every session
+  transcript and, through its logger, into `collect.log`: `ssh <address>
+  <the device's whole ssh_options>`. `support-bundle` packs both. The line
+  is now cut, when the run writes it and again when a bundle is packed (for
+  a run an earlier release made), to the program, the login name, the
+  address, the port, the host-key policy and the algorithm options the run
+  added; a command the testbed spells out itself is cut to its program's
+  name; an `sshpass -p` password is replaced wherever a transcript repeats
+  one; and what the options name (a key's path, a bastion's `user@host`) is
+  replaced wherever the SSH client repeats it in its own messages.
+- **Fixed: `collect --retry-failed` lost a device `finalize` had renamed to a
+  quoted name** (`"2960":`): the rename was read with its quotes, and the
+  device was reported as no longer live in the testbed.
+- **Fixed: a line-password device declared as `protocol: ssh` was told to
+  check its username.** The check for "a password and no username" was
+  always false on a device pyATS loads (only the tests' fakes said true). It
+  now reads the connection's own credentials; the failure has its own cause,
+  `line-password`, and its fix line says to write `protocol: telnet` for the
+  device or give it a username.
+- **Fixed: "Logins stopped: logins stopped:".** The reason no longer carries
+  the label; `logins_stopped` in the manifest begins with the device's name.
 - The comments `init` writes into a testbed, and the help of `init
   --allow-legacy-ssh` / `--allow-telnet`, no longer describe the two ways in
   as off by default.
@@ -637,7 +664,9 @@ found is fixed, each with a test that fails without the fix.
 
 ## 0.2.1 (2026-11-16)
 
-- NX-OS statuses the first field run found wrong.
+- NX-OS statuses the first field run found wrong (13 November 2026: the
+  engine, as DiscoNet's collector, against 21 Nexus 9000 switches on NX-OS
+  9.3 and 10.x).
 
 ## 0.2.0 (2026-11-13)
 

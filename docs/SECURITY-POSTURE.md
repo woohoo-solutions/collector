@@ -22,7 +22,12 @@ device already has in place, and does not restrict it:
   exchange, `ssh-rsa`, CBC ciphers);
 - SSH to a device whose RSA host key is shorter than 1024 bits, which
   OpenSSH refuses and the Collector's own client accepts;
-- Telnet, where a device offers nothing else.
+- Telnet, wherever no SSH route got as far as asking for a credential and
+  TCP/23 answers. That is a device with no SSH, and also one whose SSH
+  neither client could negotiate with, one that closed the SSH connection
+  before the key exchange (every VTY line in use, an access list, a
+  connection limit), and any device when the collecting host has no `ssh`
+  program.
 
 The Collector introduced none of this. Whether a device should still accept
 Telnet or a 512-bit host key is a question about the network, and it is
@@ -46,11 +51,11 @@ changed is refused.
 | Runs as | The engineer who runs the command. No root, no service, no daemon, no scheduled job |
 | Device credentials | Named in the testbed as environment variables (`%ENV{...}`); typed at the terminal when not set, held in memory for that run; typed into the session by pyATS. The Collector's own code writes them to no snapshot, log, database, export or support bundle; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
 | SSH host keys | A new key is pinned on first use in `known_hosts` beside the testbed, and recorded as accepted on first use and confirmed by nobody. A changed key is refused. `--strict-host-keys` asks an engineer before pinning |
-| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` as each answer arrives, before it is written to disk, and by the same patterns in failure messages. Pattern-based: the limits are in `README.md`, "Redaction, and its limits", and under "Limits you should know" below. The Collector itself speaks no SNMP |
+| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` in everything the Collector keeps: raw output, parsed state, the manifest, the logs and failure messages are written redacted. One file is in clear while a device is being collected, the session transcript (`connect.log.tmp`, mode 600), which holds the configuration as the device showed it; it is redacted and deleted when the session ends. Pattern-based: the limits are in `README.md`, "Redaction, and its limits", and under "Limits you should know" below. The Collector itself speaks no SNMP |
 | Secrets it holds | None of its own. Optionally one Ed25519 key of yours, to sign exports |
 | Data that leaves the machine | To devices: the login and allowlisted `show` commands. To us: nothing. An export or a support bundle is a file, and leaves only when your engineer sends it |
 | What it stores | Redacted device output, parsed state, a database of every run; in files and directories only the owner can read |
-| Logs, telemetry, crash reports, update checks | No telemetry, no update check, nothing sent. One redacted login transcript per device and one run log, inside the snapshot; an internal error writes a redacted report to a local file |
+| Logs, telemetry, crash reports, update checks | No telemetry, no update check, nothing sent. One redacted session transcript per device and one run log, inside the snapshot; an internal error writes a redacted report to a local file |
 | Third-party code | 127 packages on Python 3.11, 129 on 3.12; most arrive with Cisco's pyATS. **Ten carry a copyleft or reciprocal licence, one of them GPL-3.0**; see "Dependencies" |
 | Known vulnerabilities in dependencies | **Six advisories in three packages are accepted**, because pyATS pins those packages below the fixed releases and the Collector does not load the affected code; see "Vulnerability audit" |
 
@@ -95,8 +100,11 @@ to a real device or through a real jump host rest on the code and on fakes.
 If your review needs more, run a collection against a lab device with the
 host's outbound traffic logged.
 
-This section and the one of the same name in `README.md` are the only places
-field status is stated.
+The repository's history records one field run of the engine before this
+command line existed (21 Nexus 9000 switches on NX-OS, 13 November 2026,
+release 0.2.1); `README.md`, "Field status", says what that does and does
+not cover. That section is the one place field status is kept; this one
+repeats it for the reviewer who has only this document.
 
 ## Network
 
@@ -149,14 +157,18 @@ devices are reached"):
 | SSH | the device's SSH port | the system's OpenSSH client |
 | SSH with legacy algorithms, where the device shares no algorithm with the client | the same | the same client, with the algorithms the device offered added to its defaults for this device |
 | the Collector's own SSH client, where OpenSSH refuses the device outright (an RSA host key under 1024 bits, a group-exchange modulus under 2048 bits) | the same | `disconet-ssh`, held to the same pinned host key. Not behind a jump host |
-| Telnet, only after every SSH route failed before a credential was sent, or where the testbed says `protocol: telnet` | the device's port 23 | the system's `telnet`; the login crosses the network in clear |
+| Telnet, only after every SSH route failed before a credential was sent and TCP/23 answers (TCP/22 refused or silent, SSH version 1 only, SSH neither client could negotiate, a connection closed before the key exchange, no `ssh` program on this host), or where the testbed says `protocol: telnet` | the device's port 23 | the system's `telnet`; the login crosses the network in clear |
 
 All four are used by default, as each device requires. `--no-legacy-ssh` and
 `--no-telnet` switch the second and the fourth off for a run (and the third
 for everything but a short host key), and `custom:` in the testbed does the
 same per device. Telnet is never tried after a password was asked for, a
-login was refused or a host key was refused, so a credential is not sent in
-clear to a device that had already been offered it over SSH.
+login was refused or a host key was refused, nor after a failure the
+Collector does not recognise, so a credential is not sent in clear to a
+device that had already been offered it over SSH. A reviewer should read the
+rule as it is: a device that offers SSH can still be logged into over Telnet
+when its SSH could not be used and its TCP/23 is open. `--no-telnet` rules
+that out.
 
 Before a login, a directly reached device is asked once over TCP on port 22
 and, where Telnet could be the way in, port 23: a connect, nothing sent,
@@ -327,8 +339,9 @@ umask:
 |---|---|---|
 | the snapshots directory, each snapshot and every directory below | 0700 | |
 | `<snapshot>/<device>/raw/*.txt`, `state/*.json` | 0600 | `show` output with secrets replaced; the same, parsed |
-| `<snapshot>/<device>/connect.log` | 0600 | the login dialog, redacted |
-| `<snapshot>/session.log` (`--session-log` only) | 0600 | every device's dialog joined, redacted |
+| `<snapshot>/<device>/connect.log` | 0600 | the session transcript, redacted: the login and every answer, as the terminal showed them |
+| `<snapshot>/<device>/connect.log.tmp`, only while that device is being collected | 0600 | the same transcript in clear, as the session library writes it; redacted into `connect.log` and deleted when the session ends |
+| `<snapshot>/session.log` (`--session-log` only) | 0600 | every device's session transcript joined, redacted |
 | `<snapshot>/manifest.json`, `collect.log`, `failures.txt` | 0600 | what was collected and how, every failure with its text redacted (see "Limits you should know") |
 | `disconet.db` in the snapshots directory, and SQLite's files beside it | 0600 | every run of every device |
 | `known_hosts` beside the testbed | 0600 | the pinned host keys, each with a comment saying when and how it was accepted |
@@ -336,7 +349,7 @@ umask:
 | `<testbed>.bak`, then `.bak.1`, `.bak.2` (`init --force`, `collect`, `finalize`) | 0600 | the testbed as it was before it was replaced or corrected; an existing backup is never overwritten |
 | `<testbed>.settings.yaml` (only if you ask `collect` to remember a choice) | 0600 | two lines: the feature groups and the number of workers |
 | `<id>.export.tar.gz` | 0600 | one snapshot packed to send; never a log, `known_hosts` or the database |
-| `<id>.support.tar.gz` (`support-bundle`) | 0600 | a run's log, manifest and failure messages; no device output and no testbed |
+| `<id>.support.tar.gz` (`support-bundle`) | 0600 | a run's log, manifest and failure messages, and the login part of each failed device's session transcript; no answer to a show command and no testbed |
 | `disconet-collector-error-<time>.log` in the working directory (only after an internal error) | 0600 | the redacted traceback of the defect |
 | `~/.config/disconet/export_ed25519.pem` (`export --sign` only) | 0600, directory 0700 | your export signing key |
 
@@ -362,17 +375,21 @@ temporary directory is removed at the start of the next `collect`.
   `README.md` lists the limits and gives two `grep` commands for reading a
   snapshot before it is sent anywhere. Treat a snapshot as you would a
   configuration backup.
-- **While a session runs, its transcript is in the clear.** unicon writes
-  the login dialog as it happens, to `connect.log.tmp`, a mode-600 file
-  inside the snapshot. A device does not echo a password typed at a password
-  prompt, but one sent when the device was not asking for it is echoed, and
-  is then in that file until the session ends and the file is redacted and
-  removed. A process killed outright (`kill -9`, power loss) leaves the clear
-  file behind; the next `collect` with the same `--base-dir` redacts and
-  removes what it finds.
+- **While a device is being collected, its session transcript is in the
+  clear.** The session library writes everything the session shows, as it
+  happens, to `connect.log.tmp`, a mode-600 file in the device's directory
+  of the snapshot: the login, and then every answer, the running
+  configuration with its secrets among them. (A password typed at a password
+  prompt is not echoed by the device; one sent when the device was not
+  asking for it is.) When the session ends the file is redacted into
+  `connect.log` and removed. A process killed outright (`kill -9`, power
+  loss) leaves the clear file behind; the next `collect` with the same
+  `--base-dir` redacts and removes what it finds before anything else. So
+  the statement "secrets are replaced before they are written" holds for
+  everything the Collector keeps and not for this one file while it exists.
 - **Over Telnet, the login crosses the network in clear.** That is the
-  protocol, on a device that offers nothing else; the manifest names each
-  device reached that way.
+  protocol. It is used where no SSH login could be started (the rule is
+  under "Network"), and the manifest names each device reached that way.
 - **A host key accepted on first use was confirmed by nobody.** It protects
   every later run against a changed key, not the first run against an
   impostor. Use `--strict-host-keys` where the first contact must be
@@ -382,7 +399,7 @@ temporary directory is removed at the start of the next `collect`.
   Use `%ENV{...}`.
 - **A password in an environment variable is visible to what you start from
   that shell**, the lookups named under "Network" among it.
-- **`-v` prints the login dialog to the terminal**, with the same redaction
+- **`-v` prints each session to the terminal**, with the same redaction
   as the transcript. Do not paste it into a ticket without reading it.
 - **What a failure says is redacted by the same patterns, and by no more.**
   A parser that cannot read a line quotes it, unicon quotes the buffer it
@@ -449,7 +466,7 @@ The Collector sends nothing to its vendor, in any mode.
 **What an export contains.** The manifest, the redacted raw text and parsed
 state the manifest names, the testbed with every credential replaced, and an
 export manifest with the SHA-256 of each member (`README.md`, "What the
-export holds"). Never a log, a login dialog, `known_hosts` or the database.
+export holds"). Never a log, a session transcript, `known_hosts` or the database.
 The manifest carries, besides the devices and what each answered: every
 failure's message, redacted; the paths of the testbed and of `known_hosts`
 on the collecting host; and the access record below. Of the SSH options a
@@ -479,14 +496,24 @@ descriptive: nothing in the Collector acts on it or grades it.
 **What a support bundle contains.** `version.txt` (the Collector's, Python's
 and pyATS's versions, the platform of the collecting host), the manifest as
 an export would carry it, `failures.txt`, `collect.log` (its last 20 MB), the
-login dialog of each device that failed, and, under `errors/`, up to five
-internal-error reports found in the working directory. Of a device that logged in and then failed a
-command, only the dialog up to the first show command is packed; where that
-point cannot be told, the dialog is left out and the command says so. It
-holds no `raw/` or `state/` file, no testbed and no `known_hosts`, and packs
-nothing through a link that leads out of the run's directory. Each file was
-redacted when the run wrote it and is redacted again as it is packed. The
-command prints every member.
+login part of the session transcript of each device that failed, and, under
+`errors/`, up to five internal-error reports found in the working directory.
+Of a device that was never logged in to, the login part is the whole
+transcript; of one that logged in and then failed a command, it is the
+transcript up to the first show command, and where that point cannot be told
+the transcript is left out and the command says so.
+
+It holds no answer to a show command (no `raw/` or `state/` file) and no
+testbed, and no `known_hosts`. It does hold text a device printed: the login
+part of each failed device's transcript, and failure messages that quote the
+device, both redacted. Of a testbed's own SSH options it holds none: the
+session library's line for the `ssh` it started is cut, when the run writes
+it and again when the bundle is packed, to the program, the address, the
+port, the host-key policy and the algorithm options the run itself added,
+and what those options named (a key's path, a bastion's address) is replaced
+wherever the SSH client repeats it. It packs nothing through a link that
+leads out of the run's directory. Each file was redacted when the run wrote
+it and is redacted again as it is packed. The command prints every member.
 
 ## Dependencies
 

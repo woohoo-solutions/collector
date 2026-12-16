@@ -20,7 +20,7 @@ You run the Collector, against your own network, from a machine of yours.
 It reaches each device with the access that device already has in place:
 SSH where the device offers it, the legacy SSH algorithms an old image is
 limited to, an RSA host key shorter than current clients accept, Telnet where
-that is all there is. The Collector did not introduce any of this and does
+no SSH login could be started. The Collector did not introduce any of this and does
 not restrict it. What it does is **record, per device, how the device was
 reached**, so that a separate assessment can advise on it.
 
@@ -32,7 +32,10 @@ checked:
 - it refuses a device whose SSH host key has changed since it was first seen;
 - it stops logging in with a credential that devices refuse, so a wrong
   password does not lock an account;
-- it replaces secrets before anything is written to disk;
+- everything it keeps (collected output, parsed state, the manifest, the
+  logs) has its secrets replaced before it is written; the one file that is
+  in clear while a device is being collected is named under
+  [Redaction](#redaction-and-its-limits);
 - it sends nothing anywhere except to your devices. An archive leaves the
   machine only when you send it.
 
@@ -84,7 +87,8 @@ disconet-collector export                         # one .export.tar.gz beside th
 disconet-collector verify snapshots/<id>.export.tar.gz
 ```
 
-Each command ends with a `Next:` line that names the command to run next.
+`init`, `collect` and `export` end with a `Next:` line that names the command
+to run next.
 
 ### 1. `init` writes the testbed
 
@@ -323,9 +327,20 @@ For each device the Collector tries, in this fixed order:
    name each device reached this way, with its key size where that was the
    reason.
 4. **Telnet**, last, and only after every SSH route failed before a
-   credential was sent: TCP/22 refused or silent, or an SSH-1-only server,
-   with TCP/23 answering. Never after a password prompt, a refused login or a
-   refused host key. Telnet sends the login in clear.
+   credential was sent, with TCP/23 answering. That covers more than a
+   device with no SSH at all:
+   - TCP/22 refused or silent;
+   - an SSH-1-only server;
+   - SSH that neither the system's client nor the Collector's own could
+     negotiate with the device;
+   - an SSH connection the device closed before the key exchange (every VTY
+     line in use, an access list, a connection limit);
+   - no `ssh` program on the collecting machine (not for a device behind a
+     jump host).
+
+   Never after a password prompt, a refused login or a refused host key, and
+   never after a failure the Collector does not recognise. Telnet sends the
+   login in clear.
 
 A device the testbed declares as `protocol: telnet` is logged into over
 Telnet directly.
@@ -431,7 +446,9 @@ built so that a wrong password meets at most two devices:
   devices and after a wait of about 10 s, then 30 s.
 - **A dead address fails in seconds.** Before a login, the device's port is
   asked once over TCP. If TCP/22 and TCP/23 refuse or have no route, the
-  device is reported as `no-answer` and no login is started.
+  device is reported as `no-answer` and no login is started. A port that
+  refused is a device that is there, so it is asked again, up to twice, at
+  the end of the run; "no route" is not asked again.
 - **Heavy commands have their own timeout.** The running configuration gets
   600 s; the full interface tables, the MAC table, link-state databases, the
   multicast routing table and BGP tables get 300 s. The longer of that and
@@ -458,13 +475,24 @@ by cause. This run had three devices; one used a second credential set whose
 password was wrong.
 
 ```console
+$ disconet-collector collect --yes --features none
+The Collector 0.5.0
+Devices:    3 in testbed.yaml (3 ios)
+Collecting: base state only, no optional group
+Commands:   ios 14 show command(s) per device, from the allowlist; nothing is configured
+Mode:       loose
+Access:     ssh, then ssh with legacy algorithms, then the Collector's own ssh client, then telnet (in clear); recorded per device
+Host keys:  a new key is accepted on first use and pinned; a changed key is refused
+Workers:    5 device(s) at a time
+
 Logging in to sw-access-1 alone first, to check the testbed's default credential before the other devices are touched ...
 Logging in to r-edge-1 alone first, to check credential set 2 (DISCONET_USERNAME_2) before the other devices are touched ...
+Logins stopped: r-edge-1, the one device logged in to before the others, refused the login of credential set 2 (DISCONET_USERNAME_2), and no other device was touched with it. No further login was attempted with it, so this run does not lock the account. Check the username and password, then run collect again
 [1/3] r-edge-1 FAILED — auth: the device refused the username or password, 11 s
 [2/3] sw-access-1 ok — 12 commands (2 not supported), 18 s
 [3/3] sw-access-2 ok — 12 commands (2 not supported), 18 s
 
-Run 20261216T101002Z: 2 of 3 device(s) collected, 1 failed.
+Run 20261216T132629Z: 2 of 3 device(s) collected, 1 failed.
   Device       OS   Reached  Status       Answered  Unsupported  No privilege  Failed
   r-edge-1     ios  -        FAILED auth  -         -            -             -
   sw-access-1  ios  command  ok           12        2            -             -
@@ -480,18 +508,20 @@ Normal on old software, not failures:
   not supported on 2 device(s): show ipv6 neighbors
   not supported on 2 device(s): show platform
 
-  Snapshot: snapshots/20261216T101002Z
-  Details:  snapshots/20261216T101002Z/failures.txt (every message in full)
-  Log:      snapshots/20261216T101002Z/collect.log
+  Snapshot: snapshots/20261216T132629Z
+  Details:  snapshots/20261216T132629Z/failures.txt (every message in full)
+  Log:      snapshots/20261216T132629Z/collect.log
   Redacted: 4 line(s) carrying credential material
+  Stopped:  r-edge-1, the one device logged in to before the others, refused the login of credential set 2 (DISCONET_USERNAME_2), and no other device was touched with it. No further login was attempted with it, so this run does not lock the account. Check the username and password, then run collect again
 
 The 1 device(s) above can be collected again on their own and merged into this result.
   To send what there is now instead: disconet-collector export
 Next: disconet-collector collect --testbed testbed.yaml --retry-failed
 ```
 
-(The sample output in this guide is from running the command line against
-the mock devices the test suite uses, which is why `Reached` reads `command`.
+(The sample output in this guide is copied whole from running the command
+line against the mock devices the test suite uses, which is why `Reached`
+reads `command`.
 Against a network it reads `ssh`, `ssh, legacy`, `ssh, own client`, `telnet`,
 with `via jump host` where one was on the way. The `init` sample ran against
 listeners on the local machine; its addresses are shown as documentation
@@ -511,6 +541,7 @@ devices as a list that pastes into `--devices`:
 | `auth` | the device refused the username or password |
 | `not-attempted` | no login was tried, to spare the account |
 | `no-credential` | the testbed gives no username for the device |
+| `line-password` | the device has a line password and no username, and it answered on SSH: write `protocol: telnet` for it |
 | `no-answer` | nothing answered on TCP/22 or TCP/23 |
 | `timeout` | the login did not finish in time |
 | `closed` | the device closed the connection before a prompt (often: every VTY line in use) |
@@ -529,18 +560,41 @@ devices as a list that pastes into `--devices`:
 | `session-lost`, `command-timeout`, `command-failed` | logged in, but not every command was collected |
 
 Every message in full is in `failures.txt` in the snapshot. The run's own
-log, login dialogs included, is `collect.log`; `-v` (`--verbose`) also
-prints it to the terminal.
+log is `collect.log`; it includes the end of the session transcript of each
+device that could not be logged in to. `-v` (`--verbose`) also prints it to
+the terminal.
 
 After the retry, the merged run is the one to export:
 
 ```console
 $ disconet-collector collect --retry-failed
-...
-Run 20261216T101053Z: 3 of 3 device(s) collected.
-...
-  Merged:   20261216T101002Z and this retry (20261216T101034Z) into 20261216T101053Z: 1 device(s) taken from the retry
-  Snapshot: snapshots/20261216T101053Z
+The Collector 0.5.0
+Retrying:   1 device(s) of run 20261216T132629Z that were not collected in full (1 ios)
+Collecting: base state only, no optional group (as in 20261216T132629Z)
+Commands:   ios 14 show command(s) per device, from the allowlist; nothing is configured
+Mode:       loose
+Access:     ssh, then ssh with legacy algorithms, then the Collector's own ssh client, then telnet (in clear); recorded per device
+Host keys:  a new key is accepted on first use and pinned; a changed key is refused
+Workers:    5 device(s) at a time
+
+Logging in to r-edge-1 alone first, to check credential set 2 (DISCONET_USERNAME_2) before the other devices are touched ...
+[1/1] r-edge-1 ok — 12 commands (2 not supported), 18 s
+
+Run 20261216T132718Z: 3 of 3 device(s) collected.
+  Device       OS   Reached  Status  Answered  Unsupported  No privilege  Failed
+  r-edge-1     ios  command  ok      12        2            -             -
+  sw-access-1  ios  command  ok      12        2            -             -
+  sw-access-2  ios  command  ok      12        2            -             -
+
+Normal on old software, not failures:
+  not supported on 3 device(s): show ipv6 neighbors
+  not supported on 3 device(s): show platform
+
+  Merged:   20261216T132629Z and this retry (20261216T132700Z) into 20261216T132718Z: 1 device(s) taken from the retry
+  Snapshot: snapshots/20261216T132718Z
+  Details:  snapshots/20261216T132718Z/failures.txt (every message in full)
+  Log:      snapshots/20261216T132718Z/collect.log
+  Redacted: 6 line(s) carrying credential material
 
 Next: disconet-collector export
 ```
@@ -576,15 +630,20 @@ Exactly what it contains:
 - `manifest.json`: the record of the run, as an export would carry it.
 - `failures.txt`: every failure message in full, by cause.
 - `collect.log`: the run's log (the last 20 MB of it).
-- `<device>/connect.log` for each device that failed: the login dialog. For a
-  device that logged in and then failed a command, only the part up to the
-  first show command; where that point cannot be told, the file is left out
-  and the command says so.
+- `<device>/connect.log` for each device that failed: the login part of its
+  session transcript, redacted. For a device that was never logged in to,
+  that is the whole transcript. For a device that logged in and then failed
+  a command, only the part up to the first show command; where that point
+  cannot be told, the file is left out and the command says so.
 - `errors/`: up to five internal-error reports
   (`disconet-collector-error-*.log`) from the current directory, if any.
 
-It contains no `raw/` or `state/` file (no device output, no configuration)
-and no testbed. Every file is redacted again as it is packed. Without
+It holds no answer to a show command (no `raw/` or `state/` file, so no
+configuration) and no testbed. It does hold the login part of each failed
+device's session transcript, and failure messages that quote the device,
+redacted. Of a testbed's own SSH options it holds none: a spawned `ssh`
+command line is cut to the program, the address, the port and the options the
+run itself added. Every file is redacted again as it is packed. Without
 `--snapshot` it packs the newest run under `snapshots/`, finished or not.
 Nothing is sent: you read the file and send it yourself.
 
@@ -632,13 +691,24 @@ Two things are sent only when you ask:
 | `--crawl` | Logs in to switches the collected devices name over CDP or LLDP, with the same login and the same allowlist, only inside the subnets given with `--crawl-scope`, within `--crawl-depth` hops and `--crawl-limit` devices. Without a scope the crawl enters nothing. |
 
 `--mode` (`loose` or `strict`) changes how the collected links are judged,
-not what is sent. `--session-log` additionally writes every login dialog,
-credentials replaced, to `session.log` in the snapshot.
+not what is sent. `--session-log` additionally writes every device's session
+transcript, redacted, into one `session.log` in the snapshot.
 
 ## Redaction, and its limits
 
-Secrets are replaced as each answer arrives, before anything is written to
-disk. A replaced value reads `<REDACTED BY DISCONET>`.
+Secrets are replaced in each answer as it arrives. What the Collector keeps
+is written redacted: the raw text (`raw/`), the parsed state (`state/`), the
+manifest, `collect.log`, `failures.txt` and the database. A replaced value
+reads `<REDACTED BY DISCONET>`.
+
+**One file is in clear while a device is being collected: the session
+transcript.** The session library writes everything the session shows, the
+login and every answer, the running configuration among them, to
+`connect.log.tmp` in the device's directory of the snapshot, mode 600 (your
+account only). When the session ends the Collector redacts it into
+`connect.log` and deletes the clear file. A run killed outright (`kill -9`,
+power loss) leaves the clear file behind; the next `collect` with the same
+`--base-dir` redacts and removes it before it does anything else.
 
 **Replaced:** what follows `password`, `secret`, `key`, `key-string`,
 `token`, an SNMP `community`, MD5 and SHA authentication keys, pre-shared
@@ -650,10 +720,8 @@ secrets are replaced as well.
 **Descriptions and banners** keep their words, except what follows
 `password`, `passwd`, `pwd`, `psk`, `secret` or `community`.
 
-**The login dialog** is written with mode 600 while the session runs,
-redacted into `connect.log` when the session ends, and the clear file is
-deleted. **Failure messages** are redacted by the same rules before they
-reach the manifest, `collect.log` or the terminal.
+**Failure messages** are redacted by the same rules before they reach the
+manifest, `collect.log` or the terminal.
 
 **Limits.**
 
@@ -689,7 +757,7 @@ One `.export.tar.gz` holds only the collection:
   Ed25519 signature over it (`export --sign`, checked with
   `verify --public-key`).
 
-Logs, login dialogs, `known_hosts` and the database are never included. The
+Logs, session transcripts, `known_hosts` and the database are never included. The
 full configurations are in it, minus their secrets: treat the file as you
 would a configuration backup.
 
@@ -732,8 +800,16 @@ server that offers only what old IOS offers. It has not been verified against
 real equipment. The owner's lab run on Cisco 1841 routers and Catalyst
 2950/2960 switches is pending; its checklist is
 [docs/pilot-hardening/LAB-RUN-0.5.md](docs/pilot-hardening/LAB-RUN-0.5.md).
-This section is the one place the documents state field status, and it will
-be updated with the result of that run.
+
+One earlier fact, from the repository's history: the engine, as DiscoNet's
+collector and before this command line existed, was run on 13 November 2026
+against 21 Nexus 9000 switches on NX-OS 9.3 and 10.x, and release 0.2.1
+corrected what that run found. Nothing that 0.5.0 adds (the access order,
+Telnet, the Collector's own SSH client, first-use host keys, retries, `init`,
+`finalize`, the summary) was part of it, and no IOS device was.
+
+This section is the one place field status is stated; the other documents
+point here. It will be updated with the result of the lab run.
 
 ## For programs that use the engine
 

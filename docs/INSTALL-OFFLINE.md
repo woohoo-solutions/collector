@@ -210,10 +210,10 @@ directory the command is run from unless you name others (`--testbed`,
 | backups of the testbed | `testbed.yaml.bak`, then `.bak.1`, `.bak.2` | the testbed as it was before `collect`, `finalize` or `init --force` changed it |
 | a remembered answer to `collect`'s start question | `testbed.settings.yaml` beside the testbed, only if you asked for it | the feature groups and the number of workers |
 | pinned SSH host keys | `known_hosts` beside the testbed | each device's host key, with a comment saying when and how it was accepted |
-| snapshots | `snapshots/<id>/` (or under `--base-dir`) | raw `show` output with secrets replaced, parsed state, the redacted login transcript, the run's log, its manifest and `failures.txt` |
+| snapshots | `snapshots/<id>/` (or under `--base-dir`) | raw `show` output with secrets replaced, parsed state, the redacted session transcript, the run's log, its manifest and `failures.txt` |
 | the estate database | `disconet.db` in the snapshots directory | every run of every device, configuration text included |
 | exports | `<id>.export.tar.gz` beside the snapshot, or where `--output` says | one snapshot packed to send |
-| support bundles | `<id>.support.tar.gz` beside the snapshot, or where `--output` says | a run's log, manifest and failure messages; no device output |
+| support bundles | `<id>.support.tar.gz` beside the snapshot, or where `--output` says | a run's log, manifest and failure messages, and the login part of each failed device's session transcript; no answer to a show command and no testbed |
 | the report of an internal error | `disconet-collector-error-<time>.log` in the working directory | a redacted traceback |
 | export signing key, only if you use `export --sign` | `~/.config/disconet/export_ed25519.pem` (or the file `--key` names), mode 600 | the private key your exports are signed with |
 

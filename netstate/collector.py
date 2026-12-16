@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -2007,7 +2008,7 @@ def redact_message(text: str, secrets: Iterable[str] = ()) -> str:
     Read again, its own result stays as it is; in a contrived nesting of
     quotes a second reading can cut more, and never less.
     """
-    text = _without_known_secrets(text or "", secrets)
+    text = without_testbed_options(_without_known_secrets(text or "", secrets))
     parts = _SetAside(text)
     text = _MESSAGE_DIAGNOSTICS.sub(lambda found: parts.aside(found.group(0)), text)
     text = _MESSAGE_ENCODED.sub(
@@ -4657,6 +4658,14 @@ def ssh_failure_kind(dialog: str, hops: int = 0) -> str | None:
     return None
 
 
+LINE_PASSWORD_OVER_SSH = (
+    "this device's credential has a line password and no username, and the device answered "
+    "on SSH: SSH needs a username, so the ssh client logged in under this machine's own user "
+    "name. A login that asks for a line password only is a telnet login: write `protocol: "
+    "telnet` in this device's block, or give its credential a username"
+)
+
+
 def line_password_only(device) -> bool:
     """Does the testbed give this device a password and no username at all?
 
@@ -4675,6 +4684,11 @@ def line_password_only(device) -> bool:
         return False
     connection = _cli_connection(device)
     own = connection.get("credentials") if hasattr(connection, "get") else None
+    # What the connection itself declares. On a pyATS device `credentials`
+    # is a chain that also reads the device's and the testbed's, and is
+    # never empty; its own map is `local_creds`. (Not `.maps`, which raises
+    # on that class.)
+    own = getattr(own, "local_creds", own)
     if own:
         return False
     return bool(_plaintext(entry.get("password")))
@@ -5047,6 +5061,7 @@ CAUSE_OS_MISMATCH = "os-mismatch"            # the login proved another OS than 
 CAUSE_ENABLE = "enable"                      # logged in; privileged mode or setup refused
 CAUSE_JUMP_HOST = "jump-host"                # the login ended at a jump host, or behind it in silence
 CAUSE_NO_CREDENTIAL = "no-credential"        # the testbed resolves no username
+CAUSE_LINE_PASSWORD = "line-password"        # a password and no username, and SSH answered
 CAUSE_NO_CLIENT = "no-client"                # no ssh or telnet program on this machine
 CAUSE_TESTBED = "testbed"                    # the device's block cannot be collected (os)
 CAUSE_INTERNAL = "internal"                  # a defect of the collection itself
@@ -6671,12 +6686,8 @@ def _run_device(
             # SSH always carries a username: given none, the ssh client logged
             # in as whoever runs the Collector. Said, because nothing in the
             # failure above names the credential as its cause.
-            legacy_notes.append(
-                "the testbed's default credential has a password and no username, so the ssh "
-                "client logged in under this machine's own user name; a device that asks for a "
-                "line password only is a telnet login (`protocol: telnet`, or telnet after SSH "
-                "that does not answer)"
-            )
+            legacy_notes.append(LINE_PASSWORD_OVER_SSH)
+            cause = CAUSE_LINE_PASSWORD
         for note in legacy_notes:
             outcome.error = f"{outcome.error}; {note}"
         outcome.transient = transient_connect_failure(
@@ -7199,7 +7210,41 @@ def testbed_secrets(testbed) -> set[str]:
             texts.append(response if isinstance(response, str) else "")
         # Two characters would match half the transcript.
         found.update(text for text in texts if len(text) >= 4)
+        # What the device's own ssh options name: the ssh client repeats it
+        # when it fails ("Identity file ... not accessible", "Could not
+        # resolve hostname ..."), and a transcript is packed by support-bundle.
+        connection = _cli_connection(device)
+        if hasattr(connection, "get"):
+            found.update(testbed_option_words(str(connection.get("ssh_options") or "")))
     return found
+
+
+def testbed_option_words(options: str) -> set[str]:
+    """The words of a testbed's own `ssh_options` worth taking out of a transcript.
+
+    A key's path, a bastion's `user@host` and its host, the password of an
+    sshpass command line: what an option names, not the option. The
+    host-key policy and the algorithm options a run adds itself are not the
+    testbed's and are left out, as are option names, flags, `%h`-style
+    tokens, program names and anything under six characters (four for the
+    sshpass password), which would match half a transcript.
+    """
+    text = _POLICY_SSH_OPTION.sub(" ", RUN_ADDED_SSH_OPTION.sub(" ", options or ""))
+    words: set[str] = set()
+    for found in _SSHPASS_PASSWORD.finditer(text):
+        password = found["value"].strip("'\"")
+        if len(password) >= 4:
+            words.add(password)
+    for piece in re.split(r"[\s'\"]+", text):
+        name, equals, value = piece.partition("=")
+        if equals and name.isalpha():
+            piece = value
+        if len(piece) < 6 or piece.startswith("-") or "%" in piece or piece.isalpha():
+            continue
+        words.add(piece)
+        if "@" in piece and len(piece.rsplit("@", 1)[1]) >= 6:
+            words.add(piece.rsplit("@", 1)[1])
+    return words
 
 
 # unicon's transcript of one device's session: the login dialog and every
@@ -7234,6 +7279,114 @@ def _secret_spellings(secrets: Iterable[str]) -> list[str]:
     return sorted(found, key=len, reverse=True)
 
 
+# An ssh option a run adds by itself where the client and a device share no
+# algorithm: one `-o <family>=+<algorithms>` per family (LEGACY_SSH_FAMILIES;
+# the two Pubkey spellings are in the legacy line `init` can write). It names
+# algorithms and nothing else, which is why it is the one part of a device's
+# `ssh_options` that may leave the machine, in a manifest or in a transcript:
+# the rest of that line is the testbed's own text.
+RUN_ADDED_SSH_OPTION = re.compile(
+    r"(?<!\S)-o\s*(?:KexAlgorithms|HostKeyAlgorithms|PubkeyAcceptedAlgorithms|PubkeyAcceptedKeyTypes|Ciphers|MACs)"
+    r"=\+[A-Za-z0-9@._,-]+(?!\S)"
+)
+# The host-key policy the run itself puts in front of every ssh it spawns
+# (hostkeys.policy_options).
+_POLICY_SSH_OPTION = re.compile(
+    r"-o\s*(?:StrictHostKeyChecking|UserKnownHostsFile|GlobalKnownHostsFile)=\S+"
+)
+# unicon's line for the program it starts: `+++ connection to spawn: ssh -l
+# netops 192.0.2.10 -p 22 <the device's whole ssh_options>, id: 1 +++`. It is
+# in every transcript and, through unicon's logger, in collect.log.
+_SPAWN_LINE = re.compile(r"(?P<head>connection to spawn: )(?P<command>[^\n]*?)(?P<tail>(?:, id: \d+)? \+\+\+)")
+SPAWN_OPTIONS_NOTE = " [options of the testbed's own are not shown]"
+SPAWN_COMMAND_NOTE = "[the testbed's own command; its arguments are not shown]"
+# A password on an sshpass command line, wherever a transcript repeats one
+# (a hop typed on a jump host is echoed by its shell).
+_SSHPASS_PASSWORD = re.compile(
+    rf"(?P<head>\bsshpass\b[^\n]*?\s-p\s*)(?!{re.escape(REDACTION_MARKER)})(?P<value>'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+)"
+)
+
+
+def spawn_command_to_show(command: str) -> tuple[str, bool]:
+    """A spawned command line with the testbed's own text taken out, and whether anything was.
+
+    Of an `ssh` or `telnet` line: the program, the login name, the address
+    and the port, the host-key policy the run put in front, and the options
+    the run added for the device (RUN_ADDED_SSH_OPTION). Every other option
+    is the testbed's `ssh_options`: a ProxyCommand with a bastion's address
+    and login, a key's path, a password on an sshpass command line. Of a
+    command the testbed spells out itself (`command:`), the program's name
+    only. The Collector's own ssh client is a line the run built, and stays.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    if not words:
+        return command, False
+    program = os.path.basename(words[0])
+    if program not in ("ssh", TELNET):
+        if legacyssh.RELAY_ENTRY in command:
+            return command, False
+        if len(words) == 1 or command.endswith(SPAWN_COMMAND_NOTE):
+            return command, False
+        return f"{program} {SPAWN_COMMAND_NOTE}", True
+    kept = [program]
+    positional = 0
+    dropped = False
+    index = 1
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if word in ("-l", "-p") and index < len(words):
+            kept += [word, words[index]]
+            index += 1
+        elif word == "-o" and index < len(words):
+            option = f"-o {words[index]}"
+            index += 1
+            if RUN_ADDED_SSH_OPTION.fullmatch(option) or _POLICY_SSH_OPTION.fullmatch(option):
+                kept.append(option if " " not in words[index - 1] else f"-o {shlex.quote(words[index - 1])}")
+            else:
+                dropped = True
+        elif word.startswith("-o") and len(word) > 2:
+            if RUN_ADDED_SSH_OPTION.fullmatch(word) or _POLICY_SSH_OPTION.fullmatch(word):
+                kept.append(word)
+            else:
+                dropped = True
+        elif word.startswith("-"):
+            dropped = True
+            if word in SSH_VALUE_OPTIONS and index < len(words):
+                index += 1
+        elif positional < (2 if program == TELNET else 1):
+            # The address (and telnet's port). Never more: what follows an
+            # ssh address is a command for the far end.
+            kept.append(word)
+            positional += 1
+        else:
+            dropped = True
+    return " ".join(kept), dropped
+
+
+def without_testbed_options(text: str) -> str:
+    """``text`` with each spawned command line cut to what the run itself decided, and no sshpass password.
+
+    Applied to a transcript when it is written (:func:`redact_transcript`),
+    to every record of collect.log (:func:`redact_message`), and again by
+    `support-bundle` as it packs a run an earlier release wrote. Read again,
+    its own result stays as it is.
+    """
+    if "connection to spawn: " in text:
+        def shown(found: re.Match[str]) -> str:
+            command, cut = spawn_command_to_show(found["command"])
+            note = SPAWN_OPTIONS_NOTE if cut and SPAWN_COMMAND_NOTE not in command else ""
+            return f"{found['head']}{command}{found['tail']}{note}"
+
+        text = _SPAWN_LINE.sub(shown, text)
+    if "sshpass" in text:
+        text = _SSHPASS_PASSWORD.sub(lambda found: f"{found['head']}{REDACTION_MARKER}", text)
+    return text
+
+
 def redact_transcript(text: str, secrets: Iterable[str] = ()) -> str:
     """A session transcript with the testbed's credentials and every secret-bearing line taken out.
 
@@ -7244,6 +7397,9 @@ def redact_transcript(text: str, secrets: Iterable[str] = ()) -> str:
     escape sequence splits on the terminal is found once it is gone.
     """
     text = "\n".join(line for line in text.split("\n") if UNICON_DEBUG_STAMP not in line)
+    # Before anything else reads the line: the testbed's own ssh options are
+    # on unicon's spawn line, and no rule below knows a ProxyCommand.
+    text = without_testbed_options(text)
     spellings = _secret_spellings(secrets)
     for secret in spellings:
         text = text.replace(secret, REDACTION_MARKER)
@@ -7873,7 +8029,7 @@ def run_collect(
 
         def announce(line: str) -> None:
             logins_stopped.append(line)
-            log.error("%s", line)
+            log.error("logins stopped: %s", line)
             tell("logins-stopped", line=line)
 
         governor = (

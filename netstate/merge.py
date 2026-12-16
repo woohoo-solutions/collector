@@ -244,7 +244,9 @@ def _read_by(run: Run, name: str) -> tuple[str, str]:
 
 # The comment `finalize` leaves under a block it renamed, the one record of
 # what the block was called before.
-_BLOCK_LINE = re.compile(r"^  (?P<name>[^\s#:][^\s:]*):(?:\s|$)")
+# The name may stand in quotes, as `finalize` writes one YAML would read as a
+# number (`"2960":`); the name is what is between them.
+_BLOCK_LINE = re.compile(r"""^  (?P<quote>["']?)(?P<name>[^\s#:"'][^\s:"']*)(?P=quote):(?:\s|$)""")
 _WAS_LINE = re.compile(r"^\s+#\s*was (?P<old>\S+) before the device gave its own hostname\s*$")
 
 

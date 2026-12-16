@@ -44,6 +44,7 @@ CLOSED = "closed"
 ENABLE = "enable"
 JUMP_HOST = "jump-host"
 NO_CREDENTIAL = "no-credential"
+LINE_PASSWORD = "line-password"
 NO_CLIENT = "no-client"
 TESTBED = "testbed"
 INTERRUPTED = "interrupted"
@@ -125,6 +126,11 @@ REASONS: dict[str, tuple[str, str]] = {
         "Set the DISCONET_USERNAME variable the device's block refers to (the message in "
         "failures.txt names it), then retry.",
     ),
+    LINE_PASSWORD: (
+        "the device has a line password and no username, and it answered on SSH",
+        "SSH needs a username. Write `protocol: telnet` in the block of each of these devices "
+        "(a line password is a telnet login), or give its credential a username. Then retry.",
+    ),
     NO_CLIENT: (
         "no ssh or telnet program on this machine",
         "Install the client the message in failures.txt names on this machine, then retry.",
@@ -163,7 +169,7 @@ REASONS: dict[str, tuple[str, str]] = {
 
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
-    AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
+    AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, LINE_PASSWORD, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
     HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
     SESSION_LOST, COMMAND_TIMEOUT, COMMAND_FAILED,
 )

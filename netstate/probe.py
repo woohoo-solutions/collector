@@ -73,7 +73,7 @@ class ProbeError(RuntimeError):
 
 
 def probe_outcome(
-    address: str, port: int = SSH_PORT, timeout: float = DEFAULT_SWEEP_TIMEOUT
+    address: str, port: int = SSH_PORT, timeout: float = DEFAULT_SWEEP_TIMEOUT, banner: bool = True,
 ) -> tuple[str, str]:
     """One TCP connect, with the reason kept: (state, banner).
 
@@ -85,16 +85,21 @@ def probe_outcome(
     other failure of the connect is ERROR, with the system's words in the
     banner's place, so that it is never reported as a missing route; running
     out of file descriptors raises :class:`ProbeError`, since it is true of
-    every address after it.
+    every address after it. With ``banner`` False nothing is read either: the
+    connection is closed as soon as it is made.
     """
     try:
         with socket.create_connection((address, port), timeout=timeout) as connection:
+            if not banner:
+                # Connected and closed at once: on a device with five VTY
+                # lines, a probe that waits for a banner holds one of them.
+                return OPEN, ""
             connection.settimeout(timeout)
             try:
-                banner = connection.recv(128).decode("utf-8", "replace").strip()
+                said = connection.recv(128).decode("utf-8", "replace").strip()
             except (TimeoutError, OSError):
-                banner = ""
-            return OPEN, banner.splitlines()[0] if banner else ""
+                said = ""
+            return OPEN, said.splitlines()[0] if said else ""
     except ConnectionRefusedError:
         return REFUSED, ""
     except TimeoutError:

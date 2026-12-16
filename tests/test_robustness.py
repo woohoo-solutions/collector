@@ -107,16 +107,17 @@ class FakeSpawn:
         self.sent: list[str] = []
         self.buffer = "the tail of an answer that timed out"
         self.prompt_returns = True
+        self.answer_to_an_empty_line = "\r\npe-1#"
 
     def send(self, data):
         self.sent.append(data)
+        if data == "\r" and self.prompt_returns:
+            # The echo of an empty line, and the prompt.
+            self.buffer += self.answer_to_an_empty_line
 
     def read_update_buffer(self):
         return True
 
-    def expect(self, patterns, timeout=None):
-        if not self.prompt_returns:
-            raise TimeoutError("timeout occurred: no prompt")
 
 
 class FragileDevice(SteppingDevice):
@@ -566,13 +567,39 @@ class ATransientFailureIsTriedAgainAndARefusalIsNot(RobustRunTestCase):
         self.run_collect(workers=1)
         self.assertEqual(slow.logins, 1)
 
-    def test_two_devices_that_take_the_password_and_never_answer_stop_the_logins(self):
-        # A server that is slow, down or has locked the account.
-        for number in range(1, 7):
-            self.add(f"R{number}", PASSWORD_ASKED, errors=[CONNECT_TIMED_OUT] * 5)
-        manifest = self.run_collect(workers=5)
-        self.assertEqual(self.touched(), ["R1"])
-        self.assertIn("no answer after the password was sent", manifest["logins_stopped"][0])
+    def test_devices_that_take_the_password_and_never_answer_stop_nothing(self):
+        # A slow device or an AAA server that cannot be reached is not a
+        # wrong password: no verdict, for the canary or for the count.
+        for number in range(1, 6):
+            self.add(f"R{number}", "Username: \n" + PASSWORD_ASKED, errors=[CONNECT_TIMED_OUT] * 5)
+        self.answering("R6")
+        manifest = self.run_collect(workers=2)
+        self.assertNotIn("logins_stopped", manifest)
+        self.assertEqual(self.touched(), ["R1", "R2", "R3", "R4", "R5", "R6"])
+        self.assertTrue(manifest["devices"]["R6"]["connected"])
+        # And none of them is tried again: a password was asked for.
+        self.assertTrue(all(self.devices[f"R{n}"].logins == 1 for n in range(1, 6)))
+
+    def test_a_password_answered_by_a_closed_connection_is_a_refusal(self):
+        closings = (
+            f"Connection closed by {ADDRESS} port 22\n",
+            f"Received disconnect from {ADDRESS} port 22:2: Too many authentication failures\n",
+            "Connection closed by foreign host.\n",
+            f"Connection to {ADDRESS} closed by remote host.\n",
+        )
+        for closing in closings:
+            with self.subTest(closing=closing):
+                self.devices.clear()
+                for number in range(1, 5):
+                    self.add(f"R{number}", PASSWORD_ASKED + closing, errors=[CONNECT_FAILED] * 5)
+                manifest = self.run_collect(workers=2)
+                self.assertEqual(self.touched(), ["R1"])
+                self.assertIn("closed after the password was sent", manifest["logins_stopped"][0])
+        self.assertTrue(collector.closed_after_password(PASSWORD_ASKED + closings[0]))
+        # Closed before any password prompt is the transient kind, not this one.
+        self.assertFalse(collector.closed_after_password(closings[0] + PASSWORD_ASKED))
+        self.assertFalse(collector.closed_after_password("Username: \n" + closings[0]))
+        self.assertFalse(collector.closed_after_password(PASSWORD_ASKED))
 
     def test_a_banner_that_quotes_a_refusal_is_not_one(self):
         banner = "Unauthorised access: authentication failed attempts are logged. Login incorrect is reported.\n"
@@ -744,8 +771,12 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         # A direct login waits at no jump host's gate.
         self.assertEqual(direct, [])
 
-    def test_however_slowly_devices_refuse_no_more_than_the_limit_are_in_flight(self):
-        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+    def governor(self, **overrides):
+        overrides.setdefault("login_interval", 0)
+        return LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, **overrides))
+
+    def test_however_slowly_devices_refuse_no_more_than_the_limit_are_at_the_prompt(self):
+        governor = self.governor()
         governor.accepted("account")
         release = threading.Event()
         sent: list[str] = []
@@ -754,6 +785,7 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         def login(name):
             try:
                 with governor.gate("account", (), name) as gate:
+                    gate.watch(lambda: True)  # it has reached the password prompt
                     with lock:
                         sent.append(name)
                     release.wait(5)  # a device that takes its time to refuse
@@ -765,9 +797,9 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         for worker in workers:
             worker.start()
         time.sleep(0.3)
-        # The hold of a jump host's gate has nothing to do with it: time passing lets nobody else in.
+        # Time passing lets nobody else in while those two await their verdict.
         self.time.now += 3600
-        time.sleep(0.2)
+        time.sleep(0.8)
         self.assertEqual(len(sent), 2, sent)
         release.set()
         for worker in workers:
@@ -775,8 +807,25 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         self.assertEqual(len(sent), 2, sent)
         self.assertIsNotNone(governor.stopped("account"))
 
+    def test_an_address_that_says_nothing_holds_a_place_for_the_hold_only(self):
+        governor = self.governor()
+        silent = [governor.gate("account", (), f"dead{n}") for n in range(2)]
+        for gate in silent:
+            gate.__enter__()
+            gate.watch(lambda: False)  # no credential prompt, ever
+        entered = threading.Event()
+        third = governor.gate("account", (), "R3")
+        worker = threading.Thread(target=lambda: (third.__enter__(), entered.set()), daemon=True)
+        worker.start()
+        self.assertFalse(entered.wait(0.7), "a third login started beside two that may yet be refused")
+        self.time.now += 21  # past the hold: the pool is not stalled for the connect timeout
+        self.assertTrue(entered.wait(5))
+        worker.join(5)
+        for gate in (*silent, third):
+            gate.__exit__(None, None, None)
+
     def test_after_one_refusal_logins_with_that_credential_go_one_at_a_time(self):
-        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+        governor = self.governor()
         with governor.gate("account", (), "R1") as gate:
             gate.verdict(True)
         inside = threading.Event()
@@ -795,25 +844,73 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         second = threading.Thread(
             target=lambda: (governor.gate("account", (), "R3").__enter__(), second_in.set()), daemon=True)
         second.start()
-        self.assertFalse(second_in.wait(0.3))
+        self.assertFalse(second_in.wait(0.7))
         release.set()
         self.assertTrue(second_in.wait(5))
         first.join(5)
         second.join(5)
 
-    def test_a_refusal_at_the_jump_host_is_the_jump_hosts_account(self):
-        governor = LoginGovernor(Resilience.collector(clock=self.time.clock, sleep=self.time.sleep, login_interval=0))
+    def test_a_refusal_at_a_jump_host_is_that_hops_account(self):
+        governor = self.governor()
         for name, credential in (("A1", "set-a"), ("B1", "set-b")):
-            with governor.gate(credential, ("bastion",), name) as gate:
-                gate.verdict(True, " on the way, at a jump host", True)
-        # Two refusals of the jump host's login, whichever device's set was on its way.
-        self.assertIsNotNone(governor.blocked("set-c", ("bastion",)))
-        self.assertIn("the jump host", governor.blocked("set-c", ("bastion",)))
+            with governor.gate(credential, ("bastion", "inner"), name) as gate:
+                gate.verdict(True, " on the way, at the jump host bastion", "bastion")
+        # Two refusals of that hop's login, whichever device's set was on its way,
+        # and whichever chain of hops it is part of.
+        self.assertIn("the jump host bastion", governor.blocked("set-c", ("bastion",)))
+        self.assertIsNotNone(governor.blocked("set-c", ("bastion", "other")))
+        self.assertIsNone(governor.blocked("set-c", ("inner",)))
         # A device reached directly with the same credential is not held to it.
         self.assertIsNone(governor.blocked("set-a", ()))
         with self.assertRaises(LoginsStopped):
             with governor.gate("set-c", ("bastion",), "C1"):
                 self.fail("a login started through a jump host that refuses the account")
+
+    def test_a_device_logged_in_to_alone_stops_a_jump_host_at_its_first_refusal(self):
+        said = []
+        governor = LoginGovernor(Resilience.collector(login_interval=0), announce=said.append)
+        with governor.gate("set-a", ("bastion",), "A1", alone=True) as gate:
+            gate.verdict(True, " on the way, at the jump host bastion", "bastion")
+        self.assertIsNotNone(governor.blocked("set-b", ("bastion",)))
+        self.assertEqual(len(said), 1)
+        self.assertIn("A1", said[0])
+
+    def test_one_username_tried_with_three_passwords_is_one_account(self):
+        said = []
+        governor = LoginGovernor(Resilience.collector(login_interval=0), announce=said.append)
+        with governor.gate("netops+pw1", (), "A1", account="user:netops") as gate:
+            gate.verdict(True)
+        self.assertIsNone(governor.blocked("netops+pw2", (), "user:netops"))
+        with governor.gate("netops+pw2", (), "B1", account="user:netops") as gate:
+            gate.verdict(True)
+        # Two refusals of the username, one per password set: the third set is not tried.
+        self.assertIsNotNone(governor.blocked("netops+pw3", (), "user:netops"))
+        self.assertIsNone(governor.blocked("other+pw", (), "user:other"))
+        self.assertEqual(len(said), 1)
+
+    def test_an_interrupt_stops_every_login_that_has_not_started(self):
+        governor = self.governor()
+        held = governor.gate("account", ("bastion",), "R1")
+        held.__enter__()
+        outcome = []
+
+        def waiting():
+            try:
+                with governor.gate("account", ("bastion",), "R2"):
+                    outcome.append("started")
+            except LoginsStopped as stopped:
+                outcome.append(type(stopped).__name__)
+
+        worker = threading.Thread(target=waiting, daemon=True)
+        worker.start()
+        time.sleep(0.2)
+        governor.interrupt()
+        worker.join(5)
+        self.assertEqual(outcome, ["LoginsInterrupted"])
+        held.__exit__(None, None, None)
+        with self.assertRaises(LoginsStopped):
+            with governor.session(("bastion",)):
+                self.fail("a session started after the interrupt")
 
     def test_sessions_through_one_jump_host_are_capped(self):
         governor = LoginGovernor(Resilience.collector(jump_host_sessions=2))
@@ -882,8 +979,8 @@ class ADeadAddressFailsInSeconds(RobustRunTestCase):
     def test_nothing_listening_is_its_own_failure_and_no_login_is_spawned(self):
         self.answering("R1")
         dead = self.add("R2")
-        self.probe.side_effect = lambda address, port, timeout: (
-            (probe.TIMED_OUT, "") if address == dead.connections["cli"]["ip"] else (probe.OPEN, "")
+        self.probe.side_effect = lambda address, port, timeout, **_kw: (
+            (probe.UNREACHABLE, "") if address == dead.connections["cli"]["ip"] else (probe.OPEN, "")
         )
         manifest = self.run_collect(workers=1)
 
@@ -891,11 +988,54 @@ class ADeadAddressFailsInSeconds(RobustRunTestCase):
         self.assertEqual(dead.logins, 0)
         self.assertEqual(entry["failure_kind"], FAILURE_NO_ANSWER)
         self.assertIn("no answer on TCP/22 or TCP/23", entry["error"])
-        self.assertIn("22 timed out, 23 timed out", entry["error"])
-        # Seconds each, never the connect timeout, and never asked twice.
-        asked = [call.args for call in self.probe.call_args_list if call.args[0] == dead.connections["cli"]["ip"]]
-        self.assertEqual([(port, timeout) for _address, port, timeout in asked], [(22, 2.5), (23, 2.5)])
+        self.assertIn("22 unreachable, 23 unreachable", entry["error"])
+        # Seconds each, never the connect timeout, never asked twice, and
+        # connect-only: no banner is waited for on a VTY line.
+        asked = [call for call in self.probe.call_args_list if call.args[0] == dead.connections["cli"]["ip"]]
+        self.assertEqual([call.args[1:] for call in asked], [(22, 2.5), (23, 2.5)])
+        self.assertTrue(all(call.kwargs == {"banner": False} for call in asked))
         self.assertNotIn("connect_attempts", entry)
+
+    def test_a_probe_that_timed_out_is_unknown_and_the_login_is_made(self):
+        # An ssh client configured outside the testbed (ProxyJump in
+        # ~/.ssh/config) reaches what this machine's own connect cannot.
+        device = self.answering("R1")
+        self.probe.side_effect = None
+        self.probe.return_value = (probe.TIMED_OUT, "")
+        manifest = self.run_collect(workers=1)
+        self.assertEqual(device.logins, 1)
+        self.assertTrue(manifest["devices"]["R1"]["connected"])
+
+    def test_a_proxy_in_the_ssh_options_means_no_probe_at_all(self):
+        self.probe.side_effect = AssertionError("probed past a proxy option")
+        for options in ("-J bastion", "-o ProxyJump=bastion", "-o ProxyCommand='ssh -W %h:%p b'", "-F cfg"):
+            device = FragileDevice(connections={"cli": {"protocol": "ssh", "ip": ADDRESS, "ssh_options": options}})
+            self.assertIsNone(collector.no_listener(device, True, 2.5), options)
+
+    def test_a_port_that_answered_in_this_run_is_not_asked_again(self):
+        device = FragileDevice(connections={"cli": {"protocol": "ssh", "ip": ADDRESS}})
+        self.probe.side_effect = AssertionError("probed a port that had answered")
+        self.assertIsNone(collector.no_listener(device, True, 2.5, known=True))
+
+    def test_the_probe_reads_no_banner(self):
+        import socket
+
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        started = time.monotonic()
+        state, said = probe.probe_outcome("127.0.0.1", listener.getsockname()[1], 2.5, banner=False)
+        self.assertEqual((state, said), (probe.OPEN, ""))
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_no_route_is_final_and_a_refusal_is_asked_again(self):
+        device = FragileDevice(connections={"cli": {"protocol": "ssh", "ip": ADDRESS}})
+        self.probe.side_effect = None
+        self.probe.return_value = (probe.UNREACHABLE, "")
+        self.assertEqual(collector.no_listener(device, False, 2.5)[1], False)
+        self.probe.return_value = (probe.REFUSED, "")
+        self.assertEqual(collector.no_listener(device, False, 2.5)[1], True)
 
     def test_a_real_closed_port_is_known_in_well_under_the_connect_timeout(self):
         self.probe.side_effect = probe.probe_outcome
@@ -910,7 +1050,7 @@ class ADeadAddressFailsInSeconds(RobustRunTestCase):
         self.answering("R1")
         busy = self.add("R2", "R2#\n")
         answers = iter([(probe.REFUSED, ""), (probe.REFUSED, ""), (probe.OPEN, "")])
-        self.probe.side_effect = lambda address, port, timeout: (
+        self.probe.side_effect = lambda address, port, timeout, **_kw: (
             next(answers) if address == busy.connections["cli"]["ip"] else (probe.OPEN, "")
         )
         manifest = self.run_collect(workers=1)
@@ -920,7 +1060,7 @@ class ADeadAddressFailsInSeconds(RobustRunTestCase):
 
     def test_telnet_alone_open_is_a_device_to_log_in_to(self):
         device = self.add("R1", PORT_CLOSED, errors=[CONNECT_FAILED])
-        self.probe.side_effect = lambda address, port, timeout: (
+        self.probe.side_effect = lambda address, port, timeout, **_kw: (
             (probe.OPEN, "") if port == 23 else (probe.REFUSED, "")
         )
         self.run_collect(workers=1, resilience=self.resilience(connect_retries=0))
@@ -1052,8 +1192,9 @@ class ATimedOutSessionIsRecoveredInPlace(FragileTestCase):
         self.assertEqual(outcome.relogins, 0)
         self.assertNotIn("relogins", outcome.as_dict())
         self.assertEqual(self.by_command(outcome)["show interfaces"].status, "parsed")
-        # The break key, then one empty line; never a command.
-        self.assertEqual(device.spawn.sent, ["\x1e", "\r"])
+        # The break key, one empty line, and one more to prove the session
+        # is in step; never a command.
+        self.assertEqual(device.spawn.sent, ["\x1e", "\r", "\r"])
         # What was left of the answer that timed out is not read as the next one.
         self.assertEqual(device.spawn.buffer, "")
         self.assertEqual(device.show_commands.count("show interfaces"), 2)
@@ -1061,7 +1202,7 @@ class ATimedOutSessionIsRecoveredInPlace(FragileTestCase):
     def test_another_platform_gets_ctrl_c(self):
         device = self.device("pe-1#\n")
         self.assertTrue(collector.recover_in_place(device, "junos", 30, self.time.clock, self.time.sleep))
-        self.assertEqual(device.spawn.sent, ["\x03", "\r"])
+        self.assertEqual(device.spawn.sent, ["\x03", "\r", "\r"])
 
     def test_no_prompt_means_a_fresh_login_counted(self):
         device = self.device("pe-1#\n", "pe-1#\n")
@@ -1087,6 +1228,57 @@ class ATimedOutSessionIsRecoveredInPlace(FragileTestCase):
         self.assertNotIn("\r", device.spawn.sent)
         # It waited the wait and no longer, on the clock it was given.
         self.assertLess(sum(self.time.sleeps), 35)
+
+    def test_silence_is_not_proof_a_late_prompt_keeps_the_session_unproven(self):
+        # A device that only paused: every empty line is answered by the
+        # tail of the old answer and a prompt, never by one prompt alone.
+        device = self.device("pe-1#\n")
+        device.spawn.answer_to_an_empty_line = "more of the old table\r\npe-1#\r\npe-1#"
+        self.assertFalse(collector.recover_in_place(device, "iosxe", 30, self.time.clock, self.time.sleep))
+        self.assertEqual(device.spawn.sent.count("\r"), 1 + collector.RECOVER_ROUNDS)
+
+    def test_a_round_that_comes_clean_after_a_late_prompt_is_proof(self):
+        device = self.device("pe-1#\n")
+        answers = iter(["tail of the table\r\npe-1#", "\r\npe-1#\r\npe-1#", "\r\npe-1#"])
+        real_send = device.spawn.send
+
+        def send(data):
+            if data == "\r":
+                device.spawn.answer_to_an_empty_line = next(answers)
+            real_send(data)
+
+        device.spawn.send = send
+        self.assertTrue(collector.recover_in_place(device, "iosxe", 30, self.time.clock, self.time.sleep))
+        self.assertEqual(device.spawn.buffer, "")
+
+    def test_what_comes_back_must_be_the_prompt(self):
+        device = self.device("pe-1#\n")
+        device.spawn.answer_to_an_empty_line = "\r\n --More-- "
+        self.assertFalse(collector.recover_in_place(device, "iosxe", 30, self.time.clock, self.time.sleep))
+
+    def test_the_first_answer_after_a_recovery_must_begin_after_its_own_echo(self):
+        self.assertTrue(collector.out_of_step(
+            "show inventory", "tail of the table\npe-1#show inventory\nNAME: Chassis\n"))
+        self.assertTrue(collector.out_of_step("show inventory", "x\npe-1# show  inventory\nNAME: Chassis"))
+        self.assertFalse(collector.out_of_step("show inventory", "NAME: Chassis, DESCR: show inventory text\n"))
+        self.assertFalse(collector.out_of_step("show running-config", "alias exec sr show running-config\nend\n"))
+
+        # Sent again on a fresh session, and the shifted answer is thrown away.
+        device = self.device("pe-1#\n", "pe-1#\n")
+        device.times_out = {"show inventory": 1}
+        shifted = iter(["rest of an old answer\npe-1#show inventory\nNAME: Chassis"])
+        real = device.execute
+
+        def execute(command, **kwargs):
+            answer = real(command, **kwargs)
+            return next(shifted, answer) if command == "show inventory" else answer
+
+        device.execute = execute
+        outcome = self.collect(device)
+        self.assertEqual(device.logins, 2)
+        self.assertEqual(outcome.relogins, 1)
+        kept = (self.root / self.by_command(outcome)["show inventory"].raw_file).read_text(encoding="utf-8")
+        self.assertNotIn("rest of an old answer", kept)
 
     def test_a_session_with_no_spawn_is_not_recovered(self):
         device = self.device("pe-1#\n")
@@ -1139,6 +1331,24 @@ class FreshLoginsPerDeviceAreCapped(FragileTestCase):
         self.assertEqual(device.logins, 1)
         self.assertEqual(outcome.relogins, 0)
         self.assertEqual({result.status for result in outcome.commands}, {"parsed", "raw"})
+
+    def test_three_timed_out_commands_leave_the_optional_groups_out_even_with_no_fresh_login(self):
+        device = self.device("pe-1#\n")
+        device.times_out = {"show running-config": 1, "show inventory": 1, "show interfaces": 1}
+        outcome = self.collect(device)
+        self.assertEqual(device.logins, 1)
+        results = self.by_command(outcome)
+        self.assertEqual(results["show interfaces"].status, "parsed")
+        self.assertIn("optional feature groups", results["show ip ospf neighbor"].detail)
+        self.assertNotIn("show ip ospf neighbor", device.show_commands)
+
+    def test_the_grown_timeout_has_a_ceiling(self):
+        care = Resilience.collector()
+        self.assertEqual(care.command_timeout(120, None, slowed=True), 240)
+        self.assertEqual(care.command_timeout(120, 300, slowed=True), 600)
+        # 600 listed is not doubled to twenty minutes, and is not cut either.
+        self.assertEqual(care.command_timeout(120, 600, slowed=True), 900)
+        self.assertEqual(care.command_timeout(1800, None, slowed=True), 1800)
 
     def test_no_cap_by_default(self):
         self.assertEqual(Resilience().relogin_limit, 0)
@@ -1280,6 +1490,37 @@ class ADroppedSessionIsReopenedByTheEngine(FragileTestCase):
             self.assertIn("not sent", results[later].detail)
             self.assertNotIn(later, device.show_commands)
 
+    def test_a_probe_does_not_leave_the_reopening_to_unicon(self):
+        policy = CommandPolicy({"iosxe": {"parse": ["show version", "show ip arp"], "probe": ["ping {addr}"]}})
+        device = self.device("pe-1#\n", "pe-1#\n")
+        care = SessionCare(device, "iosxe", policy, self.resilience(), lambda: (device.connect(), True)[1])
+        device.connect()
+        device.connected = False  # the line was cleared before the first ping
+        arp = collector.CommandResult(command="show ip arp", status="parsed", state_file="pe/state/arp.json")
+        (self.root / "pe" / "state").mkdir(parents=True)
+        (self.root / arp.state_file).write_text(json.dumps(
+            {"interfaces": {"Gi0/0": {"ipv4": {"neighbors": {"192.0.2.9": {"ip": "192.0.2.9", "origin": "dynamic"}}}}}}
+        ), encoding="utf-8")
+        results = collector._probe_device(
+            device, "iosxe", policy, self.root, "pe", [arp], 5, 10, care=care,
+        )
+        self.assertEqual([result.command for result in results], ["ping 192.0.2.9"])
+        self.assertNotIn("<silent reconnect>", device.commands)
+        self.assertEqual(care.relogins, 1)
+
+    def test_a_refused_enable_is_not_typed_again_when_the_session_is_reopened(self):
+        device = self.device(
+            "pe-1#\n", "pe-1#\n", custom={"double_enable": True},
+            outputs={"show version": "Cisco IOS XE Software, Version 16.09.04"},
+        )
+        refused = collector.SecondEnableError("the second enable was refused: % Bad secrets")
+        with mock.patch.object(collector, "_second_enable", side_effect=refused) as second:
+            device.drops_after = {"show inventory"}
+            outcome = self.collect(device)
+        self.assertEqual(device.logins, 2)
+        self.assertEqual(second.call_count, 1)
+        self.assertTrue(outcome.connected)
+
     def test_it_counts_toward_the_cap(self):
         device = self.device("pe-1#\n")
         device.drops_after = {"show running-config", "show inventory", "show interfaces"}
@@ -1367,6 +1608,21 @@ class ARejectedCommandIsNotAFailure(FragileTestCase):
         self.assertEqual(result.status, "unsupported")
         self.assertEqual(device.logins, 1)
         self.assertEqual(device.show_commands.count("show ip ospf neighbor"), 1)
+
+    def test_a_rejection_unicon_does_not_raise_for_is_read_from_the_answer(self):
+        for said in (
+            "% Unrecognized command", "% Syntax error while parsing 'show foo'",
+            "                ^\n% Invalid parameter detected at '^' marker.", '% Ambiguous command:  "show ip o"',
+        ):
+            self.assertTrue(collector.answer_rejected("nxos", said), said)
+        self.assertFalse(collector.answer_rejected("iosxe", "Cisco IOS XE Software, Version 16.09.04"))
+        long_answer = "\n".join(["interface Gi0/0", " description % Unknown command in a banner"] + ["!"] * 20)
+        self.assertFalse(collector.answer_rejected("iosxe", long_answer))
+
+        device = self.device("pe-1#\n", outputs={"show ip ospf neighbor": "% Unrecognized command"})
+        outcome = self.collect(device)
+        result = self.by_command(outcome)["show ip ospf neighbor"]
+        self.assertEqual((result.status, result.raw_file), ("unsupported", None))
 
     def test_junos_says_it_in_the_answer(self):
         self.assertTrue(collector.junos_rejected("                 ^\nsyntax error, expecting <command>.\n"))
@@ -1492,6 +1748,32 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
         self.assertTrue(passed.command_timeouts and passed.classify_rejections)
         # The one line that says why logins stopped is printed.
         self.assertTrue(any("Stopped:" in line and "No further login was attempted" in line for line in printed))
+
+    def test_not_attempted_is_said_apart_from_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            testbed = Path(tmp) / "testbed.yaml"
+            testbed.write_text("devices: {}\n", encoding="utf-8")
+            device = {"os": "iosxe", "commands": [], "error": "x", "connect_log": None}
+            manifest = {
+                "snapshot_id": "20261215T000000Z",
+                "devices": {
+                    "R1": {**device, "name": "R1", "connected": True, "error": None},
+                    "R2": {**device, "name": "R2", "connected": False},
+                    "R3": {**device, "name": "R3", "connected": False, "failure_kind": "not-attempted"},
+                    "R4": {**device, "name": "R4", "connected": False, "failure_kind": "not-attempted"},
+                },
+                "summary": {"devices_connected": 1, "devices_total": 4, "commands_failed": 0},
+            }
+            with mock.patch("netstate.collector.run_collect", return_value=manifest), \
+                    mock.patch("netstate.collector.missing_clients", return_value=[]), \
+                    mock.patch.object(cli, "_out") as out:
+                status = cli.cmd_collect(cli.build_parser().parse_args(
+                    ["collect", "--testbed", str(testbed), "--base-dir", tmp]))
+        printed = [call.args[0] for call in out.call_args_list if call.args]
+        self.assertEqual(status, 1)
+        self.assertTrue(any(
+            "2 device(s) not attempted (logins stopped), 1 device(s) unreachable" in line for line in printed
+        ), printed)
 
     def test_the_flags(self):
         passed, _ = self.collect("--login-interval", "0", "--connect-retries", "0", "--jump-host-sessions", "1")

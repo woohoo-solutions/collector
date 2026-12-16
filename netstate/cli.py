@@ -664,7 +664,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if summary["devices_connected"] == 0:
         _out("No device was reachable; nothing was collected.")
         return 1
-    unreachable = summary["devices_total"] - summary["devices_connected"]
+    not_attempted = sum(
+        1 for device in manifest["devices"].values() if device.get("failure_kind") == "not-attempted"
+    )
+    unreachable = summary["devices_total"] - summary["devices_connected"] - not_attempted
     # A command a user-EXEC session was refused is a privilege gap, said
     # apart from the commands that failed; the run is partial either way.
     refused = sum(
@@ -673,8 +676,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
     )
     failed = max(0, summary["commands_failed"] - refused)
     gaps = summary.get("commands_privilege_gap", 0)
-    if unreachable or failed or gaps:
-        _out(f"Incomplete: {unreachable} device(s) unreachable, {failed} "
+    if unreachable or failed or gaps or not_attempted:
+        _out("Incomplete: "
+             + (f"{not_attempted} device(s) not attempted (logins stopped), " if not_attempted else "")
+             + f"{unreachable} device(s) unreachable, {failed} "
              f"command(s) failed"
              + (f", {gaps} command(s) not answered without privilege (user EXEC)" if gaps else "")
              + ". The snapshot is usable but partial.")

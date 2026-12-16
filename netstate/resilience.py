@@ -112,6 +112,10 @@ class LoginsStopped(RuntimeError):
     """No further login is started with a credential: it was refused too often."""
 
 
+class LoginsInterrupted(LoginsStopped):
+    """No further login is started at all: the run is ending."""
+
+
 def _random_fraction() -> float:
     return random.random()
 
@@ -149,12 +153,15 @@ class Resilience:
     # there is, for at most `recover_wait` seconds, before logging in again.
     recover_in_place: bool = False
     recover_wait: float = 30.0
-    # Fresh logins one device gets after timeouts and drops. Once used up,
-    # the optional feature groups not yet sent are not sent. 0: no limit.
+    # Fresh logins one device gets after timeouts and drops. Once that many
+    # commands have timed out or sessions been replaced, the optional feature
+    # groups not yet sent are not sent. 0: no limit.
     relogin_limit: int = 0
     # After a device's first timeout, its remaining commands get this many
     # times their timeout. 1: unchanged.
     timeout_growth: float = 1.0
+    # ... and never more than this many seconds because of that growth.
+    timeout_ceiling: int = 900
     # Send the configuration command right after the identification commands.
     config_first: bool = False
     # A session found closed is reopened once by the engine, through the
@@ -227,7 +234,10 @@ class Resilience:
         """The timeout one command gets: the allowlist's where it is longer, grown after a timeout."""
         timeout = max(base, listed or 0) if self.command_timeouts else base
         if slowed and self.timeout_growth > 1.0:
-            timeout = int(round(timeout * self.timeout_growth))
+            # Grown, but never past the ceiling unless the command's own
+            # timeout already is: one bad device must not hold a worker, and
+            # a place through its jump host, for twenty minutes a command.
+            timeout = max(timeout, min(int(round(timeout * self.timeout_growth)), self.timeout_ceiling))
         return timeout
 
 
@@ -256,14 +266,17 @@ class TimedGate:
             return None
         return max(0.0, self.hold - (self.clock() - self._since))
 
-    def enter(self) -> object:
+    def enter(self, check: Callable[[], None] | None = None) -> object:
+        """Wait for the turn. ``check`` is called while waiting and may raise to give up."""
         token = object()
         with self._changed:
             while True:
+                if check is not None:
+                    check()
                 remaining = self._remaining()
                 if remaining == 0.0:
                     break
-                self._changed.wait(remaining)
+                self._changed.wait(GATE_POLL if remaining is None else min(remaining, GATE_POLL))
             self._owner = token
             self._since = self.clock()
         return token
@@ -275,9 +288,28 @@ class TimedGate:
                 self._changed.notify_all()
 
 
-def jump_key(jump: tuple[str, ...]) -> str:
+# How often something waiting at a gate looks up: for an interrupt, and for
+# a login in flight that has stopped counting.
+GATE_POLL = 0.5
+
+
+def jump_key(hop: str) -> str:
     """What refusals at a jump host are counted under: its own login, not a device's."""
-    return "jump:" + "/".join(jump)
+    return f"jump:{hop}"
+
+
+def account_key(username: str | None) -> str | None:
+    """What refusals of one username are counted under, whichever password was tried."""
+    return f"user:{username}" if username else None
+
+
+class _Flight:
+    """One login under way whose verdict is not in yet."""
+
+    def __init__(self, since: float):
+        self.since = since
+        self.probe: Callable[[], bool] | None = None
+        self.at_prompt = False
 
 
 class LoginGate:
@@ -286,27 +318,36 @@ class LoginGate:
     ``verdict`` is told what the login came to, while the gate is still
     held: True for a refused credential, False for a session, None for
     anything else. The next login with the same credential starts knowing it.
-    A refusal on the way, at a jump host, is the jump host's account and is
-    counted under it: every device behind it would repeat it.
+    A refusal on the way, at a jump host, is that jump host's account and is
+    counted under it: every device behind it would repeat it. A refusal is
+    counted against the username too, whichever password was tried.
+
+    ``alone`` marks the one device logged in to before the others: whatever
+    refuses it is stopped at once, not after a second refusal.
     """
 
-    def __init__(self, governor: LoginGovernor, credential: str, jump: tuple[str, ...], device: str):
+    def __init__(
+        self, governor: LoginGovernor, credential: str, jump: tuple[str, ...], device: str,
+        account: str | None = None, alone: bool = False,
+    ):
         self.governor = governor
         self.credential = credential
         self.jump = jump
         self.device = device
+        self.account = account
+        self.alone = alone
         self._held: list[tuple[TimedGate, object]] = []
-        self._admitted = False
+        self._flight: _Flight | None = None
 
     def __enter__(self) -> LoginGate:
         governor = self.governor
         try:
             for gate in governor.gates_for(self.credential, self.jump):
-                self._held.append((gate, gate.enter()))
-            governor.admit(self.credential)
-            self._admitted = True
+                self._held.append((gate, gate.enter(governor.check_interrupt)))
+            self._flight = governor.admit(self.credential, self.account)
             governor.pace()
-            reason = governor.blocked(self.credential, self.jump)
+            governor.check_interrupt()
+            reason = governor.blocked(self.credential, self.jump, self.account)
             if reason:
                 raise LoginsStopped(reason)
         except BaseException:
@@ -314,17 +355,41 @@ class LoginGate:
             raise
         return self
 
-    def verdict(self, refused: bool | None, where: str = "", on_the_way: bool = False) -> None:
+    def watch(self, at_prompt: Callable[[], bool]) -> None:
+        """How to ask whether this login has got as far as a credential prompt."""
+        if self._flight is not None:
+            self._flight.probe = at_prompt
+
+    def verdict(self, refused: bool | None, where: str = "", hop: str | None = None) -> None:
+        governor = self.governor
         if refused is True:
-            key = jump_key(self.jump) if on_the_way and self.jump else self.credential
-            self.governor.refused(key, self.device, where)
+            if hop:
+                governor.refused(jump_key(hop), self.device, where, at_once=self.alone)
+                return
+            governor.refused(self.credential, self.device, where, at_once=self.alone)
+            if self.account:
+                # Said once: where the credential was just stopped, the
+                # username is stopped with it and not announced again.
+                governor.refused(
+                    self.account, self.device, where, at_once=self.alone,
+                    quiet=governor.stopped(self.credential) is not None,
+                )
         elif refused is False:
-            self.governor.accepted(self.credential)
+            governor.accepted(self.credential)
+            if self.account:
+                governor.accepted(self.account)
+
+    def port_answered(self) -> bool:
+        """Has this device's port answered before in this run?"""
+        return self.governor.port_answered(self.device)
+
+    def note_port(self) -> None:
+        self.governor.note_port(self.device)
 
     def _release(self) -> None:
-        if self._admitted:
-            self._admitted = False
-            self.governor.dismiss(self.credential)
+        if self._flight is not None:
+            self.governor.dismiss(self.credential, self._flight)
+            self._flight = None
         while self._held:
             gate, token = self._held.pop()
             gate.leave(token)
@@ -355,41 +420,102 @@ class LoginGovernor:
         self._proven: set[str] = set()
         self._next_start: float | None = None
         # Logins under way per credential whose verdict is not in yet.
-        self._in_flight: dict[str, int] = {}
+        self._in_flight: dict[str, list[_Flight]] = {}
         self._jump_gates: dict[tuple[str, ...], TimedGate] = {}
         self._jump_slots: dict[tuple[str, ...], threading.BoundedSemaphore] = {}
+        self._interrupted = False
+        # Devices whose port has answered in this run: not probed again.
+        self._answered: set[str] = set()
+
+    # -- the run -----------------------------------------------------------
+
+    def interrupt(self) -> None:
+        """The run is ending: no login that has not started is started."""
+        self._interrupted = True
+        self._tell()
+
+    def check_interrupt(self) -> None:
+        if self._interrupted:
+            raise LoginsInterrupted("the run was interrupted before this device was logged in to")
+
+    def port_answered(self, device: str) -> bool:
+        with self._lock:
+            return device in self._answered
+
+    def note_port(self, device: str) -> None:
+        with self._lock:
+            self._answered.add(device)
 
     # -- the credential ----------------------------------------------------
 
-    def stopped(self, credential: str) -> str | None:
+    def stopped(self, credential: str | None) -> str | None:
         """Why no login is started with this credential any more, or None."""
+        if not credential:
+            return None
         with self._lock:
             return self._stopped.get(credential)
 
-    def blocked(self, credential: str, jump: tuple[str, ...] = ()) -> str | None:
-        """Why this device is not logged in to: its credential, or its jump host's, was stopped."""
-        return self.stopped(credential) or (self.stopped(jump_key(jump)) if jump else None)
+    def blocked(
+        self, credential: str, jump: tuple[str, ...] = (), account: str | None = None
+    ) -> str | None:
+        """Why this device is not logged in to: its credential, its username or a jump host on its way was stopped."""
+        for key in (credential, account, *(jump_key(hop) for hop in jump)):
+            reason = self.stopped(key)
+            if reason:
+                return reason
+        return None
 
-    def admit(self, credential: str) -> None:
+    def _counts(self, flight: _Flight) -> bool:
+        """Does this login still hold a place among those awaiting a verdict?
+
+        Once it has reached a credential prompt, until its verdict. Before
+        that, for the hold only: an address that says nothing for the whole
+        connect timeout must not keep every other login waiting for it.
+        """
+        if flight.at_prompt:
+            return True
+        if flight.probe is not None:
+            try:
+                flight.at_prompt = bool(flight.probe())
+            except Exception:  # noqa: BLE001 - a transcript that cannot be read proves nothing
+                flight.at_prompt = False
+            if flight.at_prompt:
+                return True
+        hold = self.resilience.login_hold
+        return hold <= 0 or self.resilience.clock() - flight.since < hold
+
+    def admit(self, credential: str, account: str | None = None) -> _Flight:
         """Wait for this login's turn with its credential.
 
         Logins under way without a verdict, plus the refusals in a row so
         far, never reach past the limit: with a limit of two, two logins at
         once while the credential is good, one at a time after a refusal.
-        However slowly a device refuses, no more than the limit are ever
-        sent a credential that stopped working. Without a limit nobody waits.
+        However slowly a device refuses, no more than the limit are sent a
+        credential that stopped working. A login that has not reached a
+        credential prompt within the hold no longer counts (see `_counts`).
+        Without a limit nobody waits.
         """
         limit = self.resilience.refusal_limit
+        flight = _Flight(self.resilience.clock())
         with self._news:
-            while limit > 0 and not self.stopped(credential) and (
-                self._in_flight.get(credential, 0) >= max(1, limit - self.refusals(credential))
-            ):
-                self._news.wait(0.5)
-            self._in_flight[credential] = self._in_flight.get(credential, 0) + 1
+            while limit > 0:
+                self.check_interrupt()
+                if self.blocked(credential, (), account):
+                    break
+                refusals = max(self.refusals(credential), self.refusals(account) if account else 0)
+                waiting = sum(1 for other in self._in_flight.get(credential, ()) if self._counts(other))
+                if waiting < max(1, limit - refusals):
+                    break
+                self._news.wait(GATE_POLL)
+            flight.since = self.resilience.clock()
+            self._in_flight.setdefault(credential, []).append(flight)
+        return flight
 
-    def dismiss(self, credential: str) -> None:
+    def dismiss(self, credential: str, flight: _Flight) -> None:
         with self._news:
-            self._in_flight[credential] = max(0, self._in_flight.get(credential, 0) - 1)
+            flights = self._in_flight.get(credential, [])
+            if flight in flights:
+                flights.remove(flight)
             self._news.notify_all()
 
     def proven(self, credential: str) -> bool:
@@ -397,7 +523,9 @@ class LoginGovernor:
         with self._lock:
             return credential in self._proven
 
-    def refusals(self, credential: str) -> int:
+    def refusals(self, credential: str | None) -> int:
+        if not credential:
+            return 0
         with self._lock:
             return self._count.count(credential)
 
@@ -411,20 +539,15 @@ class LoginGovernor:
         with self._news:
             self._news.notify_all()
 
-    def wait_for_verdict(
-        self, credential: str, finished: Callable[[], bool], refusals: int = 0, poll: float = 0.1,
-    ) -> None:
-        """Wait until a device has accepted or refused ``credential``, or ``finished`` says give up.
+    def wait_for_verdict(self, credential: str, finished: Callable[[], bool], poll: float = 0.1) -> None:
+        """Wait until a device has accepted ``credential``, or ``finished`` says give up.
 
         What the device logged in to alone is waited for: its login, not
         its collection, which may take minutes on a slow device and goes on
         beside the others once the credential is known to work.
         """
         with self._news:
-            while not (
-                self.proven(credential) or self.refusals(credential) > refusals or self.stopped(credential)
-                or finished()
-            ):
+            while not (self.proven(credential) or self._interrupted or finished()):
                 self._news.wait(poll)
 
     def _label(self, credential: str) -> str:
@@ -432,19 +555,23 @@ class LoginGovernor:
             return f"the jump host {credential[5:]}"
         return self.labels(credential)
 
-    def refused(self, credential: str, device: str, where: str = "") -> None:
+    def refused(
+        self, credential: str, device: str, where: str = "", at_once: bool = False, quiet: bool = False,
+    ) -> None:
         with self._lock:
             reached = self._count.refused(credential, device)
             names = self._count.devices(credential)
             self._where[credential] = where
-        if reached:
+        if at_once:
+            self.stop_after_canary(credential, device, quiet)
+        elif reached:
             self.stop(credential, (
                 f"{len(names)} devices in a row ({', '.join(names)}) refused the login of "
                 f"{self._label(credential)}{where}"
-            ))
+            ), quiet)
         self._tell()
 
-    def stop(self, credential: str, why: str) -> str:
+    def stop(self, credential: str, why: str, quiet: bool = False) -> str:
         """Stop starting logins with ``credential``; says so once. Returns the reason."""
         reason = (
             f"logins stopped: {why}. No further login was attempted with it, so this run does "
@@ -454,16 +581,17 @@ class LoginGovernor:
             if credential in self._stopped:
                 return self._stopped[credential]
             self._stopped[credential] = reason
-        self.announce(reason)
+        if not quiet:
+            self.announce(reason)
         self._tell()
         return reason
 
-    def stop_after_canary(self, credential: str, device: str) -> str:
+    def stop_after_canary(self, credential: str, device: str, quiet: bool = False) -> str:
         return self.stop(credential, (
             f"{device}, the one device logged in to before the others, refused the login of "
             f"{self._label(credential)}{self._where.get(credential, '')}, and no other device "
             f"was touched with it"
-        ))
+        ), quiet)
 
     # -- the gates ---------------------------------------------------------
 
@@ -478,8 +606,11 @@ class LoginGovernor:
                 gates.append(self._jump_gates[jump])
         return gates
 
-    def gate(self, credential: str, jump: tuple[str, ...], device: str) -> LoginGate:
-        return LoginGate(self, credential, jump, device)
+    def gate(
+        self, credential: str, jump: tuple[str, ...], device: str,
+        account: str | None = None, alone: bool = False,
+    ) -> LoginGate:
+        return LoginGate(self, credential, jump, device, account, alone)
 
     def pace(self) -> None:
         """Wait until this login's turn: no two start within ``login_interval`` seconds."""
@@ -504,5 +635,10 @@ class LoginGovernor:
             if jump not in self._jump_slots:
                 self._jump_slots[jump] = threading.BoundedSemaphore(limit)
             slot = self._jump_slots[jump]
-        with slot:
+        while not slot.acquire(timeout=GATE_POLL):
+            self.check_interrupt()
+        try:
+            self.check_interrupt()
             yield
+        finally:
+            slot.release()

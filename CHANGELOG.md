@@ -99,9 +99,14 @@ what it did, for the product that imports `netstate`.
   counted on its own (two sets that name the same account are one). No
   more logins with one credential are under way without a verdict than the
   count still allows (two, and one after a refusal), so however slowly
-  devices refuse, two is the most a failed password ever meets. A password
-  sent and never answered counts as a refusal, and a refusal at a jump host
-  is counted against the jump host's login, not a device's. One line says why and that no
+  devices refuse, two is the most a failed password ever meets; a login that
+  has reached no credential prompt after 20 seconds stops holding a place,
+  so silent addresses do not stall the pool. A password answered by a closed
+  connection ("Connection closed by", "Too many authentication failures")
+  is a refusal; a login that **timed out** is no verdict and stops nothing.
+  A refusal is also counted against the username, whichever password set
+  was tried, and one at a jump host against that hop's login, not a
+  device's. Ctrl-C stops every login that has not started. One line says why and that no
   further login was attempted (`logins_stopped` in the manifest, `Stopped:`
   on the terminal). A device not logged in to for this is `not-attempted`
   (`failure_kind`), and `finalize` leaves its block alone. `init --check`
@@ -123,11 +128,14 @@ what it did, for the product that imports `netstate`.
   dead address behind a jump host used to stop every other device behind it
   for the whole connect timeout.
 - **A dead address fails in seconds.** Before a login is spawned for a
-  directly reached device, its port is asked once over TCP (2.5 s), and
-  TCP/23 where telnet could be the way in. Nothing listening is reported as
-  `no answer on TCP/22 or TCP/23`, `failure_kind: no-answer`, and no login
-  is started. A port that refuses is a device that is there, and is asked
-  again later. Behind a jump host nothing can be asked from here.
+  directly reached device, its port is asked once over TCP (connect only,
+  2.5 s), and TCP/23 where telnet could be the way in. Ports that **refuse
+  or have no route** are reported as `no answer on TCP/22 or TCP/23`,
+  `failure_kind: no-answer`, and no login is started; a refusal is a device
+  that is there, and is asked again later. A probe that times out proves
+  nothing (an ssh client configured outside the testbed may reach what this
+  machine cannot), so the login is made. Nothing is asked behind a jump
+  host or a proxy option in `ssh_options`.
 - **Heavy commands have their own timeout.** `timeouts:` in the allowlist
   names seconds per command for the configuration, the full interface
   tables, the MAC table, link-state databases, the multicast routing table
@@ -136,12 +144,15 @@ what it did, for the product that imports `netstate`.
   against unicon 26.10's mock device), so a long table still arriving over
   a slow line was cut at 120 s.
 - **A session whose command timed out is recovered in place first**: the
-  break key, a wait for the answer to end, one empty line, the prompt. Only
-  where that fails is a fresh login made. A device gets at most three fresh
-  logins in a run; once they are used, the optional feature groups not yet
-  sent are marked not sent with that reason and the base commands go on.
-  After a device's first timeout its remaining commands get twice their
-  timeout. Per-VRF tables are sent with the same handling.
+  break key, a wait for the answer to end, then empty lines until one is
+  answered by exactly one prompt and nothing else, which proves the session
+  is in step; the first answer after it is checked too. Only where that
+  fails is a fresh login made. A device gets at most three fresh logins in
+  a run; after three timed-out commands or three fresh logins, the optional
+  feature groups not yet sent are marked not sent with that reason and the
+  base commands go on. After a device's first timeout its remaining
+  commands get twice their timeout, 900 s at most. Per-VRF tables and
+  reachability probes are sent with the same handling.
 - **The configuration is collected right after `show version`**, not last:
   a session lost on a heavy table no longer takes it along.
 - **A session that dropped is reopened by the engine**, through the login
@@ -152,7 +163,8 @@ what it did, for the product that imports `netstate`.
   the failure path.
 - **A rejected command is not a failure.** `% Ambiguous command`,
   `% Unrecognized command`, NX-OS `% Syntax error while parsing` and a Junos
-  answer that is only `syntax error` or `unknown command` are `unsupported`.
+  answer that is only `syntax error` or `unknown command` are `unsupported`,
+  read from the answer itself where unicon raises nothing for them.
   A timeout is classified as one before its buffer is read for those words.
 - **`collect.log` records INFO and DEBUG without `-v`**: which way in each
   device needed, how many logins, what was tried again, what timed out.

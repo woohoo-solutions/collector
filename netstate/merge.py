@@ -433,7 +433,10 @@ def merge_runs(base_root: Path | str, newer_root: Path | str, base_dir: Path | s
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
-    record_snapshot(manifest, root, store.default_path(root.parent))
+    try:
+        record_snapshot(manifest, root, store.default_path(root.parent))
+    except Exception:  # noqa: BLE001 - the merged run is on disk; the estate database is a convenience
+        log.warning("the merged run %s could not be stored in the estate database", root.name, exc_info=True)
     log.info(
         "merged %s and %s into %s: %d device(s), %d taken from the newer run",
         base.snapshot_id, newer.snapshot_id, root.name, len(devices), len(merged.replaced),

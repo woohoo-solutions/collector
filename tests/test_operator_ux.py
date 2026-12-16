@@ -712,6 +712,35 @@ class RetryIntoOneResult(OperatorCase):
         self.assertEqual(found, {"R2": "R2", "R4": "core-4"})
         self.assertEqual(gone, ["R9"])
 
+    def test_a_device_the_run_renamed_in_the_testbed_is_retried_and_merged_under_its_new_name(self):
+        def names_itself(name, root):
+            result = answered(name, commands=0, failed=("show ip route",))
+            path = Path(root) / name / "raw" / "show_running-config.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("hostname core-4\n!\nend\n", encoding="utf-8")
+            result.commands.append(collector.CommandResult(
+                command="show running-config", status="raw", raw_file=str(path.relative_to(root))))
+            return result
+
+        self.behaviour = {"R4": names_itself}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        # The run corrected the testbed: R4's block is now called what the device calls itself.
+        self.assertIn("renamed    R4 -> core-4", said)
+        self.assertIn("\n  core-4:\n", self.testbed_path.read_text(encoding="utf-8"))
+        # The list to paste names the device as the testbed now does.
+        self.assertIn("    Devices: core-4", said)
+        self.testbed.devices["core-4"] = SimpleNamespace(
+            name="core-4", os="ios", connections={}, custom={}, credentials={})
+        del self.testbed.devices["R4"]
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.collected, ["core-4"])
+        merged = self.manifest(self.runs()[-1])
+        self.assertEqual(sorted(merged["devices"]), ["R1", "R2", "R3", "core-4"])
+        self.assertEqual(merged["summary"]["devices_total"], 4)
+
     def test_devices_no_longer_live_in_the_testbed_are_named_and_not_retried(self):
         self.first_run()
         self.write_testbed([device for device in self.DEVICES if device[0] != "R3"])
@@ -1108,6 +1137,24 @@ class PlainErrors(OperatorCase):
                                 f"does not know. Known: {', '.join(collector.CommandPolicy.load().os_names)}.")
         self.assertIn("R3 has os: cisco (line 26", second)
 
+    def test_an_unknown_os_on_a_device_the_run_does_not_touch_stops_nothing(self):
+        self.write_testbed((("R1", "ios"), ("R2", "iosx")))
+        del self.testbed.devices["R2"]
+        code, said = self.collect("--devices", "R1")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.collected, ["R1"])
+
+    def test_a_defect_in_the_middle_of_a_run_keeps_what_finished_and_says_where(self):
+        with mock.patch.object(collector, "_build_manifest", wraps=collector._build_manifest) as built:
+            built.side_effect = [RuntimeError("the manifest could not be built"), mock.DEFAULT]
+            code, said = self.collect("--workers", "1")
+        self.assertEqual(code, cli.EXIT_INTERNAL, said)
+        self.assertNotIn("Traceback", said)
+        self.assertRegex(said, r"Internal error; details written to \S+")
+        [root] = self.runs()
+        self.assertIn(f"The 4 device(s) that finished before it are kept in {root}.", said)
+        self.assertIn("--retry-failed", said.rstrip().splitlines()[-1])
+
     def test_a_testbed_with_no_devices(self):
         self.testbed_path.write_text("testbed:\n  name: lab\n", encoding="utf-8")
         self.assertIn("defines no devices", self.refused())
@@ -1244,6 +1291,23 @@ class SupportBundle(OperatorCase):
         self.assertIn(f"support-{root.name}/errors/disconet-collector-error-20261216T101500Z.log", files)
         self.assertNotIn(self.SECRET, "\n".join(files.values()))
         self.assertIn("Not there to pack: manifest.json", said)
+
+    def test_everything_the_new_steps_write_is_readable_by_its_owner_only(self):
+        import stat
+
+        self.fail_some()
+        self.collect(typed="s\n\n\ny\n", tty=True)
+        self.behaviour = {}
+        self.collect("--retry-failed")
+        self.main("support-bundle", "--base-dir", str(self.base))
+        merged = self.runs()[-1]
+        written = [cli.settings_path(self.testbed_path), merged / "failures.txt", merged / "collect.log",
+                   merged / "manifest.json", *self.base.glob("*.support.tar.gz"),
+                   *self.dir.glob("testbed.yaml.bak*")]
+        self.assertGreaterEqual(len(written), 5)
+        for path in written:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+        self.assertEqual(stat.S_IMODE(merged.stat().st_mode), 0o700)
 
     def test_it_never_opens_a_connection(self):
         root = self.failed_run()

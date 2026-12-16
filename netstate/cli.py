@@ -632,6 +632,8 @@ class _Testbed:
     # Device name -> the os its block declares ("" where it declares none in plain words).
     devices: dict[str, str] = field(default_factory=dict)
     jump_hosts: set[str] = field(default_factory=set)
+    # Device name -> the line that says why its `os:` cannot be collected.
+    unknown_os: dict[str, str] = field(default_factory=dict)
 
 
 def _yaml_get(node: Any, key: str) -> Any:
@@ -684,14 +686,13 @@ def _inspect_testbed(path: Path, known_os: Sequence[str]) -> _Testbed:
             return found  # its devices are in the file it extends; pyATS reads that
         raise _Refused(f"the testbed {path} defines no devices: it has no `devices:` section with a "
                        f"device in it. `{PROGRAM} init` writes one.")
-    unknown: list[str] = []
     for key_node, block in devices.value:
         name = str(getattr(key_node, "value", ""))
         os_node = _yaml_get(block, "os")
         os_name = str(os_node.value).strip() if isinstance(os_node, yaml.ScalarNode) else ""
         found.devices[name] = "" if "%" in os_name else os_name
         if os_name and "%" not in os_name and os_name not in known_os:
-            unknown.append(
+            found.unknown_os[name] = (
                 f"{name} has os: {os_name} (line {os_node.start_mark.line + 1} of {path}), which the "
                 f"Collector does not know. Known: {', '.join(known_os)}."
             )
@@ -702,8 +703,6 @@ def _inspect_testbed(path: Path, known_os: Sequence[str]) -> _Testbed:
             for hop in hops:
                 if isinstance(hop, yaml.ScalarNode):
                     found.jump_hosts.add(str(hop.value))
-    if unknown:
-        raise _Refused(*unknown)
     found.jump_hosts &= set(found.devices)
     return found
 
@@ -925,6 +924,11 @@ def _collect(args: argparse.Namespace) -> int:
                            f"Uncomment their blocks, or pass the testbed that run used with --testbed.")
         devices = list(dict.fromkeys(names.values()))
 
+    # An `os:` the Collector does not know, on a device this run would log in to.
+    unknown = [line for name, line in testbed.unknown_os.items() if not devices or name in devices]
+    if unknown:
+        raise _Refused(*unknown)
+
     crawl_scope = [part for group in (args.crawl_scope or []) for part in group]
     strict = bool(args.strict_host_keys)
 
@@ -1073,6 +1077,15 @@ def _collect(args: argparse.Namespace) -> int:
     except CollectionError as exc:
         _out(f"Collection failed: {exc}")
         return EXIT_REFUSED
+    except ImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a defect mid-run: said in one line, and what finished is kept
+        code = _internal_error(exc, None)
+        kept = progress.snapshot_root
+        if kept is not None and (kept / "manifest.json").is_file():
+            _out(f"  The {len(progress.finished)} device(s) that finished before it are kept in {kept}.")
+            _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', _base_flag(args))}")
+        return code
 
     root = progress.snapshot_root
     if manifest is not None:

@@ -1323,7 +1323,7 @@ def _collect(args: argparse.Namespace) -> int:
         _out(f"  Details:  {result_root / runreport.FAILURES_NAME} (every message in full)")
     _out(f"  Log:      {(result_root if (result_root / 'collect.log').is_file() else root) / 'collect.log'}")
     if args.session_log:
-        _out(f"  Session:  {root / 'session.log'} (the login dialogs, credentials removed)")
+        _out(f"  Session:  {root / 'session.log'} (every device's session transcript, redacted)")
     if summary.get("redacted_lines"):
         _out(f"  Redacted: {summary['redacted_lines']} line(s) carrying credential material")
     if summary.get("probes_sent"):

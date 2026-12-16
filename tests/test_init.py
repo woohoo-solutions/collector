@@ -649,8 +649,11 @@ class TheCommandLineAsksOnlyForWhatIsMissing(InADirectory):
         self.assertIn("edge-1", self.devices())
         self.assertIn("Probing 2 address(es)", printed)
         self.assertIn(f"Next: disconet-collector collect --testbed {self.output}", printed)
-        self.assertIn(f"disconet-collector finalize --testbed {self.output}", printed)
-        self.assertIn("export: DISCONET_USERNAME, DISCONET_PASSWORD, DISCONET_ENABLE_PASSWORD", printed)
+        # collect asks for the logins and corrects the testbed by itself (0.5), and the last line is the command.
+        self.assertIn("are asked for at the terminal when collect starts", printed)
+        self.assertEqual(printed.rstrip().splitlines()[-1].strip(),
+                         f"Next: disconet-collector collect --testbed {self.output}")
+        self.assertIn("The logins (DISCONET_USERNAME, DISCONET_PASSWORD, DISCONET_ENABLE_PASSWORD)", printed)
 
     def test_one_flag_is_enough_and_the_output_has_a_default(self):
         with contextlib.chdir(self.directory):

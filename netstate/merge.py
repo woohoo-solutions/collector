@@ -32,8 +32,11 @@ from pathlib import Path
 from typing import Any
 
 from netstate import __version__, store
+from netstate.collector import RedactingFilter
 
 log = logging.getLogger(__name__)
+# What a merge logs goes through the redaction of failure text, as every module's log does.
+log.addFilter(RedactingFilter())
 
 WHOLE = "whole"          # a finished run of the whole testbed, or a merge
 CUT_SHORT = "cut-short"  # a run of the whole testbed that was stopped before its end

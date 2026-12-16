@@ -13,6 +13,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -234,22 +235,25 @@ class FromARunOnDisk(unittest.TestCase):
         self.assertNotIn("DiscoNet", printed)
         self.assertNotIn("`disconet collect`", printed)
 
-    def test_the_engine_s_own_refusal_is_reworded_too(self):
-        from unittest import mock
-
-        from netstate import collector
+    def test_the_engine_s_own_refusal_names_this_product_s_commands(self):
+        # The engine's refusals are worded for the Collector at the source now
+        # (the operator tests scan every string of the package), so finalize
+        # prints one as it is.
+        from netstate import collector, store
 
         root = self.run_on_disk()
-        refusal = collector.CollectionError(
-            f"{root} is not a DiscoNet snapshot (no manifest.json). Point --snapshot at a directory "
-            f"created by `disconet collect`. `disconet db list --db PATH` shows the runs a database holds."
-        )
-        with mock.patch.object(collector.Snapshot, "load", side_effect=refusal):
+        with mock.patch.object(collector.Snapshot, "attach", return_value=False), \
+                mock.patch.object(store, "files_pruned", return_value=True):
             status, printed = self.finalize("--snapshot", str(root), "--testbed", str(self.testbed))
         self.assertEqual(status, 2)
-        self.assertIn("`disconet-collector collect`", printed)
+        self.assertIn("holds no device output of its own", printed)
         self.assertNotIn("DiscoNet", printed)
         self.assertNotIn("`disconet ", printed)
+        self.assertNotIn("--db", printed)
+        with self.assertRaises(collector.CollectionError) as caught:
+            collector.Snapshot.load(root / "absent")
+        self.assertIn("is not a collect run (no manifest.json). Point --snapshot at a directory "
+                      "`disconet-collector collect` wrote.", str(caught.exception))
 
     def test_the_note_that_a_listed_device_was_silent_goes_once_it_has_answered(self):
         plan = EstatePlan(name="lab", hosts=[

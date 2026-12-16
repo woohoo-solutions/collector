@@ -186,7 +186,7 @@ CHUNK = 1 << 20
 KEEP_LIMIT = 256 << 20
 
 TESTBED_HEADER = (
-    "# Testbed exported by DiscoNet (netstate {version}) with snapshot {snapshot_id}.\n"
+    "# Testbed exported by the Collector (netstate {version}) with snapshot {snapshot_id}.\n"
     "#\n"
     "# Every credential in it is replaced with \"{marker}\": passwords,\n"
     "# secrets, tokens, keys, PINs, SNMP communities, %ENC{{...}} values, the\n"
@@ -200,7 +200,7 @@ TESTBED_HEADER = (
 
 NEXT_STEP = (
     "encrypt the archive before it leaves this machine, with age and the recipient's age "
-    "public key (docs/RUN-GUIDE.md)"
+    "public key"
 )
 SECOND_CHANNEL = (
     "send this line to the person receiving the export by a second channel (a phone call, a "
@@ -1300,7 +1300,7 @@ def export_snapshot(
     if missing and store.files_pruned(root, manifest):
         raise ExportRefused(
             f"the per-command files of {snapshot_id} are not on disk: the run was pruned into the "
-            f"estate database (collect --db-only), which holds them now. An export needs them on "
+            f"estate database, which holds them now. An export needs them on "
             f"disk; export a run whose files were kept"
         )
     if missing:
@@ -1783,7 +1783,7 @@ def _verify_into(
     document_bytes = None
     top = entries[0].name.split("/", 1)[0]
     if not candidates:
-        report.problems.append(f"the archive holds no {EXPORT_MANIFEST_NAME}: it is not a DiscoNet export")
+        report.problems.append(f"the archive holds no {EXPORT_MANIFEST_NAME}: it is not an export archive of the Collector")
     else:
         # The last, as `regular` holds the last of every name: tar unpacks a
         # name twice over itself, so the last is what lands on disk, and

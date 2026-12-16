@@ -508,7 +508,8 @@ def next_steps(result: InitResult) -> list[str]:
     needed = credentials.referenced(result.path.read_text(encoding="utf-8"))
     lines = []
     if needed:
-        lines.append(f"  Before collecting, export: {', '.join(needed)}")
+        lines.append(f"  The logins ({', '.join(needed)}) are asked for at the terminal when collect starts; "
+                     f"for a run without a terminal, export them first.")
+    lines.append("  collect corrects this testbed from what the devices answer, keeping a backup.")
     lines.append(f"  Next: disconet-collector collect --testbed {result.path}")
-    lines.append(f"        disconet-collector finalize --testbed {result.path}")
     return lines

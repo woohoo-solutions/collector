@@ -638,10 +638,14 @@ class Progress:
     def __init__(
         self, say: Callable[[str], None], total: int = 0,
         clock: Callable[[], float] = time.monotonic,
+        will_retry: Callable[[Any], bool] | None = None,
     ) -> None:
         self.say = say
         self.total = total
         self.clock = clock
+        # Whether a device that just failed to connect gets another attempt
+        # at the end of the wave, as the run's own rule has it.
+        self.will_retry = will_retry or (lambda result: bool(getattr(result, "transient", None)))
         self.snapshot_root: Path | None = None
         self.finished: list[str] = []
         self.abandoned: list[str] = []
@@ -662,6 +666,8 @@ class Progress:
         self._started[str(data["name"])] = self.clock()
 
     def _on_device(self, data: dict[str, Any]) -> None:
+        if self.abandoned:
+            return  # the run stopped waiting; a line now would land in the middle of its summary
         result = data["result"]
         entry = result.as_dict() if hasattr(result, "as_dict") else dict(result)
         name = str(entry.get("name") or getattr(result, "name", ""))
@@ -674,8 +680,8 @@ class Progress:
             self.total = max(self.total, len(self.finished))
             label = f"[{len(self.finished)}/{self.total}]"
         line = f"{label} {name} {progress_line(entry, seconds)}"
-        if not entry.get("connected") and getattr(result, "transient", None):
-            line += " (tried again at the end if attempts remain)"
+        if not entry.get("connected") and self.will_retry(result):
+            line += " (will be tried again at the end)"
         self.say(line)
 
     def _on_canary(self, data: dict[str, Any]) -> None:

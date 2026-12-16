@@ -1929,16 +1929,7 @@ def _load_run(root: Path) -> Any:
     try:
         return Snapshot.load(root)
     except CollectionError as exc:
-        # The engine words its refusals for DiscoNet's command line, which
-        # shares it. What reaches an operator here names this one.
-        said = str(exc)
-        for theirs, ours in (
-            ("a DiscoNet snapshot", "a collect run"), ("`disconet collect`", f"`{COLLECT}`"),
-            ("`disconet db list --db PATH`", "the estate database"), ("`disconet db list`", "the estate database"),
-            ("DiscoNet", "the Collector"),
-        ):
-            said = said.replace(theirs, ours)
-        raise TestbedError(said) from None
+        raise TestbedError(str(exc)) from None
 
 
 def finalize_run(

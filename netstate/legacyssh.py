@@ -401,7 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("address")
     args = parser.parse_args(argv)
     if not available():
-        sys.stderr.write("disconet-ssh: asyncssh is not installed (pip install asyncssh)\n")
+        sys.stderr.write("disconet-ssh: the asyncssh package is missing from this installation; reinstall the Collector\n")
         return EXIT_REFUSED
     _quiet()
     try:

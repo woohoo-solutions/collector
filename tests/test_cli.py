@@ -46,13 +46,19 @@ class Collect(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
+        (self.base / "testbed.yaml").write_text(
+            "devices:\n" + "".join(
+                f"  {name}:\n    os: iosxe\n    connections:\n      cli:\n        protocol: ssh\n"
+                f"        ip: 192.0.2.{number}\n" for number, name in enumerate(("R1", "R2"), 11)),
+            encoding="utf-8")
 
     def run_cli(self, *argv: str, returns=None, raises=None) -> tuple[int, str, mock.Mock]:
+        """`collect` with the engine replaced: the start question answered by --yes, the testbed left alone."""
         fake = mock.Mock(return_value=returns, side_effect=raises)
         out = io.StringIO()
         with mock.patch("netstate.collector.run_collect", fake), redirect_stdout(out):
             code = cli.main(["collect", "--testbed", str(self.base / "testbed.yaml"),
-                             "--base-dir", str(self.base / "snapshots"), *argv])
+                             "--base-dir", str(self.base / "snapshots"), "--yes", "--no-finalize", *argv])
         return code, out.getvalue(), fake
 
     def test_every_device_answering_is_exit_0_with_a_line_per_device(self):
@@ -60,30 +66,41 @@ class Collect(unittest.TestCase):
                                                          ("R2", True, ["parsed", "empty"])))
         self.assertEqual(code, 0, said)
         rows = [line.split() for line in said.splitlines() if line.strip().startswith(("R1", "R2"))]
-        self.assertEqual(rows, [["R1", "iosxe", "yes", "2", "-", "-", "1", "-"],
-                                ["R2", "iosxe", "yes", "1", "1", "-", "-", "-"]])
+        # Device, OS, how it was reached, status, then answered / unsupported / no privilege / failed.
+        self.assertEqual(rows, [["R1", "iosxe", "ssh", "ok", "3", "-", "-", "-"],
+                                ["R2", "iosxe", "ssh", "ok", "2", "-", "-", "-"]])
         self.assertIn(f"Snapshot: {self.base / 'snapshots' / '20261106T120000Z'}", said)
 
-    def test_a_short_key_login_and_a_wrong_testbed_are_said_on_the_device_s_row(self):
+    def test_a_short_key_login_and_a_telnet_login_are_said_on_the_device_s_row_and_in_full_in_failures_txt(self):
         run = manifest(("R1", True, ["parsed"]), ("R2", True, ["parsed"]))
         run["devices"]["R1"].update(ssh_client="disconet-ssh", host_key_bits=512)
         run["devices"]["R2"].update(protocol="telnet", declared_os="ios")
         code, said, _ = self.run_cli(returns=run)
         self.assertEqual(code, 0, said)
         [r1] = [line for line in said.splitlines() if line.strip().startswith("R1 ")]
-        self.assertIn("logged in through disconet-ssh: OpenSSH refuses this device's RSA host key of 512 bits", r1)
+        self.assertIn("ssh, own client", r1)
         [r2] = [line for line in said.splitlines() if line.strip().startswith("R2 ")]
-        self.assertIn("logged in over telnet", r2)
-        self.assertIn("the testbed declares os: ios", r2)
+        self.assertIn("telnet", r2)
+        self.assertIn("Access:   1 over telnet (in clear), 1 through the Collector's own ssh client", said)
+        # The sentence each row used to carry is in failures.txt, not on the terminal.
+        from netstate import runreport
 
-    def test_a_device_that_did_not_answer_is_exit_1_and_none_answering_too(self):
+        text = runreport.failures_text(run)
+        self.assertIn("R1: logged in through disconet-ssh: OpenSSH refuses this device's RSA host key of 512 bits",
+                      text)
+        self.assertIn("logged in over telnet", cli.device_note(run["devices"]["R2"]))
+        self.assertIn("the testbed declares os: ios", cli.device_note(run["devices"]["R2"]))
+        self.assertNotIn("OpenSSH refuses", said)
+
+    def test_a_device_that_did_not_answer_is_exit_1_and_none_answering_is_exit_3(self):
         code, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"]), ("R2", False, [])))
         self.assertEqual(code, 1, said)
-        self.assertIn("Incomplete: 1 device(s) unreachable", said)
-        self.assertIn("R2: SSH dialog in", said)
+        self.assertIn("1 of 2 device(s) collected, 1 failed", said)
+        self.assertIn("  timeout: 1 device(s), the login did not finish in time", said)
+        self.assertIn("    Devices: R2", said)
         code, said, _ = self.run_cli(returns=manifest(("R1", False, [])))
-        self.assertEqual(code, 1, said)
-        self.assertIn("No device was reachable", said)
+        self.assertEqual(code, 3, said)
+        self.assertIn("No device was reached; nothing was collected", said)
 
     def test_a_refused_command_or_a_failed_collection_is_exit_2(self):
         code, said, _ = self.run_cli(raises=CommandNotAllowed("configure terminal is not a show command"))
@@ -143,7 +160,7 @@ class Collect(unittest.TestCase):
         sent = fake.call_args.kwargs
         self.assertIs(sent["allow_legacy_ssh"], False)
         self.assertIs(sent["allow_telnet"], False)
-        self.assertIn("Access:     ssh, then the Collector's own ssh client;", said)
+        self.assertIn("Access:     ssh, then the Collector's own ssh client; recorded per device", said)
         self.assertNotIn("telnet (in clear)", said)
 
     def test_the_old_opt_in_flags_are_still_accepted_and_change_nothing(self):
@@ -198,11 +215,16 @@ class Collect(unittest.TestCase):
         partial["summary"]["commands_privilege_gap"] = 1
         code, said, _ = self.run_cli(returns=partial)
         self.assertEqual(code, 1, said)
-        self.assertIn("0 device(s) unreachable, 1 command(s) failed, 1 command(s) not answered "
-                      "without privilege (user EXEC)", said)
-        self.assertIn("collected in user EXEC (enable was refused): 1 command(s) need privilege", said)
-        self.assertIn("the device refused terminal width 0", said)
-        self.assertIn("host key accepted on first use", said)
+        [row] = [line.split() for line in said.splitlines() if line.strip().startswith("R1 ")]
+        # One answered, none unsupported, one refused for privilege, one that failed.
+        self.assertEqual(row, ["R1", "iosxe", "ssh", "partial", "1", "-", "1", "1"])
+        self.assertIn("1 device(s) collected without privileged mode (user EXEC); 1 command(s) need it: R1", said)
+        self.assertIn("  command-failed: 1 device(s), logged in, but some commands failed", said)
+        self.assertIn("1 host key(s) accepted on first use", said)
+        note = cli.device_note(device)
+        self.assertIn("collected in user EXEC (enable was refused): 1 command(s) need privilege", note)
+        self.assertIn("the device refused terminal width 0", note)
+        self.assertIn("host key accepted on first use", note)
 
     def test_the_host_key_prompt_pins_only_on_an_explicit_yes(self):
         target = mock.Mock(device="R1", pattern="192.0.2.11")
@@ -219,9 +241,15 @@ class Collect(unittest.TestCase):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
                 self.run_cli(*argv)
             self.assertEqual(stop.exception.code, 2)
-        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
-            cli.main(["collect"])
-        self.assertEqual(stop.exception.code, 2)   # --testbed is required
+        # No --testbed and no testbed.yaml here: refused in one line, as a bad argument is, with 2.
+        import os
+
+        previous = os.getcwd()
+        os.chdir(self.base / "..")
+        self.addCleanup(os.chdir, previous)
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(cli.main(["collect"]), 2)
+        self.assertIn("Refused: no testbed. Pass --testbed PATH", said.getvalue())
 
     def test_pyats_missing_is_said_plainly_with_exit_2(self):
         missing = ModuleNotFoundError("No module named 'genie'", name="genie")

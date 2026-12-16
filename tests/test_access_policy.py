@@ -544,7 +544,7 @@ class ANewHostKeyIsAcceptedOnFirstUse(unittest.TestCase):
         self.assertEqual(outcome, {ADDRESS: "accepted-new"})
         self.assertEqual(hostkeys.known_keys(self.pins, ADDRESS), [("ssh-ed25519", ED25519_KEY)])
         comment = self.pins.read_text().splitlines()[0]
-        self.assertIn("R1: pinned by DiscoNet", comment)
+        self.assertIn("R1: pinned by the Collector", comment)
         self.assertIn("accepted on first use: the fingerprint was confirmed by nobody", comment)
         self.assertEqual(self.pins.stat().st_mode & 0o777, 0o600)
 
@@ -748,7 +748,7 @@ class ANewKeyIsPinnedAtTheLoginThatMeetsIt(LadderTestCase):
         self.assertEqual(seen, [("192.0.2.1", 22)])
         self.assertTrue(hostkeys.is_pinned(pins, "192.0.2.1"))
         self.assertFalse(hostkeys.is_pinned(pins, ADDRESS))
-        self.assertIn("# jumphost: pinned by DiscoNet", pins.read_text())
+        self.assertIn("# jumphost: pinned by the Collector", pins.read_text())
 
     def test_an_address_the_client_names_that_is_not_this_login_s_is_never_pinned(self):
         refused = ("No ED25519 host key is known for 203.0.113.9 and you have requested strict checking.\n"

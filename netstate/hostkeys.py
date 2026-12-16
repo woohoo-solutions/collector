@@ -56,6 +56,10 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+# The comment written above a pinned key. Files written before 0.5 carry the
+# second spelling, and are read as before.
+PINNED_BY = "pinned by the Collector"
+PINNED_BY_SPELLINGS = (PINNED_BY, "pinned by DiscoNet")
 KNOWN_HOSTS_NAME = "known_hosts"
 SSH_PORT = 22
 SCAN_TIMEOUT = 5
@@ -362,7 +366,7 @@ def pin(
             "after the fingerprint was confirmed" if one_by_one
             else "under 'yes to all': the fingerprint was shown, not confirmed by itself"
         )
-    text = f"# {device}: pinned by DiscoNet {stamp} {how}\n"
+    text = f"# {device}: {PINNED_BY} {stamp} {how}\n"
     text += "".join(f"{key.line}\n" for key in keys)
     descriptor = _open_private(Path(path))
     with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
@@ -526,7 +530,7 @@ def pin_origin(path: Path | str, address: str, port: int = SSH_PORT) -> str | No
             comment = ""
             continue
         if line.startswith("#"):
-            comment = line if "pinned by DiscoNet" in line else ""
+            comment = line if any(mark in line for mark in PINNED_BY_SPELLINGS) else ""
             continue
         if line.startswith("@"):
             continue

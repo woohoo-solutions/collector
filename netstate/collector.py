@@ -3315,7 +3315,7 @@ def _collect_command(
         parsed = None
         result.status = "unparsed"
         result.detail = exc.detail
-        log.info("%s: %s -> unparsed, %s; raw text kept", device_name, command, exc.detail)
+        log.warning("%s: %s -> unparsed, %s; raw text kept", device_name, command, exc.detail)
     except Exception as exc:  # noqa: BLE001 - no parser is an expected case
         # Classified by exception class name rather than by importing the Genie
         # classes, so this module stays importable — and testable — without
@@ -3823,7 +3823,7 @@ def _validate_login_response(response: Any, where: str) -> str:
     if verbs:
         raise LoginPromptError(
             f"{where}: refusing to send {response!r} at a login prompt — "
-            f"'{verbs[0]}' is a configuration verb and DiscoNet is read-only"
+            f"'{verbs[0]}' is a configuration verb and the Collector is read-only"
         )
     return response
 
@@ -4086,8 +4086,8 @@ def login_username(device) -> str | None:
 
 NO_USERNAME_HINT = (
     "the testbed's default credential has no username: %ENV{{{env}}} resolved to "
-    "nothing. Set {env} in .env beside the code, or in the estate's own .env "
-    "(estates/<name>/.env); a fresh clone has neither until you copy them in"
+    "nothing. Set {env} in the environment before running collect (export {env}=...), "
+    "or run collect at a terminal to be asked for it"
 )
 
 
@@ -4235,7 +4235,7 @@ def _warn_about_overridden_arguments(device) -> None:
             if arguments.get(key) is None:
                 continue
             log.warning(
-                "%s: connections.%s.arguments.%s is ignored — DiscoNet sets the "
+                "%s: connections.%s.arguments.%s is ignored — the Collector sets the "
                 "session's init commands itself. A device that needs a second "
                 "'enable' after login wants custom: {%s: true} instead.",
                 device.name, name, key, DOUBLE_ENABLE_KEY,
@@ -4411,8 +4411,8 @@ def os_mismatch_hint(declared: str, detected: str, dialog: str) -> str:
         proof = f"`{IDENTIFY_COMMAND}` names {label}"
     return (
         f"the testbed declares os: {declared}, but {proof}. Set os: {detected} "
-        f"in the testbed — `disconet finalize` does it, and drops a double_enable "
-        f"that does not belong on that platform"
+        f"in the testbed — `disconet-collector finalize` does it (collect applies it "
+        f"after the run), and drops a double_enable that does not belong on that platform"
     )
 
 
@@ -4816,11 +4816,11 @@ def relay_connection(device, known_hosts: Path | str | None) -> RelayPlan | str:
     if proxy_names(device):
         return RELAY_BEHIND_JUMP_HOST
     if connection.get("command"):
-        return "the connection is a literal `command:`, which DiscoNet does not rewrite"
+        return "the connection is a literal `command:`, which the Collector does not rewrite"
     if not legacyssh.available():
         return (
-            "DiscoNet's own ssh client needs asyncssh, which is not installed here "
-            "(pip install asyncssh, or reinstall DiscoNet)"
+            "the Collector's own ssh client needs the asyncssh package, which is missing from "
+            "this installation; reinstall the Collector from the package or bundle you were given"
         )
     address = _connection_ip(device)
     username = login_username(device)
@@ -5080,9 +5080,10 @@ def connect_failure_hint(
             "the SSH client and the device share no algorithm, so no login was "
             "ever attempted — an older image offering only legacy crypto"
             + (f". The device offered: {offer}" if offer else "")
-            + ". Add ssh_options to this device's connection, in the '+' form so "
-            "that modern devices in the same testbed keep working (testbed.yaml "
-            "carries a worked example on R1)"
+            + ". Run collect without --no-legacy-ssh, which adds the algorithms the device "
+            "offered by itself, or add ssh_options to this device's connection in the "
+            "testbed, in the '+' form (for example -o KexAlgorithms=+diffie-hellman-group14-sha1 "
+            "-o HostKeyAlgorithms=+ssh-rsa)"
         )
     if (
         not double_enable_used
@@ -6645,7 +6646,7 @@ def _run_device(
         outcome.connect_log = _unicon_log_path(device, transcript_path)
         log.warning(
             "%s: logged in again as %s and collected under it; the testbed still "
-            "declares os: %s, which `disconet finalize` corrects",
+            "declares os: %s, which `disconet-collector finalize` corrects",
             device.name, os_name, declared,
         )
 
@@ -7579,8 +7580,8 @@ def run_collect(
         raise CollectionError(f"the crawl fence is a list of subnets: {exc}") from exc
     if crawl and not fence:
         raise CollectionError(
-            "--crawl needs a fence: the subnets the address file declared (kept in "
-            "the estate plan) or --crawl-scope. A crawl with no fence would log into "
+            "--crawl needs a fence: the subnets given with --crawl-scope. "
+            "A crawl with no fence would log into "
             "whatever the neighbours name, which may not be yours."
         )
     crawl_record = (
@@ -8641,8 +8642,8 @@ class Snapshot:
         manifest_path = root / "manifest.json"
         if not manifest_path.is_file():
             raise CollectionError(
-                f"{root} is not a DiscoNet snapshot (no manifest.json). "
-                f"Point --snapshot at a directory created by `disconet collect`."
+                f"{root} is not a collect run (no manifest.json). "
+                f"Point --snapshot at a directory `disconet-collector collect` wrote."
             )
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -8657,9 +8658,9 @@ class Snapshot:
             # document of a network that answered nothing rather than an error.
             raise CollectionError(
                 f"{root} holds no device output of its own: its files were pruned "
-                f"after ingest (--db-only), and {where} is missing or does not hold this run. "
-                f"Point --db at the estate database it was collected into; "
-                f"`disconet db list --db PATH` shows the runs a database holds."
+                f"after they were stored in the estate database, and {where} is missing or does "
+                f"not hold this run. Put the estate database it was collected into back beside "
+                f"the snapshot directories."
             )
         return snapshot
 
@@ -8677,8 +8678,7 @@ class Snapshot:
         # not create an empty estate database at the wrong path.
         if not Path(db).is_file():
             raise CollectionError(
-                f"there is no estate database at {db}. `disconet db list` shows "
-                f"the runs the estate's database holds."
+                f"there is no estate database at {db}."
             )
         try:
             connection = store.open_existing(db)
@@ -8688,8 +8688,7 @@ class Snapshot:
         if manifest is None:
             connection.close()
             raise CollectionError(
-                f"the estate database at {db} holds no run called '{snapshot_id}'. "
-                f"`disconet db list` shows the ones it does have."
+                f"the estate database at {db} holds no run called '{snapshot_id}'."
             )
         if root is None:
             # Read as `db forget` reads it: an older ingest's relative root

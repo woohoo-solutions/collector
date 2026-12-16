@@ -1302,7 +1302,8 @@ class TestAnEmptyUsername(DoubleEnableTestCase):
         result = self.collect(device)
         self.assertFalse(result.connected)
         self.assertIn("DISCONET_USERNAME", result.error)
-        self.assertIn("estates/<name>/.env", result.error)
+        self.assertIn("Set DISCONET_USERNAME in the environment before running collect", result.error)
+        self.assertNotIn(".env", result.error)
         self.assertEqual(device.connect_kwargs, [])
 
     def test_a_secret_string_username_is_read_through_its_plaintext(self):
@@ -1714,7 +1715,7 @@ class TestTheCredentialSetIsRecorded(unittest.TestCase):
 
         self.assertEqual(device.commands, [])
         self.assertIn("%ENV{DISCONET_USERNAME_3} resolved to nothing", outcome.error)
-        self.assertIn("Set DISCONET_USERNAME_3 in .env", outcome.error)
+        self.assertIn("Set DISCONET_USERNAME_3 in the environment", outcome.error)
 
         first = _collect_device(device, POLICY, Path(tempfile.mkdtemp()), credential_set="1")
         self.assertIn("%ENV{DISCONET_USERNAME} resolved to nothing", first.error)

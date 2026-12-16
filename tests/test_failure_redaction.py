@@ -624,14 +624,31 @@ class ARunStoppedByADefectSaysSoWithoutTheSecret(RunCollectTestCase):
             code = cli.main(["collect"])
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def test_a_defect_that_reaches_the_command_line_prints_a_redacted_traceback_and_exits_1(self):
-        code, stdout, stderr = self.main(RuntimeError(f"worker failed on '{COMMUNITY_LINE}'"))
-        self.assertEqual(code, 1)
-        self.assertEqual(holding(stdout + stderr), [])
-        self.assertIn("Traceback (most recent call last):", stderr)
-        self.assertIn("ValueError: cannot read 'enable secret", stderr)
-        self.assertIn("RuntimeError: worker failed on 'snmp-server community", stderr)
-        self.assertRegex(stderr, r'File ".*test_failure_redaction\.py", line \d+, in command')
+    def test_a_defect_that_reaches_the_command_line_writes_a_redacted_traceback_to_a_file_and_exits_70(self):
+        # 0.5: the terminal gets one line naming the file; the traceback, with
+        # the exception's words redacted as before, is in that file.
+        import os
+        import re
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            previous = os.getcwd()
+            os.chdir(folder)
+            try:
+                code, stdout, stderr = self.main(RuntimeError(f"worker failed on '{COMMUNITY_LINE}'"))
+            finally:
+                os.chdir(previous)
+            self.assertEqual(code, cli.EXIT_INTERNAL)
+            self.assertEqual(stderr, "")
+            self.assertNotIn("Traceback", stdout)
+            found = re.search(r"^Internal error; details written to (\S+)$", stdout, re.MULTILINE)
+            self.assertTrue(found, stdout)
+            report = Path(found.group(1)).read_text(encoding="utf-8")
+        self.assertEqual(holding(stdout + stderr + report), [])
+        self.assertIn("Traceback (most recent call last):", report)
+        self.assertIn("ValueError: cannot read 'enable secret", report)
+        self.assertIn("RuntimeError: worker failed on 'snmp-server community", report)
+        self.assertRegex(report, r'File ".*test_failure_redaction\.py", line \d+, in command')
 
     def test_what_a_library_under_the_collector_logs_to_the_terminal_is_redacted_whole(self):
         root = logging.getLogger()
@@ -652,9 +669,11 @@ class ARunStoppedByADefectSaysSoWithoutTheSecret(RunCollectTestCase):
         self.assertIn("got: enable secret", printed)
         self.assertIn("host keys: strict, pinned in known_hosts", printed)
 
-    def test_an_interrupt_is_still_an_interrupt(self):
-        with self.assertRaises(KeyboardInterrupt):
-            self.main(KeyboardInterrupt())
+    def test_an_interrupt_is_said_in_one_line_with_exit_130_and_no_traceback(self):
+        code, stdout, stderr = self.main(KeyboardInterrupt())
+        self.assertEqual(code, cli.EXIT_INTERRUPTED)
+        self.assertIn("Interrupted; nothing more was done.", stdout)
+        self.assertNotIn("Traceback", stdout + stderr)
 
 
 if __name__ == "__main__":

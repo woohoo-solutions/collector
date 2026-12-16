@@ -378,7 +378,7 @@ class TheRoundTripHoldsExactlyTheCollection(ExportFixture):
     def test_the_testbed_keeps_references_usernames_and_addresses_and_counts_what_it_replaced(self):
         result = self.exported()
         text = contents(result.path)[f"{SNAPSHOT_ID}/testbed.yaml"].decode("utf-8")
-        self.assertTrue(text.startswith("# Testbed exported by DiscoNet"))
+        self.assertTrue(text.startswith("# Testbed exported by the Collector"))
         self.assertIn("comments are dropped", text)
         tree = yaml.safe_load(text)
         self.assertEqual(tree["testbed"]["credentials"]["default"],
@@ -844,7 +844,8 @@ class TheSignatureIsChecked(ExportFixture):
         with mock.patch.dict(sys.modules, blocked):
             with self.assertRaises(signing.SigningError) as caught:
                 signing.load_or_create(self.key_b)
-            self.assertIn("pip install cryptography", str(caught.exception))
+            self.assertIn("reinstall it from the package or bundle you were given", str(caught.exception))
+            self.assertNotIn("pip install", str(caught.exception))
             self.assertTrue(export.verify_archive(unsigned.path).ok)
             self.assert_fails(export.verify_archive(signed.path), "cryptography")
 
@@ -1438,8 +1439,10 @@ class TheCommandLine(ExportFixture):
                                   "--output", str(archive))
         self.assertEqual(code, 0, said)
         for words in (str(archive), "SHA-256:", f"{REDACTED_VALUES} credential value(s) replaced",
-                      "rbt-ald-pe1/raw/show_clock.txt", "age -r", "docs/RUN-GUIDE.md"):
+                      "rbt-ald-pe1/raw/show_clock.txt", "age -r"):
             self.assertIn(words, said)
+        # A document that is not installed with the Collector is not named.
+        self.assertNotIn("RUN-GUIDE", said)
         self.assertNotIn("Public key", said)
         code, said = self.run_cli("verify", str(archive))
         self.assertEqual(code, 0, said)

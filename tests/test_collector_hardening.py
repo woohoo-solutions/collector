@@ -225,7 +225,7 @@ class TestThePinFile(unittest.TestCase):
 
         self.assertEqual(stat.S_IMODE(self.pins.stat().st_mode), 0o600)
         text = self.pins.read_text()
-        self.assertIn("# R1: pinned by DiscoNet", text)
+        self.assertIn("# R1: pinned by the Collector", text)
         self.assertIn(f"192.0.2.10 ssh-ed25519 {ED25519_LINE_KEY}\n", text)
         self.assertTrue(hostkeys.is_pinned(self.pins, "192.0.2.11"))
 

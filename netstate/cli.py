@@ -62,7 +62,7 @@ PYATS_MODULES = {"pyats", "genie", "unicon"}
 PROGRAM = "disconet-collector"
 DEFAULT_TESTBED = "testbed.yaml"
 
-EXIT_OK = 0
+EXIT_COMPLETE = 0
 EXIT_PARTIAL = 1
 EXIT_REFUSED = 2
 EXIT_NOTHING = 3
@@ -914,7 +914,7 @@ def _collect(args: argparse.Namespace) -> int:
         if not wanted:
             _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
-            return EXIT_OK
+            return EXIT_COMPLETE
         names, gone = merge.current_names(base, wanted, set(testbed.devices)) if testbed.devices else \
             ({name: name for name in wanted}, [])
         if gone:
@@ -1011,7 +1011,16 @@ def _collect(args: argparse.Namespace) -> int:
             say_plan(changed_only=True)
     _ensure_credentials(testbed, interactive)
 
-    progress = runreport.Progress(_out, total=len(devices or [n for n in testbed.devices if n not in testbed.jump_hosts]))
+    resilience = Resilience.collector(
+        login_interval=max(0.0, args.login_interval),
+        connect_retries=max(0, args.connect_retries),
+        jump_host_sessions=args.jump_host_sessions,
+    )
+    progress = runreport.Progress(
+        _out, total=len(devices or [name for name in testbed.devices if name not in testbed.jump_hosts]),
+        will_retry=lambda result: bool(getattr(result, "transient", None))
+        and getattr(result, "attempts", 1) <= resilience.retries_for(result.transient),
+    )
     _out()
     interrupted = False
     manifest: dict[str, Any] | None = None
@@ -1051,11 +1060,7 @@ def _collect(args: argparse.Namespace) -> int:
             # with: one device alone first, logins stopped after two
             # refusals in a row, transient failures tried again, logins
             # paced, a TCP probe before a login, a session looked after.
-            resilience=Resilience.collector(
-                login_interval=max(0.0, args.login_interval),
-                connect_retries=max(0, args.connect_retries),
-                jump_host_sessions=args.jump_host_sessions,
-            ),
+            resilience=resilience,
             # One line per finished device, and a second Ctrl-C abandons.
             notify=progress,
             drain_patience=0,
@@ -1066,7 +1071,7 @@ def _collect(args: argparse.Namespace) -> int:
         _out(f"Refused: {exc}")
         return EXIT_REFUSED
     except CollectionError as exc:
-        _out(f"Collection failed: {_in_our_words(str(exc))}")
+        _out(f"Collection failed: {exc}")
         return EXIT_REFUSED
 
     root = progress.snapshot_root
@@ -1177,7 +1182,7 @@ def _collect(args: argparse.Namespace) -> int:
         _out(f"Next: {retry}")
         return EXIT_PARTIAL
     _out(f"Next: {export}")
-    return EXIT_PARTIAL if state == "partial" else EXIT_OK
+    return EXIT_PARTIAL if state == "partial" else EXIT_COMPLETE
 
 
 def _leave(code: int, progress: Any) -> int:
@@ -1187,16 +1192,6 @@ def _leave(code: int, progress: Any) -> int:
         sys.stderr.flush()
         _hard_exit(code)
     return code
-
-
-def _in_our_words(text: str) -> str:
-    """An engine refusal, worded for the product that shares the engine, in the Collector's words."""
-    for theirs, ours in (
-        ("a DiscoNet snapshot", "a collect run"), ("`disconet collect`", f"`{PROGRAM} collect`"),
-        ("DiscoNet", "the Collector"),
-    ):
-        text = text.replace(theirs, ours)
-    return text
 
 
 def _finalize_after(testbed: Path, snapshot: Path) -> tuple[list[str], dict[str, str]]:
@@ -1211,7 +1206,9 @@ def _finalize_after(testbed: Path, snapshot: Path) -> tuple[list[str], dict[str,
     report = done.report
     if not report.written:
         return [], {}
-    lines = [f"  Testbed:  {report.changed} correction(s) written to {done.testbed} from this run"
+    what = f"{report.changed} correction(s) written to {done.testbed}" if report.changed else \
+        f"{done.testbed} brought in line with what the devices answered"
+    lines = [f"  Testbed:  {what} from this run"
              + (f"; the file as it was is {report.backup}" if report.backup else "")]
     changes = testbedgen.report_lines(report)
     lines += [f"            {line}" for line in changes[:12]]
@@ -1271,7 +1268,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     # OSError too: the backstop for an I/O failure the engine did not turn
     # into a refusal, so the operator reads a refusal and exit 2, not a traceback.
     except (CollectionError, OSError) as exc:
-        _out(f"Export refused: {_in_our_words(str(exc))}")
+        _out(f"Export refused: {exc}")
         _out("  Nothing was written.")
         return EXIT_REFUSED
 
@@ -1304,7 +1301,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         shipped = merge.read_manifest(args.snapshot)
         again = runreport.retry_names(shipped)
         if again and not warnings:
-            _out(f"  Note:     {runreport.count_line(shipped)}. `{PROGRAM} collect --retry-failed` collects "
+            _out(f"  Devices:  {runreport.count_line(shipped)}. `{PROGRAM} collect --retry-failed` collects "
                  f"the {len(again)} other(s) again and merges them, if you want them in the archive")
     except merge.MergeError:
         pass
@@ -1315,7 +1312,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     _out(f"  Next: {exports.NEXT_STEP}, e.g.")
     _out(f"        age -r <their age public key> -o {result.path}.age {result.path}")
     _out()
-    return EXIT_OK
+    return EXIT_COMPLETE
 
 
 def _warn_not_whole(warnings: Sequence[str]) -> None:
@@ -1371,7 +1368,7 @@ def cmd_support_bundle(args: argparse.Namespace) -> int:
     _out("  Nothing was sent. Read it if you wish (tar -tzf lists it, tar -xzf unpacks it), then")
     _out("  send the file to your contact yourself.")
     _out()
-    return EXIT_OK
+    return EXIT_COMPLETE
 
 
 # --- verify ------------------------------------------------------------------
@@ -1400,16 +1397,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
-class _QuietTerminal(logging.Filter):
-    """Keeps a run's log off the terminal while `collect` prints a line per device instead."""
-
-    quiet = False
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not self.quiet or record.levelno >= logging.CRITICAL
+_QUIET = False
 
 
-_QUIET = _QuietTerminal()
+def _terminal_filter() -> logging.Filter:
+    """The terminal's one filter: everything printed is redacted, and a quiet `collect` prints no log at all."""
+    from netstate.collector import RedactingFilter
+
+    class TerminalFilter(RedactingFilter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if _QUIET and record.levelno < logging.CRITICAL:
+                return False
+            return super().filter(record)
+
+    return TerminalFilter(whole=True)
 
 
 def _setup_logging(verbose: bool, quiet: bool = False) -> None:
@@ -1433,12 +1434,11 @@ def _setup_logging(verbose: bool, quiet: bool = False) -> None:
     # goes through the redaction of failure text first.
     from netstate.collector import RedactingFilter
 
-    _QUIET.quiet = quiet and not verbose
+    global _QUIET
+    _QUIET = quiet and not verbose
     for handler in logging.getLogger().handlers:
         if not any(isinstance(present, RedactingFilter) for present in handler.filters):
-            handler.addFilter(RedactingFilter(whole=True))
-        if _QUIET not in handler.filters:
-            handler.addFilter(_QUIET)
+            handler.addFilter(_terminal_filter())
 
 
 @contextlib.contextmanager

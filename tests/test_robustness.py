@@ -523,6 +523,47 @@ class ATransientFailureIsTriedAgainAndARefusalIsNot(RobustRunTestCase):
         self.assertNotIn("connect_attempts", manifest["devices"]["R1"])
         self.assertEqual(manifest["summary"]["devices_connected"], 3)
 
+    def test_whoever_watches_the_run_is_told_of_the_canary_the_wait_and_each_attempt(self):
+        """0.5 operator experience: `notify` carries what the terminal prints, over the real login path."""
+        from netstate import runreport
+
+        self.answering("R1")
+        self.add("R2", PORT_CLOSED, "R2#\n", errors=[CONNECT_FAILED, None])
+        self.answering("R3")
+        events: list[tuple[str, dict]] = []
+        said: list[str] = []
+        progress = runreport.Progress(said.append)
+
+        def notify(event, data):
+            events.append((event, data))
+            progress(event, data)
+
+        manifest = self.run_collect(workers=1, notify=notify)
+        self.assertEqual(manifest["summary"]["devices_connected"], 3)
+        kinds = [event for event, _data in events]
+        self.assertEqual(kinds[0], "started")
+        self.assertEqual(kinds.count("canary"), 1)
+        self.assertEqual(events[kinds.index("canary")][1]["name"], "R1")
+        [wait] = [data for event, data in events if event == "retry-wait"]
+        self.assertEqual((wait["names"], wait["seconds"]), (["R2"], 10.0))
+        # R2 is reported once per attempt, and the wait is said between the two.
+        attempts = [data["result"] for event, data in events if event == "device" and data["result"].name == "R2"]
+        self.assertEqual([result.connected for result in attempts], [False, True])
+        self.assertTrue(any(line.startswith("Logging in to R1 alone first") for line in said), said)
+        failed = next(line for line in said if "R2 FAILED" in line)
+        self.assertIn("(will be tried again at the end)", failed)
+        waiting = next(index for index, line in enumerate(said) if line.startswith("Waiting 10 s, then trying 1 device(s) again"))
+        self.assertTrue(said[waiting + 1].startswith("[again] R2 ok"), said)
+        self.assertEqual(sum(line.startswith("[3/3]") for line in said), 1)
+
+    def test_logins_stopped_reaches_whoever_watches(self):
+        for number in range(1, 4):
+            self.refusing(f"R{number}")
+        events: list[tuple[str, dict]] = []
+        manifest = self.run_collect(notify=lambda event, data: events.append((event, data)))
+        [stopped] = [data["line"] for event, data in events if event == "logins-stopped"]
+        self.assertEqual([stopped], manifest["logins_stopped"])
+
     def test_the_waits_grow_and_the_attempts_stop_at_two_more(self):
         self.answering("R1")
         busy = self.add("R2", PORT_CLOSED, PORT_CLOSED, PORT_CLOSED, errors=[CONNECT_FAILED] * 5)
@@ -1722,7 +1763,7 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
     def collect(self, *flags):
         with tempfile.TemporaryDirectory() as tmp:
             testbed = Path(tmp) / "testbed.yaml"
-            testbed.write_text("devices: {}\n", encoding="utf-8")
+            testbed.write_text("devices:\n  R1:\n    os: iosxe\n", encoding="utf-8")
             manifest = {
                 "snapshot_id": "20261215T000000Z", "devices": {},
                 "summary": {"devices_connected": 0, "devices_total": 0, "commands_failed": 0},
@@ -1732,7 +1773,7 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
                     mock.patch("netstate.collector.missing_clients", return_value=[]), \
                     mock.patch.object(cli, "_out") as out:
                 cli.cmd_collect(cli.build_parser().parse_args(
-                    ["collect", "--testbed", str(testbed), "--base-dir", tmp, *flags]
+                    ["collect", "--testbed", str(testbed), "--base-dir", tmp, "--yes", "--no-finalize", *flags]
                 ))
             return run.call_args.kwargs["resilience"], [call.args[0] for call in out.call_args_list if call.args]
 
@@ -1752,7 +1793,7 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
     def test_not_attempted_is_said_apart_from_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:
             testbed = Path(tmp) / "testbed.yaml"
-            testbed.write_text("devices: {}\n", encoding="utf-8")
+            testbed.write_text("devices:\n  R1:\n    os: iosxe\n", encoding="utf-8")
             device = {"os": "iosxe", "commands": [], "error": "x", "connect_log": None}
             manifest = {
                 "snapshot_id": "20261215T000000Z",
@@ -1768,12 +1809,15 @@ class TheCommandLinePassesThePolicy(unittest.TestCase):
                     mock.patch("netstate.collector.missing_clients", return_value=[]), \
                     mock.patch.object(cli, "_out") as out:
                 status = cli.cmd_collect(cli.build_parser().parse_args(
-                    ["collect", "--testbed", str(testbed), "--base-dir", tmp]))
+                    ["collect", "--testbed", str(testbed), "--base-dir", tmp, "--yes", "--no-finalize"]))
         printed = [call.args[0] for call in out.call_args_list if call.args]
         self.assertEqual(status, 1)
-        self.assertTrue(any(
-            "2 device(s) not attempted (logins stopped), 1 device(s) unreachable" in line for line in printed
-        ), printed)
+        self.assertTrue(any("1 of 4 device(s) collected, 1 failed, 2 not attempted" in line for line in printed),
+                        printed)
+        # Each under its own cause, with the devices to paste.
+        self.assertIn("  not-attempted: 2 device(s), no login was tried, to spare the account", printed)
+        self.assertIn("    Devices: R3,R4", printed)
+        self.assertIn("    Devices: R2", printed)
 
     def test_the_flags(self):
         passed, _ = self.collect("--login-interval", "0", "--connect-retries", "0", "--jump-host-sessions", "1")

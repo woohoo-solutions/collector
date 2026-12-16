@@ -251,9 +251,9 @@ def connect(path: Path | str) -> sqlite3.Connection:
     if stored is not None and stored > SCHEMA_VERSION:
         connection.close()
         raise SchemaTooNew(
-            f"{path} was written by a newer DiscoNet (schema version {stored}; "
-            f"this one reads up to {SCHEMA_VERSION}). Upgrade DiscoNet, or point "
-            f"--db at another file."
+            f"{path} was written by a newer release (schema version {stored}; "
+            f"this one reads up to {SCHEMA_VERSION}). Upgrade the Collector, or move that "
+            f"file out of the snapshot directory."
         )
     connection.executescript(SCHEMA)
     _migrate(connection, stored)

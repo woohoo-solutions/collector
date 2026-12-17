@@ -1048,6 +1048,28 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         self.assertFalse(RefusalCount(0).refused("a", "R1"))
 
 
+def _a_loopback_that_refuses() -> str:
+    """The loopback address on which this host answers a closed port with a reset.
+
+    WSL2 in mirrored networking mode hands all of 127.0.0.0/8 to Windows, which
+    lets a connect to a closed port time out instead of refusing it, even to a
+    port Linux holds; ::1 stays Linux's own. What the test proves is how the
+    Collector treats a real refusal, not which loopback a host refuses on.
+    Where neither refuses, 127.0.0.1 is returned and the test fails as before.
+    """
+    import socket
+
+    for address in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((address, 1), timeout=1):
+                pass
+        except ConnectionRefusedError:
+            return address
+        except OSError:
+            continue
+    return "127.0.0.1"
+
+
 class ADeadAddressFailsInSeconds(RobustRunTestCase):
     def test_nothing_listening_is_its_own_failure_and_no_login_is_spawned(self):
         self.answering("R1")
@@ -1112,7 +1134,7 @@ class ADeadAddressFailsInSeconds(RobustRunTestCase):
 
     def test_a_real_closed_port_is_known_in_well_under_the_connect_timeout(self):
         self.probe.side_effect = probe.probe_outcome
-        self.add("R1", connection={"protocol": "ssh", "ip": "127.0.0.1", "port": 1})
+        self.add("R1", connection={"protocol": "ssh", "ip": _a_loopback_that_refuses(), "port": 1})
         started = time.monotonic()
         manifest = self.run_collect(workers=1, allow_telnet=False, resilience=self.resilience(connect_retries=0))
         self.assertLess(time.monotonic() - started, 5)

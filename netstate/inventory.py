@@ -778,7 +778,7 @@ def read_address_file(path: Path | str) -> AddressFile:
     if not found.hosts and not found.networks:
         raise InventoryError(
             f"no IPv4 addresses or subnets found in {path}. Expected one address "
-            f"or one subnet (192.0.2.0/28) per line, or a column of them in a sheet."
+            f"or one subnet (192.0.2.0/28) per line, or a column of them in a sheet"
         )
     log.info("%s read from %s", found.describe(), path)
     return found
@@ -807,7 +807,7 @@ def read_hosts(path: Path | str) -> list[Host]:
     if not hosts:
         raise InventoryError(
             f"no IPv4 addresses found in {path}. Expected one address per line, "
-            f"or a column of them in a sheet."
+            f"or a column of them in a sheet"
         )
     log.info("%d address(es) read from %s", len(hosts), path)
     return hosts

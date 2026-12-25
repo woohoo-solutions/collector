@@ -949,7 +949,7 @@ IOS = replace(
     colour_dark="#22d3ee",
     version_markers=("cisco ios software",),
     # The SSH banner is the same `Cisco-1.25` as IOS-XE's, which the wizard
-    # already reads as IOS-XE; finalize corrects the key from `show version`.
+    # already reads as IOS-XE. That declaration is left as it is (stands_in_for).
     ssh_banner_hints=(),
     # An ISR G2's `GigabitEthernet0/0` is its first front-panel port.
     internal_names=("GigabitEthernet0",),

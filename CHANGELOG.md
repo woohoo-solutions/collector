@@ -99,6 +99,11 @@ the new position explicitly.
   Short of that, `allow_legacy_ssh` / `allow_telnet` under a device's or the
   testbed's `custom:` decide for that device either way, so `false` switches
   a way in off for one device.
+- **`--no-telnet` covers a testbed that names Telnet itself.** A device with
+  `protocol: telnet`, a literal `telnet` command, or a jump host logged into
+  over Telnet is reported (`telnet-off`) and nothing is sent to it. The next
+  command a run prints, `--retry-failed` included, repeats the run's
+  `--no-legacy-ssh`, `--no-telnet` and `--strict-host-keys`.
 - **The order is fixed: SSH, SSH with the legacy algorithms the device
   offered, the Collector's own SSH client, Telnet last.** Telnet is tried
   only after every SSH route failed before a credential was sent; never after
@@ -301,7 +306,7 @@ keeps its two values and its meaning.
   are listed. Then each cause with a short code (`auth`, `not-attempted`,
   `no-answer`, `timeout`, `closed`, `negotiation`, `host-key`,
   `host-key-changed`, `os-mismatch`, `enable`, `jump-host`, `no-credential`, `line-password`,
-  `no-client`, `testbed`, `interrupted`, `internal`, `other`, and for
+  `telnet-off`, `no-client`, `testbed`, `interrupted`, `internal`, `other`, and for
   devices that were logged in to `session-lost`, `command-timeout`,
   `command-failed`), one line on what to do, and the devices as a list that
   pastes into `--devices` (quoted for the shell where a name needs it).

@@ -168,7 +168,8 @@ Collector does not recognise, so a credential is not sent in clear to a
 device that had already been offered it over SSH. A reviewer should read the
 rule as it is: a device that offers SSH can still be logged into over Telnet
 when its SSH could not be used and its TCP/23 is open. `--no-telnet` rules
-that out.
+that out, and also refuses, before anything is sent, a device the testbed
+itself reaches over Telnet.
 
 Before a login, a directly reached device is asked once over TCP on port 22
 and, where Telnet could be the way in, port 23: a connect, nothing sent,

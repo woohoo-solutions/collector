@@ -261,6 +261,37 @@ class TheTestbedCanSwitchAWayInOffForOneDevice(LadderTestCase):
         testbed = SimpleNamespace(custom={"allow_telnet": True})
         self.assertFalse(collector.opted_in(RecordingDevice(testbed=testbed), "allow_telnet", False, never=True))
 
+    def test_the_run_s_no_covers_a_testbed_that_names_telnet_itself(self):
+        # Found preparing the first lab run: --no-telnet stopped the fallback
+        # only, and a block `init` had written as `protocol: telnet` was
+        # logged into in clear all the same.
+        jump = SimpleNamespace(name="jh", connections={"cli": {"protocol": "telnet", "ip": "192.0.2.9"}})
+        behind = SimpleNamespace(devices={"jh": jump})
+        for connection, testbed in (
+            ({"protocol": "telnet", "ip": ADDRESS}, None),
+            ({"protocol": "TELNET", "ip": ADDRESS, "port": 2001}, None),
+            ({"command": f"telnet {ADDRESS}"}, None),
+            ({"command": f"ssh -t bastion /usr/bin/telnet {ADDRESS}"}, None),
+            ({"protocol": "ssh", "ip": ADDRESS, "proxy": [{"device": "h", "command": f"telnet {ADDRESS}"}]}, None),
+            ({"protocol": "ssh", "ip": ADDRESS, "proxy": "jh"}, behind),
+        ):
+            with self.subTest(connection=connection):
+                device = self.device("sw-1#\n", errors=[None], connection=connection,
+                                     custom={"allow_telnet": True}, testbed=testbed)
+                outcome = self.collect(device, allow_telnet=False, no_telnet=True)
+                self.assertFalse(outcome.connected)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+                self.assertIn("--no-telnet rules telnet out", outcome.error)
+                self.patched["port_answers"].assert_not_called()
+
+    def test_a_declared_telnet_device_is_still_reached_where_the_run_did_not_say_never(self):
+        # allow_telnet False alone is the engine's default, not a no.
+        device = self.device("sw-1#\n", errors=[None], connection={"protocol": "telnet", "ip": ADDRESS})
+        self.assertTrue(self.collect(device, allow_telnet=False).connected)
+        for command in ("ssh telnet-gw.example", "ssh -l netops 192.0.2.1"):
+            self.assertIsNone(collector.declared_telnet(self.device(connection={"command": command})))
+
     def test_merely_not_asking_still_lets_custom_switch_it_on_as_it_always_did(self):
         # The engine's own default, for a caller that is not the command line.
         device = self.device(PORT_CLOSED, "sw-1#\n", errors=[CONNECT_FAILED, None], custom={"allow_telnet": True})

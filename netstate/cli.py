@@ -880,6 +880,19 @@ def _base_flag(args: argparse.Namespace) -> str | None:
     return None if str(args.base_dir) == DEFAULT_BASE_DIR else f"--base-dir {args.base_dir}"
 
 
+def _access_flags(args: argparse.Namespace) -> list[str]:
+    """The run's own restrictions, for the next command it prints.
+
+    They are not remembered between runs: a suggested command without them
+    would log in over telnet, or pin a key unasked, after a run that said no.
+    """
+    return [flag for flag, given in (
+        ("--no-legacy-ssh", args.no_legacy_ssh),
+        ("--no-telnet", args.no_telnet),
+        ("--strict-host-keys", args.strict_host_keys),
+    ) if given]
+
+
 def _retry_base(args: argparse.Namespace) -> Any:
     """The run `--retry-failed` goes back to."""
     from netstate import merge
@@ -1242,7 +1255,7 @@ def _collect(args: argparse.Namespace) -> int:
         kept = progress.snapshot_root
         if kept is not None and (kept / "manifest.json").is_file():
             _out(f"  The {len(progress.finished)} device(s) that finished before it are kept in {kept}.")
-            _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', _base_flag(args))}")
+            _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', *_access_flags(args), _base_flag(args))}")
         return code
 
     root = progress.snapshot_root
@@ -1258,7 +1271,7 @@ def _collect(args: argparse.Namespace) -> int:
         _out()
         _out("Interrupted before any device finished; nothing was collected."
              + (f" The run's log is {root / 'collect.log'}." if root is not None else ""))
-        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', _base_flag(args))}")
+        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', *_access_flags(args), _base_flag(args))}")
         return _leave(EXIT_INTERRUPTED, progress)
 
     # A retry and the run it went back to become one result.
@@ -1340,7 +1353,7 @@ def _collect(args: argparse.Namespace) -> int:
         _out(line)
     _out()
 
-    retry = _command_line("collect", f"--testbed {args.testbed}", "--retry-failed", _base_flag(args))
+    retry = _command_line("collect", f"--testbed {args.testbed}", "--retry-failed", *_access_flags(args), _base_flag(args))
     export = _command_line("export", _base_flag(args))
     again = len(runreport.retry_names(result))
     if interrupted and not again:
@@ -1354,7 +1367,7 @@ def _collect(args: argparse.Namespace) -> int:
         return _leave(EXIT_INTERRUPTED, progress)
     if state == "nothing":
         _out("No device was reached; nothing was collected. Fix the cause above, then:")
-        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', _base_flag(args))}")
+        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', *_access_flags(args), _base_flag(args))}")
         return EXIT_NOTHING
     if again:
         _out(f"The {again} device(s) above can be collected again on their own and merged into this result.")

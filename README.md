@@ -343,7 +343,7 @@ For each device the Collector tries, in this fixed order:
    login in clear.
 
 A device the testbed declares as `protocol: telnet` is logged into over
-Telnet directly.
+Telnet directly, unless the run has `--no-telnet`.
 
 Which rung reached each device is recorded in the manifest and shown in the
 summary's `Reached` column. Three flags narrow this for a run:
@@ -351,8 +351,11 @@ summary's `Reached` column. Three flags narrow this for a run:
 | Flag | Effect |
 |---|---|
 | `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. A device that needs legacy algorithms is reported, and is not sent to Telnet instead. |
-| `--no-telnet` | Rung 4 is never tried. |
+| `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet (`protocol: telnet`, a literal `telnet` command, a jump host logged into over Telnet) is reported as `telnet-off` with nothing sent to it. |
 | `--strict-host-keys` | Each new host key is shown at the terminal and pinned only when you type `y`; where nobody is there to ask, it is refused. |
+
+These flags are not remembered: give them again on every run, a
+`--retry-failed` included. The next command a run prints carries them.
 
 `--no-legacy-ssh` and `--no-telnet` are final for the run. Without them,
 `allow_legacy_ssh: false` or `allow_telnet: false` under `custom:` in the
@@ -553,6 +556,7 @@ devices as a list that pastes into `--devices`:
 | `os-mismatch` | the testbed's `os:` is wrong for the device (corrected after the run) |
 | `enable` | logged in, but privileged mode was not reached |
 | `jump-host` | the login ended at the jump host, or the device behind it never answered |
+| `telnet-off` | the testbed reaches the device over Telnet and the run has `--no-telnet`: nothing was sent to it |
 | `no-client` | no `ssh` or `telnet` program on this machine |
 | `testbed` | the device's block in the testbed cannot be used |
 | `interrupted` | the run was stopped before this device |

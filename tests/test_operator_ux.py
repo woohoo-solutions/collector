@@ -494,6 +494,22 @@ class TheSummary(OperatorCase):
                          f"--base-dir {self.base}")
         self.assertIn(f"To send what there is now instead: disconet-collector export --base-dir {self.base}", said)
 
+    def test_the_next_command_repeats_the_restrictions_the_run_was_given(self):
+        # Pasted as printed, a retry without them would go over telnet or pin
+        # a key unasked, after a run that ruled both out.
+        self.fail_some()
+        flags = ("--no-legacy-ssh", "--no-telnet", "--strict-host-keys")
+        for given in (flags, flags[1:], ()):
+            with self.subTest(given=given):
+                _, said = self.collect(*given)
+                last = said.rstrip().splitlines()[-1]
+                self.assertIn("--retry-failed", last)
+                self.assertEqual([flag for flag in flags if flag in last], list(given))
+        self.behaviour = {name: (lambda name, root: unreached(name, AUTH_REFUSED)) for name in ("R1", "R2", "R3", "R4")}
+        code, said = self.collect("--no-telnet")
+        self.assertEqual(code, cli.EXIT_NOTHING, said)
+        self.assertIn("--no-telnet", said.rstrip().splitlines()[-1])
+
     def test_failures_txt_holds_every_message_in_full(self):
         self.fail_some()
         long_error = AUTH_REFUSED + " " + "the dialog said so, " * 30

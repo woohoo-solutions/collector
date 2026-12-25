@@ -5062,6 +5062,7 @@ CAUSE_ENABLE = "enable"                      # logged in; privileged mode or set
 CAUSE_JUMP_HOST = "jump-host"                # the login ended at a jump host, or behind it in silence
 CAUSE_NO_CREDENTIAL = "no-credential"        # the testbed resolves no username
 CAUSE_LINE_PASSWORD = "line-password"        # a password and no username, and SSH answered
+CAUSE_TELNET_OFF = "telnet-off"              # the testbed says telnet, the run says never
 CAUSE_NO_CLIENT = "no-client"                # no ssh or telnet program on this machine
 CAUSE_TESTBED = "testbed"                    # the device's block cannot be collected (os)
 CAUSE_INTERNAL = "internal"                  # a defect of the collection itself
@@ -5640,6 +5641,41 @@ def opted_in(device, key: str, flag: bool = False, never: bool = False) -> bool:
     return bool(flag)
 
 
+# `telnet` as a program in a command line: `telnet 192.0.2.1`, `/usr/bin/telnet ...`,
+# `ssh -t bastion telnet ...`. Not part of a longer word.
+TELNET_COMMAND = re.compile(r"(?:^|[\s/;|&'\"])telnet(?=[\s'\"]|$)")
+
+
+def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
+    """Where the testbed itself puts telnet on the way to this device, in words, or None.
+
+    Its own connection (`protocol: telnet`, or a literal telnet command), a
+    hop's literal command, or a jump host that is itself logged into over
+    telnet. For a run that said never (--no-telnet): each of these sends a
+    login in clear with no fallback involved.
+    """
+    connection = _cli_connection(device)
+    if connection is None or not hasattr(connection, "get"):
+        return None
+    command = connection.get("command")
+    if command:
+        # A literal command is what is spawned, whatever `protocol:` says.
+        if TELNET_COMMAND.search(str(command)):
+            return "its connection command is a telnet command"
+    elif str(connection.get("protocol") or "").lower() == TELNET:
+        return "its block in the testbed says `protocol: telnet`"
+    for entry in _connection_proxies(device):
+        if hasattr(entry, "get") and TELNET_COMMAND.search(str(entry.get("command") or "")):
+            return "a hop on the way to it is a telnet command in the testbed"
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    if hasattr(devices, "get"):
+        for name in proxy_names(device):
+            hop = devices.get(name)
+            if hop is not None and name not in seen and declared_telnet(hop, seen | {name}):
+                return f"the jump host {name} is logged into over telnet"
+    return None
+
+
 def opt_in_advice(flag: str, key: str) -> str:
     """How to switch a way in back on; ``flag`` is the option that switched it off."""
     return (
@@ -5830,6 +5866,17 @@ def _run_device(
         outcome.error = f"os '{os_name}' has an allowlist but no entry in platforms.py"
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
+        return outcome
+    # The run's never covers a testbed that names telnet itself, not only the
+    # fallback: refused here, before a probe or a login, so nothing is sent.
+    clear = declared_telnet(device) if no_telnet else None
+    if clear is not None:
+        outcome.error = (
+            f"not logged into: {clear}, and {NO_TELNET_FLAG} rules telnet out for this run. "
+            f"Nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TELNET_OFF
+        log.warning("%s: %s", device.name, outcome.error)
         return outcome
     session_setup, second_enable = _session_steps(device, platform, asked_for_second_enable)
     # What the device proved it runs before any enable was sent, when that

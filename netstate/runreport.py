@@ -45,6 +45,7 @@ ENABLE = "enable"
 JUMP_HOST = "jump-host"
 NO_CREDENTIAL = "no-credential"
 LINE_PASSWORD = "line-password"
+TELNET_OFF = "telnet-off"
 NO_CLIENT = "no-client"
 TESTBED = "testbed"
 INTERRUPTED = "interrupted"
@@ -131,6 +132,11 @@ REASONS: dict[str, tuple[str, str]] = {
         "SSH needs a username. Write `protocol: telnet` in the block of each of these devices "
         "(a line password is a telnet login), or give its credential a username. Then retry.",
     ),
+    TELNET_OFF: (
+        "the testbed reaches the device over telnet, and --no-telnet rules that out",
+        "Nothing was sent. If the device has SSH, write `protocol: ssh` in its block and retry; "
+        "if it has none, it can only be collected by a run without --no-telnet.",
+    ),
     NO_CLIENT: (
         "no ssh or telnet program on this machine",
         "Install the client the message in failures.txt names on this machine, then retry.",
@@ -170,7 +176,7 @@ REASONS: dict[str, tuple[str, str]] = {
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
     AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, LINE_PASSWORD, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
-    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
+    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, TELNET_OFF, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
     SESSION_LOST, COMMAND_TIMEOUT, COMMAND_FAILED,
 )
 

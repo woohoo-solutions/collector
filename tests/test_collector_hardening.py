@@ -2,12 +2,15 @@
 
 Four gaps, each with its own tests:
 
-a) Legacy SSH and telnet are opt-in. A refused negotiation is reported with
-   the flag that would try it; nothing is retried, no TCP/23 probe is made
-   and no telnet login is attempted without --allow-telnet.
-b) Host keys are strict: every ssh session spawned here runs against the
-   estate's own known_hosts, a first-use prompt pins only what an engineer
-   confirmed, and unicon is never let answer "yes" to an unknown key.
+a) Legacy SSH and telnet are off in the engine unless the caller asks (the
+   Collector's command line does, since 0.5; the access-policy tests hold that).
+   Off, a refused negotiation is reported with how to switch it back on;
+   nothing is retried, no TCP/23 probe is made and no telnet login is
+   attempted.
+b) Host keys, under the engine's strict policy: every ssh session spawned
+   here runs against the estate's own known_hosts, a first-use prompt pins
+   only what an engineer confirmed, and unicon is never let answer "yes" to
+   an unknown key. (The accept-new policy is held by the access-policy tests.)
 c) Redaction: -v echoes the login dialog redacted instead of unicon's raw
    stream, the testbed's own and its servers' credentials are scrubbed, and
    connect.log.tmp is created 600 and removed on every exit path.
@@ -110,7 +113,7 @@ class TestNoTelnetWithoutTheFlag(OptInTestCase):
         self.assertNotIn("port", device.connections["cli"])
         self.assertIsNone(outcome.protocol)
         self.assertIn("telnet was not tried", outcome.error)
-        self.assertIn("--allow-telnet", outcome.error)
+        self.assertIn("--no-telnet", outcome.error)
         self.assertIn("allow_telnet: true", outcome.error)
 
     def test_a_recorded_kex_refusal_is_not_retried_and_names_both_flags(self):
@@ -123,8 +126,9 @@ class TestNoTelnetWithoutTheFlag(OptInTestCase):
         self.assertIsNone(outcome.ssh_options)
         self.assertIn("share no algorithm", outcome.error)
         self.assertIn(f"not logged in again with {KEX_OPTION}", outcome.error)
-        self.assertIn("--allow-legacy-ssh", outcome.error)
-        self.assertIn("--allow-telnet", outcome.error)
+        self.assertIn("--no-legacy-ssh", outcome.error)
+        self.assertIn("allow_legacy_ssh: true", outcome.error)
+        self.assertIn("--no-telnet", outcome.error)
 
     def test_the_legacy_flag_alone_still_tries_no_telnet(self):
         device = self.device(KEX_REFUSED, SHORT_HOST_KEY, errors=[CONNECT_FAILED, CONNECT_FAILED])
@@ -176,7 +180,7 @@ class TestTheTestbedKeys(OptInTestCase):
                 self.assertFalse(collector.opted_in(device, collector.ALLOW_LEGACY_SSH_KEY))
                 outcome = self.collect(device)
                 self.assertEqual(device.commands, ["<connect>"])
-                self.assertIn("--allow-legacy-ssh", outcome.error)
+                self.assertIn("allow_legacy_ssh: true", outcome.error)
 
 
 # --------------------------------------------------------------------------
@@ -221,7 +225,7 @@ class TestThePinFile(unittest.TestCase):
 
         self.assertEqual(stat.S_IMODE(self.pins.stat().st_mode), 0o600)
         text = self.pins.read_text()
-        self.assertIn("# R1: pinned by DiscoNet", text)
+        self.assertIn("# R1: pinned by the Collector", text)
         self.assertIn(f"192.0.2.10 ssh-ed25519 {ED25519_LINE_KEY}\n", text)
         self.assertTrue(hostkeys.is_pinned(self.pins, "192.0.2.11"))
 
@@ -423,6 +427,24 @@ class TestTheRecordedOptionsLeaveThePolicyOut(OptInTestCase):
         self.assertEqual(outcome.ssh_options, KEX_OPTION)
         # The session itself kept the policy in front of what was added.
         self.assertTrue(device.connections["cli"]["ssh_options"].startswith(hostkeys.policy_options(pins)))
+
+    def test_one_password_per_login_is_the_run_s_own_option_and_recorded_nowhere(self):
+        pins = self.root / "known_hosts"
+        cli = {"protocol": "ssh", "ip": "10.0.0.12", "ssh_options": KEX_OPTION}
+        hostkeys.apply(SimpleNamespace(connections={"cli": cli}), pins, one_password=True)
+        self.assertEqual(cli["ssh_options"], f"{hostkeys.policy_options(pins)} {hostkeys.ONE_PASSWORD} {KEX_OPTION}")
+        self.assertEqual(hostkeys.without_policy(cli["ssh_options"], pins), KEX_OPTION)
+        self.assertIsNone(hostkeys.without_policy(f"{hostkeys.policy_options(pins)} {hostkeys.ONE_PASSWORD}", pins))
+        # Not asked for, as for a program that imports the engine; and never
+        # over a testbed that wants several passwords in one login.
+        for one_password, extra in (
+            (False, {}), (True, {"ssh_options": "-o NumberOfPasswordPrompts=2"}),
+            (True, {"login_creds": ["default", "second"]}),
+            (True, {"arguments": {"login_creds": ["default", "second"]}}),
+        ):
+            cli = {"protocol": "ssh", "ip": "10.0.0.12", **extra}
+            hostkeys.apply(SimpleNamespace(connections={"cli": cli}), pins, one_password=one_password)
+            self.assertNotIn(hostkeys.ONE_PASSWORD, cli["ssh_options"])
 
 
 class TestTheHostKeyAdvice(unittest.TestCase):

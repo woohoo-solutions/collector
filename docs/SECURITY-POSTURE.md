@@ -2,30 +2,60 @@
 
 For the person who reviews the Collector before it is allowed onto a network:
 what it connects to, what it reads and writes, how it handles credentials,
-what it depends on, and how to report a problem. It describes version 0.4.5
-as built into the offline bundle, on Linux. Every statement here was checked
-against the code or by observing a run; where a test holds it in place, the
-test is named, and where something was not observed, that is said.
+what it depends on, and how to report a problem. It describes version 0.5.0
+as built into the offline bundle, on Linux. Where a test holds a statement in
+place, the test is named.
 
-`README.md` (in the bundle) is the companion to this document. It lists the
-read-only rules, exactly what is sent to a device, what redaction replaces
-and what it cannot, and what an export holds. This document does not repeat
-those lists; it covers what a reviewer needs when the software is installed
-on a host of yours.
+`README.md` (in the bundle) is the operator's guide and the companion to this
+document. It lists exactly what is sent to a device, the order in which ways
+in are tried, what redaction replaces and what it cannot, and what an export
+holds. This document does not repeat those lists.
+
+## Scope and responsibility
+
+The Collector is run by the customer, against the customer's own network,
+from a host of the customer's. It reaches each device with the access that
+device already has in place, and does not restrict it:
+
+- SSH, where the device offers it;
+- SSH with the legacy algorithms an old image is limited to (SHA-1 key
+  exchange, `ssh-rsa`, CBC ciphers);
+- SSH to a device whose RSA host key is shorter than 1024 bits, which
+  OpenSSH refuses and the Collector's own client accepts;
+- Telnet, wherever no SSH route got as far as asking for a credential and
+  TCP/23 answers. That is a device with no SSH, and also one whose SSH
+  neither client could negotiate with, one that closed the SSH connection
+  before the key exchange (every VTY line in use, an access list, a
+  connection limit), and any device when the collecting host has no `ssh`
+  program.
+
+The Collector introduced none of this. Whether a device should still accept
+Telnet or a 512-bit host key is a question about the network, and it is
+answered by an assessment of the network, not by a collection tool declining
+to log in. What the Collector contributes to that assessment is a **record,
+per device, of how the device was reached** (the `access` record, under
+"What data is stored and what leaves the machine").
+
+What the Collector itself answers for is what the rest of this document
+describes: what it sends, where it connects, what it stores and how, what an
+export and a support bundle contain, and that a device whose host key has
+changed is refused.
 
 ## Summary
 
 | Question | Answer |
 |---|---|
-| Outbound network connections | `collect`: to the devices and jump hosts in your testbed, over SSH (Telnet only where the testbed says so or `--allow-telnet` is given), and to nothing else. `export`, `verify`: none. No listening ports |
-| Processes started | The system's `ssh`, `ssh-keyscan` and, for Telnet devices, `telnet`; its own SSH client (the same Python) for a device with a short host key. The libraries under it run a few local lookups (`git version`, `uname`, `lsb_release`, `file`); see "Network" |
+| Outbound network connections | `collect`: to the devices and jump hosts in your testbed, over SSH or Telnet, and to nothing else. `init`: one TCP connect to port 22, then 23, of every address in the subnets and the list you give it, from this machine or, with `--jump-host`, from that host over one SSH session; with `--check`, one login to each device found. `finalize`, `export`, `verify`, `support-bundle`: none. No listening ports |
+| Protocols used towards devices | SSH; SSH with legacy algorithms; Telnet. Tried in a fixed order, by default, as each device requires; `--no-legacy-ssh` and `--no-telnet` switch the weaker ones off for a run. Which one reached each device is recorded |
+| Processes started | The system's `ssh`, `ssh-keyscan` and, for Telnet devices, `telnet`; its own SSH client (the same Python) for a device OpenSSH refuses. The libraries under it run a few local lookups (`git version`, `uname`, `lsb_release`, `file`); see "Network" |
 | Runs as | The engineer who runs the command. No root, no service, no daemon, no scheduled job |
-| Device credentials | Read by pyATS from the testbed you write, which should refer to environment variables (`%ENV{...}`); typed into the SSH session. The Collector's own code writes them to no snapshot, log, database or export; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
-| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` as each answer arrives, before it is written to disk, and by the same patterns in what a library says when it fails on such an answer, before that is reported. Pattern-based: the limits are stated in `README.md`, "Redaction, and its limits", and under "Limits" below. The Collector itself speaks no SNMP |
+| Device credentials | Named in the testbed as environment variables (`%ENV{...}`); typed at the terminal when not set, held in memory for that run; typed into the session by pyATS. The Collector's own code writes them to no snapshot, log, database, export or support bundle; where a transcript or a library's failure message repeats one, its value is replaced before the text is written (a value under four characters is not searched for) |
+| SSH host keys | A new key is pinned on first use in `known_hosts` beside the testbed, and recorded as accepted on first use and confirmed by nobody. A changed key is refused. `--strict-host-keys` asks an engineer before pinning |
+| SNMP communities, keys, passwords in device configurations | Replaced by `<REDACTED BY DISCONET>` in everything the Collector keeps: raw output, parsed state, the manifest, the logs and failure messages are written redacted. One file is in clear while a device is being collected, the session transcript (`connect.log.tmp`, mode 600), which holds the configuration as the device showed it; it is redacted and deleted when the session ends. Pattern-based: the limits are in `README.md`, "Redaction, and its limits", and under "Limits you should know" below. The Collector itself speaks no SNMP |
 | Secrets it holds | None of its own. Optionally one Ed25519 key of yours, to sign exports |
-| Data that leaves the machine | To devices: the login and allowlisted `show` commands; a command a parser tries to send while parsing is refused (0.4.5). To us: nothing. An export leaves only when your engineer sends it |
+| Data that leaves the machine | To devices: the login and allowlisted `show` commands. To us: nothing. An export or a support bundle is a file, and leaves only when your engineer sends it |
 | What it stores | Redacted device output, parsed state, a database of every run; in files and directories only the owner can read |
-| Logs, telemetry, crash reports, update checks | None in the Collector's code. One redacted login transcript per device and one run log, inside the snapshot |
+| Logs, telemetry, crash reports, update checks | No telemetry, no update check, nothing sent. One redacted session transcript per device and one run log, inside the snapshot; an internal error writes a redacted report to a local file |
 | Third-party code | 127 packages on Python 3.11, 129 on 3.12; most arrive with Cisco's pyATS. **Ten carry a copyleft or reciprocal licence, one of them GPL-3.0**; see "Dependencies" |
 | Known vulnerabilities in dependencies | **Six advisories in three packages are accepted**, because pyATS pins those packages below the fixed releases and the Collector does not load the affected code; see "Vulnerability audit" |
 
@@ -33,43 +63,78 @@ on a host of yours.
 
 A command-line tool for a network engineer, in one Python package
 (`netstate`, distributed as `disconet-collector`, Apache-2.0, public at
-github.com/woohoo-solutions/collector). `disconet-collector collect` logs in
-to the devices named in a testbed file and records the output of an
-allowlisted set of `show` commands, replacing secrets as it goes. `export`
-packs one collection into an archive; `verify` checks such an archive. It
-writes no documents and uses no language model.
+github.com/woohoo-solutions/collector). Its commands:
 
-It never configures a device. It supports Cisco IOS-XE, IOS, IOS-XR, NX-OS
-and ASA and Juniper Junos.
+- `init` writes the testbed file from a management range or a list of
+  addresses;
+- `collect` logs in to the devices named in the testbed and records the
+  output of an allowlisted set of `show` commands, replacing secrets as it
+  goes, then corrects the testbed from what the devices proved;
+- `finalize` makes that correction from runs already on disk;
+- `export` packs one collection into an archive, and `verify` checks such an
+  archive;
+- `support-bundle` packs a run's log and failure messages into an archive
+  for whoever is asked for help.
 
-Status, plainly: the command line has run against fixtures, test doubles and
-unicon's mock devices in this repository's test suite; the engine under it is
-the one DiscoNet's service collects with. Export and verify have been tested
-on fixtures and on a synthetic demonstration network and have not yet run on
-a collection from a customer's network (`README.md`, "Status"). No
-independent party has assessed the Collector.
+It never configures a device. It writes no documents and uses no language
+model. It supports Cisco IOS, IOS-XE, IOS-XR, NX-OS and ASA and Juniper
+Junos; a device of any other kind is skipped.
+
+No independent party has assessed the Collector.
+
+## Field status
+
+Version 0.5.0 is verified by its test suite: against fake devices, against
+unicon's mock device (a local program standing in for a router: login,
+enable, `show` commands, a real Genie parse), and, for the Collector's own
+SSH client, against a local SSH server that offers only what old IOS offers.
+It has also been run by its owner against **one real device**, a Cisco 1812
+router on IOS 12.4(15)T6, over SSH with `--no-telnet --strict-host-keys`.
+**Not proven on real equipment**: collection over Telnet, which is on by
+default, a jump host, any switch and any other operating system or version.
+`README.md`, "Field status", lists what that run showed and what it did not.
+
+What that means for a reviewer: the statements below about the Collector's
+own code (what it imports, what it writes and with which modes, what an
+archive contains) are held by tests and do not depend on a device. The
+statements about a session through the real `ssh`, `ssh-keyscan` and `telnet`
+to a real device or through a real jump host rest on the code, on fakes and,
+for SSH, on that one router.
+If your review needs more, run a collection against a lab device with the
+host's outbound traffic logged.
+
+The repository's history records one field run of the engine before this
+command line existed (21 Nexus 9000 switches on NX-OS, 13 November 2026,
+release 0.2.1); `README.md`, "Field status", says what that does and does
+not cover. That section is the one place field status is kept; this one
+repeats it for the reviewer who has only this document.
 
 ## Network
 
 ### Where the code can open a connection
 
-Of the package's eighteen source files, four import a module that can open a
-connection or start a process:
+Of the package's twenty-seven source files, four import a module that can
+open a connection or start a process:
 
 - `netstate/collector.py` imports `subprocess` and uses it for one thing:
   `ssh -Q <family>`, which asks the local SSH client which algorithms it
   knows and contacts nothing. The same file drives the device sessions
   through pyATS and unicon, which it imports inside the functions that log
-  in.
+  in; unicon starts the system's `ssh` or `telnet` in a terminal of its own.
 - `netstate/hostkeys.py` imports `subprocess` to run `ssh-keyscan` against a
-  device's address and port, to read the host key an engineer is then asked
-  to compare.
+  device's address and port, to read the host key that is then pinned.
 - `netstate/legacyssh.py` imports `asyncio` and `asyncssh`: the Collector's
-  own SSH client, used only for a device whose RSA host key is under 1024
-  bits.
-- `netstate/probe.py` imports `socket` for one TCP connection to port 23 of
-  a device's own address, made only when SSH could not work and the question
-  is whether Telnet could.
+  own SSH client, used for a device the system's OpenSSH refuses outright.
+- `netstate/probe.py` imports `socket` for one TCP connection to one port of
+  one address, which reads at most one banner line and sends nothing.
+  `collect` makes it to port 22 and port 23 of a device's own address before
+  a login is started, to learn in seconds whether anything listens. `init`
+  makes it to port 22, then 23, of every address it was given
+  (`netstate/inventory.py` decides which; the socket is opened here).
+
+`netstate/logincheck.py` imports pyATS inside the two functions that log in
+for `init`: to the jump host for a sweep, and to each device for
+`init --check`. It imports none of the modules above.
 
 No other file imports `socket`, `ssl`, `http`, `urllib`, `requests`, `httpx`,
 `aiohttp`, `paramiko`, `subprocess`, `asyncio` or any other module of that
@@ -80,35 +145,58 @@ reads every source file and fails if this stops being true.
 ### `collect`
 
 Connects to each device in the testbed, through the jump host the testbed
-names if any, with the system's OpenSSH client, which unicon starts in a
-terminal of its own and the Collector drives. What is sent, and what never
-is, is in `README.md`, "The read-only rules": the login, a fixed terminal
-setup, and commands from an allowlist of `show` commands that is checked when
-it loads and again before each command is sent. Each answer is parsed from
-the text already captured, with every route from the parser to the session
-replaced by a stub that refuses and records: a Genie parser that tries to
-send a command of its own while parsing is refused, nothing reaches the
-device, and the manifest records the command `unparsed` with the detail
-`refused: parser tried to send '<command>'` (0.4.5; before it, such a
-parser's command went out without passing the allowlist, see `README.md`,
-"No parse-time commands"). In 0.4.4 and earlier, a command that answered
-empty was sent again by the parser, outside the allowlist check: it was the
-same allowlisted `show` command, so nothing new was read, but the gate was
-bypassed. From 0.4.5 an empty answer is recorded `empty` without a parse. The routes are closed on
-the device, its connection manager, its connections, a dual-RP device's two
-supervisors and every spawn that writes to a terminal; a connection whose
-spawn cannot be reached stops the parse instead. `tests/test_parse_guard.py`
-checks this on unicon's mock IOS-XR device and mock dual-supervisor ASR, and
-for every allowlisted parse command against the installed Genie. Host keys are pinned in one
-`known_hosts` file beside the testbed, and a new key is accepted only by an
-engineer at the terminal.
+names if any. What is sent, and what never is, is in `README.md`, "What is
+sent to a device": the login, a fixed terminal setup, and commands from an
+allowlist of `show` commands that is checked when it loads and again before
+each command is sent. Each answer is parsed from the text already captured,
+with every route from the parser to the session replaced by a stub that
+refuses and records (`tests/test_parse_guard.py`).
 
-What widens that, each only where you ask for it or the testbed says so:
+The ways in, in the order they are tried for a device (`README.md`, "How
+devices are reached"):
+
+| | Connects to | With |
+|---|---|---|
+| SSH | the device's SSH port | the system's OpenSSH client |
+| SSH with legacy algorithms, where the device shares no algorithm with the client | the same | the same client, with the algorithms the device offered added to its defaults for this device |
+| the Collector's own SSH client, where OpenSSH refuses the device outright (an RSA host key under 1024 bits, a group-exchange modulus under 2048 bits) | the same | `disconet-ssh`, held to the same pinned host key. Not behind a jump host |
+| Telnet, only after every SSH route failed before a credential was sent and TCP/23 answers (TCP/22 refused or silent, SSH version 1 only, SSH neither client could negotiate, a connection closed before the key exchange, no `ssh` program on this host), or where the testbed says `protocol: telnet` | the device's port 23 | the system's `telnet`; the login crosses the network in clear |
+
+All four are used by default, as each device requires. `--no-legacy-ssh` and
+`--no-telnet` switch the second and the fourth off for a run (and the third
+for everything but a short host key), and `custom:` in the testbed does the
+same per device. Telnet is never tried after a password was asked for, a
+login was refused or a host key was refused, nor after a failure the
+Collector does not recognise, so a credential is not sent in clear to a
+device that had already been offered it over SSH. A reviewer should read the
+rule as it is: a device that offers SSH can still be logged into over Telnet
+when its SSH could not be used and its TCP/23 is open. `--no-telnet` rules
+that out, and also refuses, before anything is sent, a device the testbed
+itself reaches over Telnet.
+
+Before a login, a directly reached device is asked once over TCP on port 22
+and, where Telnet could be the way in, port 23: a connect, nothing sent,
+2.5 seconds at most. Nothing is asked behind a jump host.
+
+**Host keys.** Every SSH session this machine opens runs with strict host
+key checking against one `known_hosts` file beside the testbed. A key seen
+for the first time is read with `ssh-keyscan` (with the Collector's own SSH
+client where that program is not installed) and pinned there by the login
+that first meets it, without a question, and the file records it as
+`accepted on first use: the fingerprint was confirmed by nobody`. The
+manifest reports that origin for the device on every later run. A key that
+differs from the pinned one is refused, and no other way in is tried for
+that device. With `--strict-host-keys`, each new key is shown to an engineer
+at the terminal and pinned only on `y`; with nobody at a terminal it is
+refused. Behind a jump host, the device's key is checked by the jump host's
+own SSH client; its first-use question is answered yes (no under
+`--strict-host-keys`), and the manifest records that the jump host checked
+the key.
+
+What widens the set of devices contacted, only where you ask for it:
 
 | | Connects to |
 |---|---|
-| a device the testbed declares as Telnet, or `--allow-telnet` after SSH could not work | that device, port 23, with the system's `telnet`; the login crosses the network in clear |
-| a device with an RSA host key under 1024 bits (on by default) | that device, through the Collector's own client instead of OpenSSH, held to the same pinned key |
 | `--crawl` with `--crawl-scope` | switches the collected devices name over CDP or LLDP, only inside the subnets you gave, with the same login and the same allowlist |
 | `--verify-reachability` | nothing from this host: the device is asked to `ping` addresses it learned itself |
 
@@ -116,20 +204,19 @@ Nothing else is contacted: no vendor server, no licence check, no telemetry,
 no update check. DNS is used if the testbed names a device by name instead of
 by address.
 
-How this was verified for this document:
+How this is held:
 
 - by reading the code, as above;
 - by test: `tests/test_security_posture.py`
   (`AWholeCollectionReachesNothingButItsDevice`) runs the installed command
-  line against unicon's mock device (a local program standing in for a
-  router: login, enable, `show` commands, a real Genie parse) in an
-  interpreter that records every socket and process event Python reports,
-  and fails if the run connects, resolves anything, or binds anything except
-  the one probe described below;
-- by observation: the same run under `strace -f` on 2026-12-07 (Python 3.12,
-  pyATS 26.10) made no `connect`, `bind`, `sendto` or `listen` system call to
-  any network address, in the Collector or in any process it started. The
-  only socket calls were lookups of the local name service socket
+  line against unicon's mock device in an interpreter that records every
+  socket and process event Python reports, and fails if the run connects,
+  resolves anything, or binds anything except the one bind described below;
+- by one observation of that same run under `strace -f`, made on 2026-12-07
+  with version 0.4.5 (Python 3.12, pyATS 26.10) and not repeated for 0.5.0:
+  no `connect`, `bind`, `sendto` or `listen` system call to any network
+  address, in the Collector or in any process it started. The only socket
+  calls were lookups of the local name service socket
   (`/var/run/nscd/socket`).
 
 One bind is not the Collector's and does not reach the network: urllib3,
@@ -137,56 +224,106 @@ which pyATS imports through `requests`, checks when it is imported whether
 the host supports IPv6 by binding a socket to the IPv6 loopback address `::1`
 on port 0 and closing it at once. It never listens on it, and nothing is sent
 or received. On a host without IPv6 the socket cannot be created and there is
-no bind at all, which is why the observation above did not show it; a host
-with IPv6 that audits socket calls will see this one bind to `::1` per
-`collect`. The test above allows exactly that event and no other.
+no bind at all; a host with IPv6 that audits socket calls will see this one
+bind to `::1` per `collect`. The test above allows exactly that event and no
+other.
 
-That observation also shows what the libraries under the Collector start on
-their own while a collection runs. None of it is the Collector's code and
-none of it leaves the machine, but a host that records process starts will
-show it: `git version` (twice; GitPython, which pyATS imports), `uname -rs`
-and `lsb_release -a` (the `distro` package), `file -b <the Python binary>`
-(Python's `platform` module), and, where a compiler is installed, `ldconfig
--p`, `gcc` and `ld` looking for an optional library by name (Python's
+The libraries under the Collector start a few programs of their own while a
+collection runs. None is the Collector's code and none leaves the machine,
+but a host that records process starts will show them: `git version` (twice;
+GitPython, which pyATS imports), `uname -rs` and `lsb_release -a` (the
+`distro` package), `file -b <the Python binary>` (Python's `platform`
+module), and, where a compiler is installed, `ldconfig -p`, `gcc` and `ld`
+looking for an optional library by name (Python's
 `ctypes.util.find_library`). They run with the environment of the command,
-which includes the device passwords if you exported them as the quick start
-shows; they are the system's own binaries, found on your `PATH`.
+which includes the device passwords if they were exported or typed at the
+Collector's prompt; they are the system's own binaries, found on your `PATH`.
 
-What was not observed: a session through the real `ssh` to a real device or
-through a jump host (the mock device is a local program, so `ssh`,
-`ssh-keyscan` and name resolution were not exercised in that run), and
-pyATS's behaviour on other versions. If your review needs it, run a
-collection against a lab device with the host's outbound traffic logged.
+### `init`
 
-### `export`, `verify`
+Builds the testbed file, and contacts only what it is pointed at:
 
-Work on files on the machine and open no connection. The same recorded run
+- **The sweep.** For every host address of each `--subnet`, and every
+  address in the `--addresses` file, one TCP connect to port 22 and, where
+  22 did not answer, one to port 23. Nothing is sent on either; one banner
+  line is read from an SSH listener. There is no limit on the size of a
+  range: the number of addresses is printed before the first is tried. A
+  sweep of a large range is a port scan of two ports to anything watching
+  the network, and is the operator's to announce.
+- **With `--jump-host`**, the sweep is run from that host instead: one SSH
+  session to it, with the account in `--jump-user` or
+  `DISCONET_JUMP_USERNAME` and the password in `DISCONET_JUMP_PASSWORD`,
+  held to the pinned host key like every other session. Two strings are
+  sent to its shell, both fixed in `netstate/inventory.py`: a check that it
+  has `bash` and `timeout`, and the probe, in which only the list of
+  addresses varies and every address has been through Python's `ipaddress`
+  first. If the jump host cannot be logged in to or cannot run the probe,
+  the command stops and writes nothing; it does not sweep from this machine
+  unless `--sweep-from local` was given. A jump host given by name is
+  looked up once with the system resolver, so that its own address is left
+  out of the sweep and never sent a device's login.
+- **With `--check`**, one login to each device written, one device at a
+  time, through the same code path as `collect`. No command is sent after
+  the login. After two devices in a row refuse the password of one
+  credential, no further device is tried with it.
+
+### `finalize`
+
+Reads the manifests of the runs it applies and the testbed file, and
+rewrites the testbed, keeping the file as it was beside it. It opens no
+connection and loads no pyATS. `collect` does the same after each run unless
+`--no-finalize` is given.
+
+### `export`, `verify`, `support-bundle`
+
+Work on files on the machine and open no connection. The recorded run above
 shows `export` touching no socket and starting no process at all
 (`test_export_touches_no_socket_and_starts_no_process`); `verify` needs
-neither pyATS nor a device.
+neither pyATS nor a device. `support-bundle` reads one run's directory and
+writes one archive; it transmits nothing.
 
 ### How to make sure nothing leaves
 
 There is no setting to turn off, because there is no outbound call other
 than to the devices. A firewall rule that allows the host only SSH (and
-Telnet, if you use it) to the management addresses is consistent with
-everything the Collector does. An export is a file; moving it is your
+Telnet, where devices need it) to the management addresses is consistent
+with everything the Collector does. An export is a file; moving it is your
 engineer's act, and the Collector tells them to encrypt it first.
+
+## What protects the account it logs in with
+
+The Collector logs in with a credential of yours, to many devices, and AAA
+may lock an account after a few refusals. For each credential, one device is
+logged in to alone before the others; if it refuses the credential, no other
+device is touched with it. During the run, logins with a credential stop
+after two devices in a row refuse it. No more logins with one credential are
+under way without a verdict than that count still allows, so a wrong
+password meets at most two devices. A refused login is never repeated within
+a run; only a transient connect failure (refused, closed before a prompt,
+timed out) is tried again. `tests/test_robustness.py` holds this on fakes.
 
 ## What it reads
 
 - The testbed you name, and the files beside it that it wrote itself
-  (`known_hosts`).
+  (`known_hosts`, `<testbed>.settings.yaml`).
 - The allowlist installed with the package (`netstate/commands.yaml`), or the
   one `--commands` names.
 - Environment variables: the ones your testbed refers to with `%ENV{...}`
-  (read by pyATS, not by the Collector's code), and `TERM` in the short-key
-  client. It reads no `.env` file and has no configuration file of its own.
+  (resolved by pyATS), and `TERM` in its own SSH client. `collect` and
+  `init --check` look whether the `DISCONET_*` variables the testbed names
+  are set; one that is not is asked for at the terminal
+  (`netstate/credentials.py`), put in the process's environment and written
+  nowhere. `init` reads `DISCONET_JUMP_USERNAME` and `DISCONET_JUMP_PASSWORD`
+  to log in to a jump host. The values are also read so that they can be
+  replaced wherever a transcript or a message repeats them. It reads no
+  `.env` file.
+- The file `init --addresses` names: text, CSV or `.xlsx` (read as a zip of
+  XML with the standard library).
 - Its own snapshots and database; an archive given to `verify`; the signing
   key, if `export --sign` is used.
 - pyATS looks for its own optional configuration in `/etc/pyats.conf`,
-  `~/.pyats/pyats.conf` and `pyats.conf` in the installation's directory
-  (seen in the traced run). None is needed and the Collector creates none.
+  `~/.pyats/pyats.conf` and `pyats.conf` in the installation's directory.
+  None is needed and the Collector creates none.
 - The SSH client is started with the testbed's own `known_hosts` file and
   strict host key checking; it also reads its usual configuration
   (`~/.ssh/config`, the system `ssh_config`).
@@ -197,39 +334,42 @@ Everything goes under the directory the command is run in, or where
 `--base-dir` and `--output` say (`INSTALL-OFFLINE.md`, "Where the Collector
 keeps its data"). The command sets its umask to 077 before it does anything
 else (`tests/test_cli.py`,
-`test_main_sets_the_umask_to_077_before_anything_runs`). The directories and
-files below are in addition created with explicit modes, so they do not
-depend on the umask:
+`test_main_sets_the_umask_to_077_before_anything_runs`), so every file below
+is created readable by its owner only. The snapshot's directories and files
+are in addition created with explicit modes, so they do not depend on the
+umask:
 
 | Path | Mode | Content |
 |---|---|---|
 | the snapshots directory, each snapshot and every directory below | 0700 | |
 | `<snapshot>/<device>/raw/*.txt`, `state/*.json` | 0600 | `show` output with secrets replaced; the same, parsed |
-| `<snapshot>/<device>/connect.log` | 0600 | the SSH login dialog, redacted |
-| `<snapshot>/session.log` (`--session-log` only) | 0600 | every device's dialog joined, redacted |
-| `<snapshot>/manifest.json`, `collect.log` | 0600 | what was collected and how, every failure with its text redacted (see "Limits") |
+| `<snapshot>/<device>/connect.log` | 0600 | the session transcript, redacted: the login and every answer, as the terminal showed them |
+| `<snapshot>/<device>/connect.log.tmp`, only while that device is being collected | 0600 | the same transcript in clear, as the session library writes it; redacted into `connect.log` and deleted when the session ends |
+| `<snapshot>/session.log` (`--session-log` only) | 0600 | every device's session transcript joined, redacted |
+| `<snapshot>/manifest.json`, `collect.log`, `failures.txt` | 0600 | what was collected and how, every failure with its text redacted (see "Limits you should know") |
 | `disconet.db` in the snapshots directory, and SQLite's files beside it | 0600 | every run of every device |
-| `known_hosts` beside the testbed | 0600 | the host keys an engineer accepted |
+| `known_hosts` beside the testbed | 0600 | the pinned host keys, each with a comment saying when and how it was accepted |
+| the testbed `init` writes | 0600 | device addresses and names, `%ENV{...}` references, a jump host user name if `--jump-user` gave one; no password |
+| `<testbed>.bak`, then `.bak.1`, `.bak.2` (`init --force`, `collect`, `finalize`) | 0600 | the testbed as it was before it was replaced or corrected; an existing backup is never overwritten |
+| `<testbed>.settings.yaml` (only if you ask `collect` to remember a choice) | 0600 | two lines: the feature groups and the number of workers |
 | `<id>.export.tar.gz` | 0600 | one snapshot packed to send; never a log, `known_hosts` or the database |
+| `<id>.support.tar.gz` (`support-bundle`) | 0600 | a run's log, manifest and failure messages, and the login part of each failed device's session transcript; no answer to a show command and no testbed |
+| `disconet-collector-error-<time>.log` in the working directory (only after an internal error) | 0600 | the redacted traceback of the defect |
 | `~/.config/disconet/export_ed25519.pem` (`export --sign` only) | 0600, directory 0700 | your export signing key |
 
-Observed for this document, and repeated by the test suite on every change
-(`tests/test_secret_paths.py`, `AWholeRunKeepsEverySecretToItself`): `collect
--v --session-log` and `export` through the command line against the mock
-device, with the shell's umask at 022 and the home and temporary directories
-pointed at empty ones, wrote every directory with mode 700 and every file
-with mode 600, and left the home and temporary directories empty. The modes
-of the snapshot and the database are also asserted one by one in
-`tests/test_private_modes.py`.
+Repeated by the test suite on every change (`tests/test_secret_paths.py`,
+`AWholeRunKeepsEverySecretToItself`): `collect -v --session-log` and `export`
+through the command line against the mock device, with the shell's umask at
+022 and the home and temporary directories pointed at empty ones, wrote
+every directory with mode 700 and every file with mode 600, and left the
+home and temporary directories empty. The modes of the snapshot and the
+database are also asserted one by one in `tests/test_private_modes.py`.
 
 Outside those places the Collector writes nothing that stays. While `export`
 writes an archive, a scratch file of mode 600 stands beside the destination
-and is renamed into place. In the system temporary directory the traced run
-showed only the scratch files of the library lookup named under "Network"
-(the compiler's own, holding nothing of the run) and unnamed files Python's
-`tempfile` removed again; unicon's session log is directed into the snapshot,
-and a `<device>-*.log` an interrupted session left in the temporary
-directory is removed at the start of the next `collect`.
+and is renamed into place. unicon's session log is directed into the
+snapshot, and a `<device>-*.log` an interrupted session left in the
+temporary directory is removed at the start of the next `collect`.
 
 ### Limits you should know
 
@@ -239,71 +379,51 @@ directory is removed at the start of the next `collect`.
   `README.md` lists the limits and gives two `grep` commands for reading a
   snapshot before it is sent anywhere. Treat a snapshot as you would a
   configuration backup.
-- **While a session runs, its transcript is in the clear.** unicon writes
-  the login dialog as it happens, to `connect.log.tmp`, a mode-600 file
-  inside the snapshot. A device does not echo a password typed at a password
-  prompt, but one sent when the device was not asking for it is echoed, and
-  is then in that file until the session ends and the file is redacted and
-  removed. A process killed outright (`kill -9`, power loss) leaves the clear
-  file behind; the next `collect` with the same `--base-dir` redacts and
-  removes what it finds, and until then look for `connect.log.tmp` in the
-  snapshot and delete it.
+- **While a device is being collected, its session transcript is in the
+  clear.** The session library writes everything the session shows, as it
+  happens, to `connect.log.tmp`, a mode-600 file in the device's directory
+  of the snapshot: the login, and then every answer, the running
+  configuration with its secrets among them. (A password typed at a password
+  prompt is not echoed by the device; one sent when the device was not
+  asking for it is.) When the session ends the file is redacted into
+  `connect.log` and removed. A process killed outright (`kill -9`, power
+  loss) leaves the clear file behind; the next `collect` with the same
+  `--base-dir` redacts and removes what it finds before anything else. So
+  the statement "secrets are replaced before they are written" holds for
+  everything the Collector keeps and not for this one file while it exists.
+- **Over Telnet, the login crosses the network in clear.** That is the
+  protocol. It is used where no SSH login could be started (the rule is
+  under "Network"), and the manifest names each device reached that way.
+- **A host key accepted on first use was confirmed by nobody.** It protects
+  every later run against a changed key, not the first run against an
+  impostor. Use `--strict-host-keys` where the first contact must be
+  confirmed by a person.
 - **A testbed you write has the mode you gave it, and a password written
   into it is as safe as that file.** The Collector does not check or warn.
   Use `%ENV{...}`.
 - **A password in an environment variable is visible to what you start from
   that shell**, the lookups named under "Network" among it.
-- **`-v` prints the SSH login dialog to the terminal**, with the same
-  redaction as the transcript. Do not paste it into a ticket without reading
-  it.
+- **`-v` prints each session to the terminal**, with the same redaction
+  as the transcript. Do not paste it into a ticket without reading it.
 - **What a failure says is redacted by the same patterns, and by no more.**
   A parser that cannot read a line quotes it, unicon quotes the buffer it
   was waiting on, and a library prints the arguments it was given. Every
   such text the Collector reports (a command's `detail` and a device's
-  `error` in the manifest, which an export carries; `collect.log`,
-  including the traceback of an unexpected error; the terminal, including
-  what pyATS, unicon and Genie log there and the traceback of a defect that
-  stops the command) first loses: what the redaction would replace in a
-  device line, wherever in the text a word can begin: in quotes or brackets
-  of any kind, after a colon, in the middle of a sentence, after the sign of
-  a diff, or in a buffer printed with its line breaks, backspaces and
-  terminal sequences escaped (`\r\n`, `\x08`, `\x1b[K`); a value
-  printed beside a name ending in `password`, `passwd`, `passphrase`,
-  `secret`, `community`, `psk` or `key`, with the word after it where the
-  value only names an encoding (`password: 7 ...`), to its closing bracket
-  where it is a list or a mapping, and to the end of the line where its
-  quote is never closed; the content of an `%ENC{...}`; and
-  the values of the testbed's credentials, while a collection runs. Held by
-  `tests/test_failure_redaction.py`, whose cases fail on the build before
-  this one, where such text was reported as the library wrote it
-  (`CHANGELOG.md`). What this does not do: it knows no syntax the patterns
-  do not know; a secret a library repeats with no keyword and no name beside
-  it (`sendline(x)`) is found only if it is a credential of the testbed, of
-  four characters or more; a value printed beside its name is taken as one
-  word unless it is quoted or bracketed, so an unquoted value with a space
-  in it keeps its second word, and one printed on the line after its name,
-  or between tags (`<password>x</password>`), is not found; a name the list
-  above does not end in (`token`, `pwd`, `enable=`) marks nothing; a
-  traceback's source lines and file names are
-  printed as they are; the messages of `export` and `verify`, which read the
-  already redacted snapshot, and of a signing key or a file that cannot be
-  read, are the operating system's or the library's own words and are not
-  passed through it; and it has been run against made-up failures and
-  unicon's mock device, not against the failures of a real device. It can
-  also cut more than it needs to: a device line quoted without quotation
-  marks takes the rest of its line with it, and a sentence that uses
-  `password`, `secret` or `key` as plain words can lose what follows them.
-- **A testbed that will not load is reported without its credentials, by
-  the rules the export uses.** The message has every value an export would
-  replace taken out (`tests/test_secret_paths.py`,
-  `PyatsItselfRefusingATestbedLeaksNothing`); a password stored under a key
-  whose name says nothing of a secret is not recognised there either. Before
-  the build this document describes, the message could quote a password
-  (`CHANGELOG.md`).
+  `error` in the manifest, which an export carries; `collect.log` and
+  `failures.txt`; the terminal; the report of an internal error) first loses
+  what the redaction would replace in a device line, wherever in the text it
+  stands; a value printed beside a name ending in `password`, `passwd`,
+  `passphrase`, `secret`, `community`, `psk` or `key`; the content of an
+  `%ENC{...}`; and the values of the testbed's credentials. Held by
+  `tests/test_failure_redaction.py`. It knows no syntax the patterns do not
+  know: a secret a library repeats with no keyword and no name beside it is
+  found only if it is a credential of the testbed, of four characters or
+  more; a name the list above does not end in (`token`, `pwd`) marks
+  nothing; and a traceback's source lines and file names are printed as they
+  are. It can also cut more than it needs to.
 - **An existing directory of your own is used as it is.** A snapshots
   directory found open to other accounts is set to 0700 with a warning; files
-  already inside keep their modes. A working directory or an `--output`
-  directory you created is left alone.
+  already inside keep their modes.
 - **Root on the machine is not defended against**, and neither is another
   process running as the same user. Nothing is encrypted at rest, and the
   Collector does not encrypt the archive: you do, to the recipient's key.
@@ -313,22 +433,18 @@ directory is removed at the start of the next `collect`.
 
 | Secret | Where | Protection |
 |---|---|---|
-| Device user name, password, enable password; jump host credentials | Wherever your testbed says: environment variables through `%ENV{NAME}` (recommended), a prompt through `%ASK{}`, or the testbed file itself | Read by pyATS and typed into the session. The Collector passes them to no command line and writes them to no file. In the transcript and in `-v` output, what is typed at a password prompt is replaced, and the values of the testbed's credentials are replaced wherever they appear. `export` replaces every credential in the copy of the testbed it packs, and `verify` refuses an archive whose testbed holds one |
-| SSH host keys of devices | `known_hosts` beside the testbed, mode 600 | Pinned on first use only when an engineer compares the fingerprint and types `y`; a changed key is refused |
+| Device user name, password, enable password; jump host credentials | Wherever your testbed says: environment variables through `%ENV{NAME}` (what `init` writes, and recommended), a prompt through `%ASK{}`, or the testbed file itself. A `DISCONET_*` variable that is not set is asked for at the terminal without echo and held in that process only | Resolved by pyATS and typed into the session. The Collector passes them to no command line and writes them to no file. In the transcript and in `-v` output, what is typed at a password prompt is replaced, and the values of the testbed's credentials are replaced wherever they appear. `export` replaces every credential in the copy of the testbed it packs, and `verify` refuses an archive whose testbed holds one |
+| SSH host keys of devices | `known_hosts` beside the testbed, mode 600 | Pinned on first use and recorded as such, or, with `--strict-host-keys`, only after an engineer compares the fingerprint and types `y`; a changed key is refused either way |
 | Export signing key (optional, `export --sign`) | `~/.config/disconet/export_ed25519.pem`, or the file `--key` names | Ed25519, created on first use with mode 600 in a directory of mode 700; a key file that other accounts can read is refused (`netstate/signing.py`) |
-| Secrets in device output (passwords, keys, SNMP communities) | Replaced before the answer is written | See "Limits" above |
+| Secrets in device output (passwords, keys, SNMP communities) | Replaced in everything the Collector keeps (`raw/`, `state/`, the manifest, the logs); in clear only in the session transcript while that device is being collected | See "Limits you should know" above |
 
-How the first and last rows were checked: `tests/test_secret_paths.py` plants
+How the first and last rows are checked: `tests/test_secret_paths.py` plants
 a made-up login password in the testbed, an enable password in the
 environment, and passwords, a community string and a routing key in the
 configuration the mock device shows, runs `collect -v --session-log` and
 `export`, and fails if any of them is on the terminal, in any file the run
-wrote, or in the archive. In that run nothing fails; the case in which a
-library fails and quotes what it was reading is held separately, by
-`tests/test_failure_redaction.py`, with a stand-in device whose every error
-quotes a planted secret, through `run_collect` to the manifest, `collect.log`
-and what is logged. What neither covers: a real device's dialog, a jump
-host, and secrets in syntax the redaction patterns do not know.
+wrote, or in the archive. The case in which a library fails and quotes what
+it was reading is held separately, by `tests/test_failure_redaction.py`.
 
 No credential is in the repository or the bundle. The repository holds no
 private key, and `tests/test_hygiene.py` fails if a public address or a
@@ -341,13 +457,68 @@ none of it is encrypted at rest. It stays until you delete it.
 
 Leaves the machine:
 
-- to your devices: the login and the allowlisted commands;
-- an export archive, when your engineer sends it. `export` writes a file; it
-  transmits nothing. The archive holds the manifest, the redacted raw text
-  and parsed state, and the testbed with every credential replaced
-  (`README.md`, "What the export holds").
+- to your devices: the login and the allowlisted commands; from `init`, a
+  TCP connect to ports 22 and 23 of each address, and with `--check` a
+  login with no command after it;
+- to a jump host given to `init`: the login, and the probe described under
+  "Network";
+- an export archive or a support bundle, when your engineer sends it. Both
+  commands write a file and transmit nothing.
 
 The Collector sends nothing to its vendor, in any mode.
+
+**What an export contains.** The manifest, the redacted raw text and parsed
+state the manifest names, the testbed with every credential replaced, and an
+export manifest with the SHA-256 of each member (`README.md`, "What the
+export holds"). Never a log, a session transcript, `known_hosts` or the database.
+The manifest carries, besides the devices and what each answered: every
+failure's message, redacted; the paths of the testbed and of `known_hosts`
+on the collecting host; and the access record below. Of the SSH options a
+login ran with, it carries only the ones the run itself added; options the
+testbed supplies (a ProxyCommand, a key's path) stay in the manifest on the
+collecting host, where `finalize` reads them, and are not exported
+(held by the test class `TheTestbedsOwnOptionsStayOnTheMachine`).
+
+**The access record.** For each device that was logged in to, `access` in
+the manifest holds:
+
+| Key | Holds |
+|---|---|
+| `protocol` | what the session ran over: `ssh`, `telnet`, or `command` for a login the testbed spells out itself |
+| `ssh_options_added`, `legacy_ssh_added` | the legacy SSH options this run added for the device, and whether it added any |
+| `testbed_ssh_options` | whether the testbed had SSH options of its own for the device: true or false, never their text |
+| `testbed_legacy_ssh` | present, and true, only where those options name legacy algorithms, as `finalize` writes them after a run that needed them |
+| `relay`, `host_key_bits` | the Collector's own SSH client, where it made the login, and the size of the RSA host key where that was the reason |
+| `host_key_trust` | how the pinned key came to be trusted, read from `known_hosts` on every run: `accepted-new-unconfirmed`, `confirmed`, `shown-not-confirmed`, `pinned-by-hand`; `jump-host` where the jump host's client checked it, and `accepted-new-on-jump-host` or `accepted-new` where an SSH client other than this machine's pinned one asked its first-use question and was answered yes; `unmanaged` for a login the testbed spells out as a command; nothing for Telnet |
+| `jump_hosts` | the names of the jump hosts on the way |
+| `privilege` | the level the session reached: `privileged-exec`, `user-exec`, or `login` on a platform with no enable step |
+| `setup_refused` | session setup commands the device refused |
+
+`connection_policy` records once per run whether legacy SSH and Telnet were
+allowed and whether host keys were `accept-new` or `strict`. The record is
+descriptive: nothing in the Collector acts on it or grades it.
+
+**What a support bundle contains.** `version.txt` (the Collector's, Python's
+and pyATS's versions, the platform of the collecting host), the manifest as
+an export would carry it, `failures.txt`, `collect.log` (its last 20 MB), the
+login part of the session transcript of each device that failed, and, under
+`errors/`, up to five internal-error reports found in the working directory.
+Of a device that was never logged in to, the login part is the whole
+transcript; of one that logged in and then failed a command, it is the
+transcript up to the first show command, and where that point cannot be told
+the transcript is left out and the command says so.
+
+It holds no answer to a show command (no `raw/` or `state/` file) and no
+testbed, and no `known_hosts`. It does hold text a device printed: the login
+part of each failed device's transcript, and failure messages that quote the
+device, both redacted. Of a testbed's own SSH options it holds none: the
+session library's line for the `ssh` it started is cut, when the run writes
+it and again when the bundle is packed, to the program, the address, the
+port, the host-key policy and the algorithm options the run itself added,
+and what those options named (a key's path, a bastion's address) is replaced
+wherever the SSH client repeats it. It packs nothing through a link that
+leads out of the run's directory. Each file was redacted when the run wrote
+it and is redacted again as it is packed. The command prints every member.
 
 ## Dependencies
 
@@ -370,7 +541,7 @@ The Collector itself declares these (`pyproject.toml`):
 | pyats, genie, unicon (26.10) | Apache-2.0 | load the testbed, log in, parse `show` output |
 | pyyaml (6.0.3) | MIT | the allowlist and the testbed |
 | cryptography (50.0.2) | Apache-2.0 OR BSD-3-Clause | the optional Ed25519 signature on an export; used by asyncssh |
-| asyncssh (2.24.1) | EPL-2.0 OR GPL-2.0-or-later | the SSH client for devices with a short host key |
+| asyncssh (2.24.1) | EPL-2.0 OR GPL-2.0-or-later | the Collector's own SSH client, for devices the system's OpenSSH refuses |
 
 Everything else is there because pyATS requires it. The Collector depends on
 `pyats[full]`, the complete pyATS distribution, which includes parts the

@@ -1,7 +1,481 @@
 # Changelog
 
-Notable changes per release, newest first. The README describes each release
-at more length under its number; the full history is in git.
+Notable changes per release, newest first. `README.md` is the operator's
+guide to the current release; the full history is in git.
+
+## 0.5.0
+
+The pilot-readiness release. The Collector now writes its own testbed
+(`init`), reaches old equipment with the access that equipment has and
+records how (access policy), survives fragile devices without locking an
+account (robustness), and tells the operator what happened and what to run
+next (operator experience). The sections below are in the order an operator
+meets them: the testbed, the login, the run, the result. The operator's
+guide is `README.md`; this entry is the record of what changed.
+
+Field status is kept in one place: `README.md`, "Field status".
+
+### Upgrading from 0.4.x
+What an operator who ran 0.4.5 will notice. Each item is described in full
+further down.
+
+- **Legacy SSH algorithms and Telnet are tried by default.** They were
+  opt-ins (`--allow-legacy-ssh`, `--allow-telnet`); those two flags are still
+  accepted and change nothing. To get the 0.4 behaviour, pass
+  `--no-legacy-ssh --no-telnet`.
+- **A new host key is pinned on first use without a question.** To be asked
+  about each, as before, pass `--strict-host-keys`.
+- **`collect` corrects the testbed after the run**, keeping the file as it
+  was as a backup. `--no-finalize` switches that off.
+- **`collect` asks one question at a terminal** before it starts, and asks
+  for logins that are not set. `--yes` skips the question; without a
+  terminal nothing is asked. `--testbed` defaults to `testbed.yaml`.
+- **The run's log is no longer printed** unless `-v` is given: the terminal
+  gets one line per device and a summary, `collect.log` gets the rest.
+- **Exit codes changed**: `collect` that reached no device exits 3 (was 1),
+  an interrupt exits 130 (was a traceback), an internal error exits 70 (was
+  1 and a traceback).
+- **`export` without `--snapshot`** takes the newest run of the whole
+  testbed, not the newest directory.
+- **Data carries over.** Snapshots, manifests, archives, `known_hosts` and
+  the database written by 0.4.x are read as before; every manifest field
+  added is additive, and the database schema is unchanged. No dependency
+  changed.
+- **A program that imports `netstate`** sees no change of behaviour: the
+  engine's defaults are what they were, and the command line passes the new
+  position explicitly (`allow_legacy_ssh`, `allow_telnet`, `host_keys`,
+  `resilience=`, `notify=`, `routine=`).
+
+### The testbed is written for you
+- **`disconet-collector init`** writes a pyATS testbed from management
+  subnets (`--subnet`, repeatable) and/or a file of addresses
+  (`--addresses`: text, CSV or `.xlsx`; optional name, `os` and protocol
+  columns). Every address is asked on TCP/22, then on TCP/23 where 22 is
+  silent, and written as `protocol: ssh` or `protocol: telnet` with the port
+  that answered; an address from a file is probed like a swept one, and
+  written, marked, even when it is silent. A line of the file that names no
+  usable device (a hostname, an address or prefix out of range, IPv6) is
+  printed with its line number and makes the exit status 1. `os` comes from the SSH banner
+  where it names one, otherwise `--default-os`, marked as a guess. The code
+  is DiscoNet's (`inventory`, `testbedgen`), moved into this package, with
+  three changes: **no limit** on the size or number of ranges (the count is
+  printed, then probed), what did not answer is reported as **refused,
+  timed out or no route**, and a jump host that cannot run the sweep
+  (`--jump-host`, a Linux host with `bash`) **stops the command** instead of
+  becoming a sweep from this machine. The jump host's own address is never
+  swept or written as a device, also when it is given by name. IPv4 only, and said where IPv6 is
+  given.
+- **`init --check`** logs in to each device once, in turn, sends nothing,
+  and writes the `os` the prompt proved. It stops after **two password
+  refusals in a row** for one credential and says so in one line, so a
+  wrong password does not lock the account out.
+- **`disconet-collector finalize`** reads the last collect run and writes
+  back what it proved: hostname, platform, corrected `os`, the protocol and
+  `ssh_options` the login needed, `double_enable` where the run used
+  `--double-enable`; a device not reached is commented out with the reason.
+  Without `--snapshot` it reads the newest run of the whole testbed and
+  every run after it, and prints each. The previous file is kept as
+  `<testbed>.bak`, and a backup already there is never overwritten (`.bak.1`,
+  `.bak.2`, ...; `init --force` the same). Also a function,
+  `netstate.testbedgen.finalize_run`.
+- `netstate.credentials`: at a terminal, asks (passwords without echo) for
+  the `DISCONET_*` variables a testbed refers to and the environment lacks,
+  holds them in the process and writes them nowhere. Used by `init` and by
+  `collect` (see "Operator experience").
+- With `--subnet` or `--addresses` given, `init` asks nothing. Without a
+  terminal, a missing input is one line naming the flag, exit 2.
+
+### Access policy: use the access the customer has, and record it
+The Collector is run by an operator against their own equipment, much of it
+old. It no longer declines a way in; it records which one each device needed,
+for a separate tool to judge. The engine's own defaults are unchanged, so a
+product that imports `netstate` behaves as before; the command line passes
+the new position explicitly.
+
+- **Legacy SSH algorithms and Telnet are tried by default.** `--no-legacy-ssh`
+  and `--no-telnet` switch them off. `--allow-legacy-ssh` and `--allow-telnet`
+  are still accepted and change nothing. `--no-legacy-ssh` and `--no-telnet`
+  are final for the run: no `custom:` in a testbed switches them back on.
+  Short of that, `allow_legacy_ssh` / `allow_telnet` under a device's or the
+  testbed's `custom:` decide for that device either way, so `false` switches
+  a way in off for one device.
+- **The summary says three things plainly.** A running configuration refused
+  for lack of privilege has its own lines, apart from what is normal on old
+  software. A login that uses legacy algorithms is `ssh, legacy` on every
+  run, not only the one that found they were needed. A command that got no
+  prompt in time is `command-timeout`, not `command-failed`.
+- **A wrong password is one failed login on the device.** Refused once,
+  OpenSSH opens a second password request by itself; the Collector never
+  answered it, and IOS 12.4 counted it as a second failure. The command line
+  now holds `ssh` to one password per login (`NumberOfPasswordPrompts=1`).
+- **`--no-telnet` covers a testbed that names Telnet itself.** A device with
+  `protocol: telnet`, a literal `telnet` command, or a jump host logged into
+  over Telnet is reported (`telnet-off`) and nothing is sent to it. `init
+  --check` has the same flag and leaves a Telnet-only device out. The next
+  command a run prints, `--retry-failed` included, repeats the run's
+  `--no-legacy-ssh`, `--no-telnet` and `--strict-host-keys`.
+- **The order is fixed: SSH, SSH with the legacy algorithms the device
+  offered, the Collector's own SSH client, Telnet last.** Telnet is tried
+  only after every SSH route failed before a credential was sent; never after
+  a password prompt, a refused login, an opened session or a refused host
+  key, and that is decided on the whole dialog of the login and on the ssh
+  client's own lines, never on words a device prints. With
+  `--no-legacy-ssh`, a device that only needs legacy algorithms is reported,
+  not logged into in clear: before, with Telnet allowed and legacy not, it
+  was sent to Telnet.
+- **The Collector's own SSH client (`disconet-ssh`) takes every refusal
+  OpenSSH cannot speak to**, not only a short RSA host key: a group-exchange
+  modulus under 2048 bits ("DH GEX group out of range"), other key-exchange
+  failures, a negotiation whose offer this machine's client was built
+  without or the added option did not get past, and a server that drops the
+  connection before its banner. It cannot run behind a jump host, and the
+  report says so in one sentence.
+- **Telnet where no SSH login could be started**: TCP/22 refused, TCP/22
+  silent (found by one TCP connect when the dialog says nothing), an
+  SSH-1-only server ("Protocol major versions differ", or an `SSH-1.x`
+  banner), SSH that neither client could negotiate, a connection the device
+  closed before the key exchange, or no `ssh` program on the collecting
+  machine, when TCP/23 answers. A missing `ssh`, `ssh-keyscan` or `telnet` program is said at the
+  start of the run by the command line, and in the device's report when
+  spawning it failed; the engine itself never asks the machine what is
+  installed.
+- **A new host key is pinned on first use without a question**, with or
+  without a terminal, and `known_hosts` records it as accepted on first use
+  and confirmed by nobody. It is pinned by the login that first meets it, on
+  whichever rung that is and for a jump host's own key too: the ssh client's
+  refusal of an unpinned key is followed by one patient read, the pin, and
+  the same login again. Nothing is scanned before the logins, so addresses
+  with no SSH cost no wait, and a `--crawl` wave gets the same as any other.
+  A changed key is still refused, and nothing else is tried after it.
+  `--strict-host-keys` restores the prompt per device, now before every
+  `--crawl` wave too, with a second, patient read of a slow device's key.
+- **Jump host**: its SSH client's "continue connecting (yes/no)?" is answered
+  yes on first use and recorded (no under `--strict-host-keys`), only at
+  OpenSSH's whole question, once per client on the way, and only for a login
+  that has a jump host or a literal command. Telnet is typed on the jump
+  host where SSH to the device is refused, closed or SSH-1 only; a hop
+  written as a literal ssh command is typed as telnet for that login only
+  and stays as written in the testbed. A hop that never answers at all is
+  not typed a second time as Telnet, and a login that ended on the jump host
+  itself tries no other way in to the device.
+- **User EXEC**: a device that refuses `enable`, or has no enable secret that
+  works, is logged into again the same way (SSH, legacy SSH, the relay or
+  Telnet, whichever reached it) and left in user EXEC; it is collected. A
+  refused command known to need privilege (the configuration command,
+  `show version`) is marked `privilege_gap` and counted apart
+  (`commands_privilege_gap`), its status unchanged; any other command the
+  device calls invalid input stays `unsupported`, with a note that the
+  session was unprivileged. A refused terminal setup command
+  (`terminal width 0`) no longer loses the device. A second `enable` the
+  device refuses keeps the session it has; one that times out does not.
+- **A credential with a password and no username** (a VTY line password)
+  reaches Telnet as any device does, after SSH that is not there; where SSH
+  asked for a password instead, the report names the credential as the cause.
+- **The manifest records the access method per connected device** under
+  `access`: protocol as typed, the legacy SSH options the run added, whether
+  the testbed had SSH options of its own (never their text, which an export
+  would carry), the relay, the host key's size and how its pin came to be
+  (`accepted-new-unconfirmed`, `confirmed`, `shown-not-confirmed`,
+  `pinned-by-hand`, read from `known_hosts` on every run), the jump hosts,
+  the privilege level reached and any setup command refused. `connection_policy.host_keys` is `accept-new` or `strict`. All
+  additive: archives and manifests written by earlier releases read as before.
+
+### Robustness: a run survives fragile devices and spares the account
+Old equipment has few VTY lines, slow CPUs and AAA that locks an account
+after a few refusals. All of the below is switched on by the command line
+through one new engine parameter, `resilience=`
+(`netstate.resilience.Resilience`); with the engine's defaults a run does
+what it did, for the product that imports `netstate`.
+
+- **A wrong password is not sent to every device.** One device is logged in
+  to alone before the others, per credential; if it refuses the credential,
+  no other device is touched with it. The others start as soon as that
+  login is accepted, not when that device's collection ends. During the run, logins with a
+  credential stop after **two devices in a row** refuse it, anywhere in the
+  run; a login that works starts the count again, and each credential is
+  counted on its own (two sets that name the same account are one). No
+  more logins with one credential are under way without a verdict than the
+  count still allows (two, and one after a refusal), so however slowly
+  devices refuse, two is the most a failed password ever meets; a login that
+  has reached no credential prompt after 20 seconds stops holding a place,
+  so silent addresses do not stall the pool. A password answered by a closed
+  connection ("Connection closed by", "Too many authentication failures")
+  is a refusal; a login that **timed out** is no verdict and stops nothing.
+  A refusal is also counted against the username, whichever password set
+  was tried, and one at a jump host against that hop's login, not a
+  device's. Ctrl-C stops every login that has not started. One line says why and that no
+  further login was attempted (`logins_stopped` in the manifest, `Stopped:`
+  on the terminal). A device not logged in to for this is `not-attempted`
+  (`failure_kind`), and `finalize` leaves its block alone. `init --check`
+  counts with the same code.
+- **A transient connect failure is tried again, a refused login never.** Up
+  to two further attempts (`--connect-retries`), after the rest of the wave
+  and after a wait that grows (about 10 s, then 30 s, with jitter): TCP
+  refused (every VTY line in use), closed or reset before a prompt,
+  `kex_exchange_identification` (sshd's MaxStartups), and, once only, a
+  login that timed out. Never after a username or password was asked for,
+  a refused or changed host key, a missing algorithm or the wrong `os:`.
+  The manifest records `connect_attempts` and `earlier_errors` for a device
+  that needed more than one.
+- **Logins are paced**: at least `--login-interval` seconds (default 1)
+  between two login starts across all workers, and at most
+  `--jump-host-sessions` (default 3) sessions open through one jump host.
+  Logins through a jump host are still taken one at a time, but one that
+  has not finished after 20 seconds no longer holds the next one back: one
+  dead address behind a jump host used to stop every other device behind it
+  for the whole connect timeout.
+- **A dead address fails in seconds.** Before a login is spawned for a
+  directly reached device, its port is asked once over TCP (connect only,
+  2.5 s), and TCP/23 where telnet could be the way in. Ports that **refuse
+  or have no route** are reported as `no answer on TCP/22 or TCP/23`,
+  `failure_kind: no-answer`, and no login is started; a refusal is a device
+  that is there, and is asked again later. A probe that times out proves
+  nothing (an ssh client configured outside the testbed may reach what this
+  machine cannot), so the login is made. Nothing is asked behind a jump
+  host or a proxy option in `ssh_options`.
+- **Heavy commands have their own timeout.** `timeouts:` in the allowlist
+  names seconds per command for the configuration, the full interface
+  tables, the MAC table, link-state databases, the multicast routing table
+  and BGP tables; the longer of it and `--command-timeout` is used.
+  unicon's timeout is for the whole answer, not for silence (checked
+  against unicon 26.10's mock device), so a long table still arriving over
+  a slow line was cut at 120 s.
+- **A session whose command timed out is recovered in place first**: the
+  break key, a wait for the answer to end, then empty lines until one is
+  answered by exactly one prompt and nothing else, which proves the session
+  is in step; the first answer after it is checked too. Only where that
+  fails is a fresh login made. A device gets at most three fresh logins in
+  a run; after three timed-out commands or three fresh logins, the optional
+  feature groups not yet sent are marked not sent with that reason and the
+  base commands go on. After a device's first timeout its remaining
+  commands get twice their timeout, 900 s at most. Per-VRF tables and
+  reachability probes are sent with the same handling.
+- **The configuration is collected right after `show version`**, not last:
+  a session lost on a heavy table no longer takes it along.
+- **A session that dropped is reopened by the engine**, through the login
+  gate and counted toward the three. Before, unicon logged in again by
+  itself when asked to execute on a closed connection: unpaced, uncounted.
+  `relogins` in the manifest says how many fresh logins a device needed.
+- **A failed connect leaves nothing open**: the connection is destroyed on
+  the failure path.
+- **A rejected command is not a failure.** `% Ambiguous command`,
+  `% Unrecognized command`, NX-OS `% Syntax error while parsing` and a Junos
+  answer that is only `syntax error` or `unknown command` are `unsupported`,
+  read from the answer itself where unicon raises nothing for them.
+  A timeout is classified as one before its buffer is read for those words.
+- **`collect.log` records INFO and DEBUG without `-v`**: which way in each
+  device needed, how many logins, what was tried again, what timed out.
+  What the terminal prints is unchanged.
+
+### Operator experience: what a run looks like, and what to do next
+All of it is in the command line (`netstate/cli.py`) and three new modules
+beside the engine (`runreport`, `merge`, `bundle`). The engine has three new
+parameters, `notify=`, `drain_patience=` and `routine=`, and `finalize` one,
+`disable_unreached=`; with their defaults a run and a finalize are what they
+were for a product that imports `netstate`. One additive manifest field,
+`failure_cause`, says why a device was not logged in to; `failure_kind`
+keeps its two values and its meaning.
+
+- **One question at the start of `collect`.** It prints what will happen
+  (how many devices of which OS, the access order, what is collected, how
+  many show commands per OS, how many devices at a time) and, at a terminal,
+  asks once: Enter starts it with everything; `s` opens the settings (which
+  feature groups to leave out, by number or name, and the workers); `q`
+  starts nothing. `--yes`, an explicit `--features` or `--retry-failed`
+  skips the question, and without a terminal nothing is ever asked.
+  `--features` takes a name after `-` to leave it out
+  (`all,-multicast,-lsdb`). A choice made in the settings can be remembered:
+  it is written to `<testbed>.settings.yaml` beside the testbed, a file of
+  two lines and a comment saying what wrote it and that deleting it brings
+  the defaults back; the next run says it used it, and a flag always wins.
+  `--testbed` defaults to `testbed.yaml` in the current directory. A
+  question is put only where stdin and stdout are both terminals (`collect >
+  run.txt` asks nothing); only an empty answer starts the run, Ctrl-D starts
+  nothing, and anything else is asked again. A value that begins with `-`
+  needs the `=` form: `--features=-multicast`.
+- **Logins that are not set are asked for.** Where the testbed refers to
+  `DISCONET_*` variables the environment lacks, `collect` asks for them at
+  the terminal (`netstate.credentials`: passwords without echo, held in the
+  process, written nowhere). Without a terminal it is one line naming each
+  variable, exit 2, before anything is contacted. Only the variables the
+  logins of this run's devices and of their jump hosts refer to are required;
+  a variable set to nothing is set; an enable password is never required
+  (a note says such devices are collected without privileged mode). Ctrl-C
+  at a login question is an interrupt, exit 130.
+- **One line per finished device**: `[17/300] R17 ok — 42 commands, 38 s`,
+  `[18/300] SW3 FAILED — auth: the device refused the username or password`,
+  `PARTIAL` where commands failed; a device tried again is marked `[again]`
+  and not counted twice. A line says when the run waits: the one device
+  logged in to alone first, the wait before transient failures are tried
+  again, logins stopped for a credential. The run's log, login dialogs
+  included, no longer reaches the terminal (it is in `collect.log`); `-v`
+  prints it as before.
+- **The summary is a compact table and the failures by cause.** Device, OS,
+  how it was reached, status, and counts (answered, unsupported, refused for
+  privilege, failed); past 40 devices only the ones that are not plainly ok
+  are listed. Then each cause with a short code (`auth`, `not-attempted`,
+  `no-answer`, `timeout`, `closed`, `negotiation`, `host-key`,
+  `host-key-changed`, `os-mismatch`, `enable`, `jump-host`, `no-credential`, `line-password`,
+  `telnet-off`, `no-client`, `testbed`, `interrupted`, `internal`, `other`, and for
+  devices that were logged in to `session-lost`, `command-timeout`,
+  `command-failed`), one line on what to do, and the devices as a list that
+  pastes into `--devices` (quoted for the shell where a name needs it).
+  The cause is the one the run recorded (`failure_cause`, set where the
+  engine tells the causes apart: the login verdict, the host-key policy and
+  whether a jump host was on the way, the TCP probe), not a reading of the
+  error's words; only a manifest written before the field existed is read by
+  its text. A host key has three causes with three fixes: `host-key` (strict
+  policy), `host-key-unpinned` (accept-new) and `host-key-jump` (the jump
+  host's own client). Every message in full is in `failures.txt` in the
+  snapshot. The last line is the command to run next.
+- **A command an old image lacks is not a warning in the Collector's runs.**
+  The command line passes `routine=("unsupported", "unparsed")`, so those
+  are logged at INFO in `collect.log`, and the summary says `not supported
+  on N device(s): <command>` per command. The engine's own levels are
+  unchanged (a warning each); a parser refused for trying to send a command
+  is a warning either way.
+- **`collect --retry-failed [--snapshot DIR]`** collects again only the
+  devices of a run that were not logged in to, have commands that failed or
+  were never sent, or were not reached before an interrupt, and writes a
+  third snapshot that holds the whole estate. Every device of the earlier
+  run is in it. Where both runs logged in to a device it is merged command
+  by command: an answer the retry did not get is kept from the earlier run,
+  with its file, and recorded (`commands_kept`); an earlier reading is never
+  replaced by a failure, and a real failure cause is never replaced by "not
+  attempted". A device is the same device only under the same name, or where
+  the testbed itself records the rename (`# was <old> ...` under the block
+  `finalize` renamed); a hostname alone joins nothing, so two devices that
+  both call themselves `Router` stay two. The retry collects the feature
+  groups the earlier run collected (ahead of the remembered file; a flag
+  still wins, and the merged manifest then records `features` as what every
+  device was asked and `device_features` for the rest), and is refused
+  against a run of another testbed. The merged manifest
+  follows the contract `export` and `verify` already read (`merged_from`
+  with each run's id, start, finish, version and allowlist hash,
+  `device_sources`, `device_read_at`, `collected_from`); a merge of a merge
+  lists the runs themselves. It follows a device `finalize` renamed since.
+  Additive only: an archive of a merged run verifies with this and earlier
+  releases.
+- **`export` chooses the run of the whole testbed.** Without `--snapshot`
+  it takes the newest run of the whole testbed, a merge included, never a
+  later run of a few devices; before, it took the newest directory, so a
+  `collect --devices r5,r6` made the next export ship two devices. It says
+  `WARNING: THIS IS NOT THE WHOLE ESTATE`, before and after the export, when
+  what it ships is a retry round, a `--devices` run, a re-collect or a run
+  that was interrupted, when later runs are not in the archive, and when an
+  earlier run of the same testbed logged in to more devices (it names that
+  run). A run that logged in nowhere is not exported unless `--snapshot`
+  names it: exit 2, naming the earlier run that did.
+- **The testbed is corrected after every `collect`**, as `finalize` does
+  (os, hostname, platform, the ssh options or protocol a login needed), with
+  the file as it was kept as a backup that is never overwritten and each
+  change printed. Unlike the `finalize` command it comments no device out,
+  so a retry and the next run still find a device that failed, and it writes
+  only what a login proved: a fix a failure merely suggests (legacy SSH
+  algorithms, a second enable) goes in as a comment, once, never as live
+  configuration. `--no-finalize` switches it off; it runs without a terminal
+  too, and not after a run that was interrupted or that logged in nowhere.
+- **Ctrl-C prints no traceback.** The first press says `Stopping: waiting
+  for R1, R2 to finish (press Ctrl-C again to abandon)`; the second abandons
+  them. Either way the run ends with what finished, where the partial
+  snapshot is and the retry command, exit 130. SIGTERM and SIGHUP do the
+  same, in every command. A reader that went away (`collect | head`, a
+  terminal that hung up) is not an error: the run goes on, ends with its own
+  exit code and writes no error report. Lines are written through as they
+  happen, so a piped run shows its progress live.
+- **Errors in plain words.** A testbed that is missing, a directory,
+  unreadable or not UTF-8; a YAML mistake, by line and column and without
+  the text of the line; an `os:` the Collector does not know, by device and
+  line: one line each, exit 2, before anything is contacted. An unknown
+  `os:` stops the run only where no device of the run could be collected:
+  a jump host (`os: linux`) and a device `--devices` left out are never
+  looked at, and one unknown device among others is a note and is skipped
+  and reported, as before. `collect` with no testbed points to `init`. An internal defect prints `Internal error;
+  details written to <file>` and the redacted traceback goes to that file.
+- **`disconet-collector support-bundle`** packs `collect.log`, the manifest,
+  `failures.txt`, version information, any internal-error report and the
+  login dialogs of the devices that failed into one archive, redacts each
+  again as it packs it, lists what it holds and sends nothing. Of a device
+  that logged in and then failed a command, only the session up to the
+  first show command is packed, never what the device answered; where that
+  point cannot be told the transcript is left out and that is said. It holds
+  no `raw/` or `state/` file and no testbed, and packs nothing through a
+  link that leads out of the run's directory.
+- **Exit codes**, documented in `--help`: 0 everything held; 1 done in
+  part; 2 refused before starting; 3 `collect` reached no device (was 1);
+  130 interrupted (was a traceback); 70 internal error (was 1 and a
+  traceback).
+- **Messages name only this product.** Every operator-facing string says
+  "the Collector" and names only `disconet-collector` commands and flags:
+  no `disconet finalize`, `disconet db list`, `.env`, `docs/RUN-GUIDE.md`
+  or `pip install`. A new host-key comment in `known_hosts` reads `pinned by
+  the Collector`; the earlier wording is still read. A test scans the
+  package's string literals so they cannot come back.
+
+### Documents, an example testbed, and two fixes
+- **The documents are rewritten to 0.5 behaviour.** `README.md` is the
+  operator's guide. `SECURITY.md` and `docs/SECURITY-POSTURE.md` state the
+  position above (the operator's network, the operator's access, recorded
+  per device) and no longer describe Telnet, legacy SSH or first-use host
+  keys as opt-ins or as vulnerabilities. Field status is stated once, in a
+  section of that name. `docs/INSTALL-OFFLINE.md` leads with the
+  prerequisites and says what happens when `ssh`, `ssh-keyscan` or `telnet`
+  is missing. `tests/test_documents.py` fails when a document names a
+  subcommand or a flag the parser does not have, credits a flag to a command
+  that does not take it, names a repository file or a test that is not
+  there, writes an exit code the command line does not use (or one of 3, 70
+  and 130 beside another meaning), gives a default the parser does not have
+  in the README's tables, or says outside "Field status" that something was
+  verified, tested or run on real equipment. It reads sentences, not
+  meaning: a wrong statement in words it does not look for passes it.
+- **An annotated example testbed** is installed with the package
+  (`netstate/testbed.example.yaml`) and copied into the offline bundle: a
+  direct SSH device, a Telnet device, a line-password VTY, a second
+  credential set with `enable` twice, a Linux jump host and a device behind
+  it, a numeric device name, and every `custom:` key the Collector reads.
+  `init --help` and the header of a generated testbed name it.
+- **Fixed: an export carried the testbed's own SSH options.** A device's
+  `ssh_options` in `manifest.json` is the whole option line its login ran
+  with, which `finalize` writes back: the testbed's own text (a ProxyCommand
+  with a bastion's address and login, a key's path, a password on an
+  `sshpass` command line) and then what the run added. `export` packed the
+  manifest as it was. The file on disk is unchanged; `export` and
+  `support-bundle` now carry `ssh_options` as the options the run added
+  only, and a crawled switch's proxy `command:` with its password replaced,
+  as the exported testbed holds one. The summary's note and `collect.log`
+  name the added options only. An archive made by an earlier release still
+  verifies; one made from an earlier manifest is held to the same rule.
+- **Fixed: a device whose name YAML reads as a number.** `init`, `finalize`
+  and the crawl wrote a device's key as it was, so a switch whose hostname
+  is `2960` (or `true`, or a date) was not text to YAML or to pyATS. Such a
+  name is now written in quotes, the reader `finalize` edits the file
+  through reads a quoted name line, and `collect` refuses a hand-written
+  unquoted one in one line that says how to write it.
+- **Fixed: a support bundle carried the testbed's own SSH options.** The
+  session library writes the program it starts into every session
+  transcript and, through its logger, into `collect.log`: `ssh <address>
+  <the device's whole ssh_options>`. `support-bundle` packs both. The line
+  is now cut, when the run writes it and again when a bundle is packed (for
+  a run an earlier release made), to the program, the login name, the
+  address, the port, the host-key policy and the algorithm options the run
+  added; a command the testbed spells out itself is cut to its program's
+  name; an `sshpass -p` password is replaced wherever a transcript repeats
+  one; and what the options name (a key's path, a bastion's `user@host`) is
+  replaced wherever the SSH client repeats it in its own messages.
+- **Fixed: `collect --retry-failed` lost a device `finalize` had renamed to a
+  quoted name** (`"2960":`): the rename was read with its quotes, and the
+  device was reported as no longer live in the testbed.
+- **Fixed: a line-password device declared as `protocol: ssh` was told to
+  check its username.** The check for "a password and no username" was
+  always false on a device pyATS loads (only the tests' fakes said true). It
+  now reads the connection's own credentials; the failure has its own cause,
+  `line-password`, and its fix line says to write `protocol: telnet` for the
+  device or give it a username.
+- **Fixed: "Logins stopped: logins stopped:".** The reason no longer carries
+  the label; `logins_stopped` in the manifest begins with the device's name.
+- The comments `init` writes into a testbed, and the help of `init
+  --allow-legacy-ssh` / `--allow-telnet`, no longer describe the two ways in
+  as off by default.
 
 ## 0.4.5
 
@@ -205,7 +679,9 @@ found is fixed, each with a test that fails without the fix.
 
 ## 0.2.1 (2026-11-16)
 
-- NX-OS statuses the first field run found wrong.
+- NX-OS statuses the first field run found wrong (13 November 2026: the
+  engine, as DiscoNet's collector, against 21 Nexus 9000 switches on NX-OS
+  9.3 and 10.x).
 
 ## 0.2.0 (2026-11-13)
 

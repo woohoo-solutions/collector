@@ -24,3 +24,8 @@ SHA256SUMS.asc
 *.tar.gz
 *.tar.gz.asc
 *.tar.gz.sha256
+
+# An internal-error report of the command line; it can quote a device.
+disconet-collector-error-*.log
+*.support.tar.gz
+*.settings.yaml

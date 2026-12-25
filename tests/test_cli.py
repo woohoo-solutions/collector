@@ -46,13 +46,24 @@ class Collect(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
+        (self.base / "testbed.yaml").write_text(
+            "devices:\n" + "".join(
+                f"  {name}:\n    os: iosxe\n    connections:\n      cli:\n        protocol: ssh\n"
+                f"        ip: 192.0.2.{number}\n" for number, name in enumerate(("R1", "R2"), 11)),
+            encoding="utf-8")
 
-    def run_cli(self, *argv: str, returns=None, raises=None) -> tuple[int, str, mock.Mock]:
+    def run_cli(self, *argv: str, returns=None, raises=None, screen: bool = False) -> tuple[int, str, mock.Mock]:
+        """`collect` with the engine replaced: the start question answered by --yes, the testbed left alone.
+
+        ``screen`` makes stdout a terminal: a question is put only where
+        there is one to read it on, as well as a keyboard to answer at.
+        """
         fake = mock.Mock(return_value=returns, side_effect=raises)
         out = io.StringIO()
+        out.isatty = lambda: screen
         with mock.patch("netstate.collector.run_collect", fake), redirect_stdout(out):
             code = cli.main(["collect", "--testbed", str(self.base / "testbed.yaml"),
-                             "--base-dir", str(self.base / "snapshots"), *argv])
+                             "--base-dir", str(self.base / "snapshots"), "--yes", "--no-finalize", *argv])
         return code, out.getvalue(), fake
 
     def test_every_device_answering_is_exit_0_with_a_line_per_device(self):
@@ -60,30 +71,41 @@ class Collect(unittest.TestCase):
                                                          ("R2", True, ["parsed", "empty"])))
         self.assertEqual(code, 0, said)
         rows = [line.split() for line in said.splitlines() if line.strip().startswith(("R1", "R2"))]
-        self.assertEqual(rows, [["R1", "iosxe", "yes", "2", "-", "-", "1", "-"],
-                                ["R2", "iosxe", "yes", "1", "1", "-", "-", "-"]])
+        # Device, OS, how it was reached, status, then answered / unsupported / no privilege / failed.
+        self.assertEqual(rows, [["R1", "iosxe", "ssh", "ok", "3", "-", "-", "-"],
+                                ["R2", "iosxe", "ssh", "ok", "2", "-", "-", "-"]])
         self.assertIn(f"Snapshot: {self.base / 'snapshots' / '20261106T120000Z'}", said)
 
-    def test_a_short_key_login_and_a_wrong_testbed_are_said_on_the_device_s_row(self):
+    def test_a_short_key_login_and_a_telnet_login_are_said_on_the_device_s_row_and_in_full_in_failures_txt(self):
         run = manifest(("R1", True, ["parsed"]), ("R2", True, ["parsed"]))
         run["devices"]["R1"].update(ssh_client="disconet-ssh", host_key_bits=512)
         run["devices"]["R2"].update(protocol="telnet", declared_os="ios")
         code, said, _ = self.run_cli(returns=run)
         self.assertEqual(code, 0, said)
         [r1] = [line for line in said.splitlines() if line.strip().startswith("R1 ")]
-        self.assertIn("logged in through disconet-ssh: OpenSSH refuses this device's RSA host key of 512 bits", r1)
+        self.assertIn("ssh, own client", r1)
         [r2] = [line for line in said.splitlines() if line.strip().startswith("R2 ")]
-        self.assertIn("logged in over telnet", r2)
-        self.assertIn("the testbed declares os: ios", r2)
+        self.assertIn("telnet", r2)
+        self.assertIn("Access:   1 over telnet (in clear), 1 through the Collector's own ssh client", said)
+        # The sentence each row used to carry is in failures.txt, not on the terminal.
+        from netstate import runreport
 
-    def test_a_device_that_did_not_answer_is_exit_1_and_none_answering_too(self):
+        text = runreport.failures_text(run)
+        self.assertIn("R1: logged in through disconet-ssh: OpenSSH refuses this device's RSA host key of 512 bits",
+                      text)
+        self.assertIn("logged in over telnet", cli.device_note(run["devices"]["R2"]))
+        self.assertIn("the testbed declares os: ios", cli.device_note(run["devices"]["R2"]))
+        self.assertNotIn("OpenSSH refuses", said)
+
+    def test_a_device_that_did_not_answer_is_exit_1_and_none_answering_is_exit_3(self):
         code, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"]), ("R2", False, [])))
         self.assertEqual(code, 1, said)
-        self.assertIn("Incomplete: 1 device(s) unreachable", said)
-        self.assertIn("R2: SSH dialog in", said)
+        self.assertIn("1 of 2 device(s) collected, 1 failed", said)
+        self.assertIn("  timeout: 1 device(s), the login did not finish in time", said)
+        self.assertIn("    Devices: R2", said)
         code, said, _ = self.run_cli(returns=manifest(("R1", False, [])))
-        self.assertEqual(code, 1, said)
-        self.assertIn("No device was reachable", said)
+        self.assertEqual(code, 3, said)
+        self.assertIn("No device was reached; nothing was collected", said)
 
     def test_a_refused_command_or_a_failed_collection_is_exit_2(self):
         code, said, _ = self.run_cli(raises=CommandNotAllowed("configure terminal is not a show command"))
@@ -109,30 +131,112 @@ class Collect(unittest.TestCase):
     def test_the_opt_ins_are_off_unless_given_and_reach_the_engine_as_given(self):
         _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
         sent = fake.call_args.kwargs
-        for flag in ("allow_legacy_ssh", "allow_telnet", "verify_reachability", "crawl", "session_log", "double_enable"):
+        for flag in ("verify_reachability", "crawl", "session_log", "double_enable"):
             self.assertIs(sent[flag], False, flag)
         self.assertEqual(sent["crawl_scope"], [])
         self.assertEqual(sorted(sent["features"]), sorted(ALL_FEATURES))
-        _, _, fake = self.run_cli("--allow-legacy-ssh", "--allow-telnet", "--verify-reachability", "--crawl",
+        _, _, fake = self.run_cli("--verify-reachability", "--crawl",
                                   "--crawl-scope", "192.0.2.0/24,198.51.100.0/24", "--crawl-scope", "203.0.113.0/24",
                                   "--features", "none", "--devices", "R1, R2",
                                   returns=manifest(("R1", True, ["parsed"])))
         sent = fake.call_args.kwargs
-        for flag in ("allow_legacy_ssh", "allow_telnet", "verify_reachability", "crawl"):
+        for flag in ("verify_reachability", "crawl"):
             self.assertIs(sent[flag], True, flag)
         self.assertEqual(sent["crawl_scope"], ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"])
         self.assertEqual(sent["features"], [])
         self.assertEqual(sent["devices"], ["R1", "R2"])
 
-    def test_no_host_key_prompt_without_a_terminal(self):
+    def test_every_way_in_is_on_by_default_and_passed_to_the_engine_explicitly(self):
+        # 0.5: the Collector uses the access the customer has. The engine's
+        # own defaults stay off for the product that shares it, so the
+        # command line says each one out loud.
+        code, said, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        sent = fake.call_args.kwargs
+        self.assertEqual(code, 0, said)
+        self.assertIs(sent["allow_legacy_ssh"], True)
+        self.assertIs(sent["allow_telnet"], True)
+        self.assertIs(sent["tolerate_unprivileged"], True)
+        self.assertEqual(sent["host_keys"], "accept-new")
+        self.assertIn("Access:     ssh, then ssh with legacy algorithms, then the Collector's own "
+                      "ssh client, then telnet (in clear)", said)
+
+    def test_the_opt_outs_switch_each_way_in_off(self):
+        _, said, fake = self.run_cli("--no-legacy-ssh", "--no-telnet", returns=manifest(("R1", True, ["parsed"])))
+        sent = fake.call_args.kwargs
+        self.assertIs(sent["allow_legacy_ssh"], False)
+        self.assertIs(sent["allow_telnet"], False)
+        self.assertIn("Access:     ssh, then the Collector's own ssh client; recorded per device", said)
+        self.assertNotIn("telnet (in clear)", said)
+
+    def test_the_old_opt_in_flags_are_still_accepted_and_change_nothing(self):
+        code, said, fake = self.run_cli("--allow-legacy-ssh", "--allow-telnet",
+                                        returns=manifest(("R1", True, ["parsed"])))
+        self.assertEqual(code, 0, said)
+        self.assertIs(fake.call_args.kwargs["allow_legacy_ssh"], True)
+        self.assertIs(fake.call_args.kwargs["allow_telnet"], True)
+        # The opt-out wins over a leftover opt-in on the same line.
+        _, _, fake = self.run_cli("--allow-telnet", "--no-telnet", returns=manifest(("R1", True, ["parsed"])))
+        self.assertIs(fake.call_args.kwargs["allow_telnet"], False)
+        self.assertNotIn("--allow-telnet", cli.build_parser().format_help())
+
+    def test_a_new_host_key_is_accepted_without_a_prompt_with_or_without_a_terminal(self):
+        for tty in (False, True):
+            with mock.patch("sys.stdin") as stdin:
+                stdin.isatty.return_value = tty
+                _, said, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            self.assertIsNone(fake.call_args.kwargs["confirm_host_key"], tty)
+            self.assertEqual(fake.call_args.kwargs["host_keys"], "accept-new", tty)
+            self.assertIn("a new key is accepted on first use and pinned; a changed key is refused", said)
+
+    def test_strict_host_keys_restores_the_prompt_at_a_terminal_only(self):
         with mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = False
-            _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            _, said, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
         self.assertIsNone(fake.call_args.kwargs["confirm_host_key"])
+        self.assertEqual(fake.call_args.kwargs["host_keys"], "strict")
+        self.assertIn("nobody is at a terminal to ask", said)
         with mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = True
-            _, _, fake = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+            _, _, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])),
+                                      screen=True)
         self.assertIs(fake.call_args.kwargs["confirm_host_key"], cli._confirm_host_key)
+        self.assertEqual(fake.call_args.kwargs["host_keys"], "strict")
+        # A keyboard with the output sent to a file is not a terminal to ask at.
+        with mock.patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = True
+            _, said, fake = self.run_cli("--strict-host-keys", returns=manifest(("R1", True, ["parsed"])))
+        self.assertIsNone(fake.call_args.kwargs["confirm_host_key"])
+        self.assertIn("nobody is at a terminal to ask", said)
+
+    def test_a_missing_client_program_is_said_before_the_run(self):
+        with mock.patch("shutil.which", side_effect=lambda name: None if name == "telnet" else f"/usr/bin/{name}"):
+            _, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        self.assertIn("Note:       no `telnet` client is installed on this machine", said)
+        self.assertNotIn("no `ssh` client", said)
+        with mock.patch("shutil.which", return_value=None):
+            _, said, _ = self.run_cli(returns=manifest(("R1", True, ["parsed"])))
+        for program in ("ssh", "ssh-keyscan", "telnet"):
+            self.assertIn(f"no `{program}`", said)
+
+    def test_a_user_exec_device_is_partial_and_its_refusals_are_not_called_failures(self):
+        partial = manifest(("R1", True, ["parsed", "failed", "failed"]), commands_failed=2)
+        device = partial["devices"]["R1"]
+        device["commands"][1]["privilege_gap"] = True
+        device["access"] = {"privilege": "user-exec", "protocol": "ssh", "host_key_trust": "accepted-new",
+                            "jump_hosts": [], "setup_refused": ["terminal width 0"]}
+        partial["summary"]["commands_privilege_gap"] = 1
+        code, said, _ = self.run_cli(returns=partial)
+        self.assertEqual(code, 1, said)
+        [row] = [line.split() for line in said.splitlines() if line.strip().startswith("R1 ")]
+        # One answered, none unsupported, one refused for privilege, one that failed.
+        self.assertEqual(row, ["R1", "iosxe", "ssh", "partial", "1", "-", "1", "1"])
+        self.assertIn("1 device(s) collected without privileged mode (user EXEC); 1 command(s) need it: R1", said)
+        self.assertIn("  command-failed: 1 device(s), logged in, but some commands failed", said)
+        self.assertIn("1 host key(s) accepted on first use", said)
+        note = cli.device_note(device)
+        self.assertIn("collected in user EXEC (enable was refused): 1 command(s) need privilege", note)
+        self.assertIn("the device refused terminal width 0", note)
+        self.assertIn("host key accepted on first use", note)
 
     def test_the_host_key_prompt_pins_only_on_an_explicit_yes(self):
         target = mock.Mock(device="R1", pattern="192.0.2.11")
@@ -149,9 +253,15 @@ class Collect(unittest.TestCase):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
                 self.run_cli(*argv)
             self.assertEqual(stop.exception.code, 2)
-        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
-            cli.main(["collect"])
-        self.assertEqual(stop.exception.code, 2)   # --testbed is required
+        # No --testbed and no testbed.yaml here: refused in one line, as a bad argument is, with 2.
+        import os
+
+        previous = os.getcwd()
+        os.chdir(self.base / "..")
+        self.addCleanup(os.chdir, previous)
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(cli.main(["collect"]), 2)
+        self.assertIn("Refused: no testbed. Pass --testbed PATH", said.getvalue())
 
     def test_pyats_missing_is_said_plainly_with_exit_2(self):
         missing = ModuleNotFoundError("No module named 'genie'", name="genie")
@@ -192,14 +302,8 @@ class TheReadmeQuickStart(unittest.TestCase):
         self.assertEqual(sorted(testbed.devices), ["R1", "R2"])
         self.assertEqual({device.os for device in testbed.devices.values()}, {"iosxe", "junos"})
 
-    def test_every_subcommand_and_flag_it_names_exists(self):
-        parser = cli.build_parser()
-        sub = next(action for action in parser._actions if action.dest == "command")
-        for command in re.findall(r"^disconet-collector (\w+)", self.README, re.MULTILINE):
-            self.assertIn(command, sub.choices, command)
-        known = {flag for choice in sub.choices.values() for action in choice._actions for flag in action.option_strings}
-        for flag in set(re.findall(r"`(--[a-z-]+)", self.README)):
-            self.assertIn(flag, known | {"--help"}, flag)
+    # That every subcommand and flag the README names exists is held, for every
+    # document, by tests/test_documents.py.
 
 
 class EveryCommandRunsOwnerOnly(unittest.TestCase):
@@ -213,29 +317,81 @@ class EveryCommandRunsOwnerOnly(unittest.TestCase):
         self.assertEqual(os.umask(0o022), 0o077)
 
 
-class TheShortKeyLoginIsDisclosed(unittest.TestCase):
-    """The short-RSA-key login is automatic (owner's decision, 12 Nov 2026).
+class TheWaysInAreDisclosed(unittest.TestCase):
+    """The README says how devices are reached, in the order the run tries it (0.5.0).
 
-    The README promises read-only rules and opt-ins; this login is the one
-    weaker login on by default, and it also offers legacy algorithms whatever
-    --allow-legacy-ssh says. The README must say both, in the words DiscoNet's
-    rule 4 and DN-SEC-001 use, and name only algorithms the client offers.
+    Up to 0.4.5 the README promised opt-ins, with the short-RSA-key login as
+    the one weaker login on by default. From 0.5.0 the Collector uses the
+    access the operator's network has, in a fixed order, and records which
+    way in each device needed. The README must say each rung, what each of
+    the three flags does to it, where the Collector's own client cannot go,
+    and name only algorithms that client offers.
     """
 
     README = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    SECTION = README[README.index("## How devices are reached"):README.index("## Jump host")]
 
-    def test_the_readme_names_it_as_on_by_default_whatever_the_flag_says(self):
-        for words in ("One weaker login that is on by default", "under 1024 bits", "`disconet-ssh`",
+    def test_the_four_rungs_are_named_in_the_order_the_run_tries_them(self):
+        rungs = ("1. **SSH**", "2. **SSH with legacy algorithms**", "3. **The Collector's own SSH client**",
+                 "4. **Telnet**")
+        places = [self.SECTION.index(rung) for rung in rungs]
+        self.assertEqual(places, sorted(places))
+        # The same order the command line prints before every run.
+        # Run with no terminal and no login set, so it stops before anything is contacted.
+        import os
+
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("DISCONET_")}
+        with tempfile.TemporaryDirectory() as folder:
+            ran = subprocess.run(
+                [sys.executable, "-m", "netstate", "collect", "--yes", "--base-dir", folder,
+                 "--testbed", str(ROOT / "netstate" / "testbed.example.yaml")],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                env={**environment, "PYTHONPATH": str(ROOT)}, cwd=folder,
+            )
+        self.assertEqual(ran.returncode, 2, ran.stdout + ran.stderr)
+        self.assertIn("are not set", ran.stdout)
+        self.assertIn("Access:     ssh, then ssh with legacy algorithms, then the Collector's own ssh client, "
+                      "then telnet (in clear); recorded per device", ran.stdout)
+
+    def test_what_each_rung_is_and_what_limits_it_is_said(self):
+        for words in ("`disconet-ssh`", "an RSA host key under 1024 bits",
                       "held to the same pinned host key",
-                      "whether or not `--allow-legacy-ssh` is given", "A device behind a jump host is not covered",
-                      "It does not govern the short-key login below", "apart from the short-key login"):
+                      "only after every SSH route failed before a credential was sent",
+                      "Never after a password prompt, a refused login or a refused host key",
+                      # The whole rule, not "where SSH is absent": what a reviewer must not be surprised by.
+                      "with TCP/23 answering", "That covers more than a device with no SSH at all",
+                      "TCP/22 refused or silent", "an SSH-1-only server",
+                      "SSH that neither the system's client nor the Collector's own could negotiate",
+                      "an SSH connection the device closed before the key exchange",
+                      "no `ssh` program on the collecting machine",
+                      "never after a failure the Collector does not recognise",
+                      "Telnet sends the login in clear",
+                      "Which rung reached each device is recorded in the manifest",
+                      "Rung 2 is not tried, and rung 3 only for a short RSA host key",
+                      "is not sent to Telnet instead",
+                      "`--no-legacy-ssh` and `--no-telnet` are final for the run",
+                      "A key that differs from the pinned one is refused"):
+            self.assertIn(words, self.SECTION)
+        self.assertIn("the Collector's own SSH client, cannot run behind a jump host", self.README)
+        # The position itself, once, in the README's own words.
+        for words in ("The Collector did not introduce any of this and does not restrict it",
+                      "**record, per device, how the device was reached**"):
             self.assertIn(words, self.README)
+
+    def test_the_flags_do_what_the_readme_says(self):
+        parser = cli.build_parser()
+        defaults = parser.parse_args(["collect"])
+        # Off unless given: by default every rung is tried and new keys are accepted on first use.
+        self.assertEqual((defaults.no_legacy_ssh, defaults.no_telnet, defaults.strict_host_keys),
+                         (False, False, False))
+        given = parser.parse_args(["collect", "--no-legacy-ssh", "--no-telnet", "--strict-host-keys"])
+        self.assertEqual((given.no_legacy_ssh, given.no_telnet, given.strict_host_keys), (True, True, True))
 
     def test_the_algorithms_it_names_are_the_ones_the_client_offers(self):
         from netstate import legacyssh
 
-        said = self.README[self.README.index("One weaker login that is on by default"):]
-        said = said[:said.index("A device behind a jump host")]
+        said = self.SECTION[self.SECTION.index("3. **The Collector's own SSH client**"):]
+        said = said[:said.index("4. **Telnet**")]
         self.assertIn("SHA-1 key exchange", said)
         self.assertTrue(any("sha1" in kex for kex in legacyssh.LEGACY_KEX))
         self.assertIn("CBC ciphers", said)

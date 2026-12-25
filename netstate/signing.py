@@ -70,8 +70,8 @@ def _cryptography():
     except ImportError as exc:
         raise SigningError(
             "signing needs the Python package 'cryptography', which is not installed in this "
-            "Python. Install it where DiscoNet is installed (`pip install cryptography`). An "
-            "archive that is not signed is exported and verified without it."
+            "Python: the Collector's installation is incomplete; reinstall it from the package or "
+            "bundle you were given. An archive that is not signed is exported and verified without it."
         ) from exc
     return ed25519, serialization, InvalidSignature
 
@@ -221,7 +221,7 @@ def _load_private(path: Path) -> Any:
         # The key is created unencrypted, guarded by its file mode as an ssh
         # key is; one with a passphrase was put there by hand.
         raise SigningError(
-            f"the signing key {path} is encrypted with a passphrase; DiscoNet's export key "
+            f"the signing key {path} is encrypted with a passphrase; the Collector's export key "
             f"is an unencrypted PKCS8 PEM kept readable by you alone. Pass --key with "
             f"another path to have a new one created there"
         ) from exc

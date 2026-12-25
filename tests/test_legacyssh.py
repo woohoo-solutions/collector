@@ -225,7 +225,7 @@ class TheCollectorFallsBackByItself(DoubleEnableTestCase):
 
         self.assertFalse(outcome.connected)
         self.assertIn("Bad Password", outcome.error)
-        self.assertIn("DiscoNet's own ssh client", outcome.error)
+        self.assertIn("the Collector's own ssh client", outcome.error)
         # Not the short-key hint, and not legacy algorithms: the relay
         # offered those, and finalize must not suggest them again.
         self.assertNotIn("under 1024 bits", outcome.error)
@@ -237,7 +237,9 @@ class TheCollectorFallsBackByItself(DoubleEnableTestCase):
 
         self.assertEqual(device.commands, ["<connect>"])
         self.assertIn("under 1024 bits", outcome.error)
-        self.assertIn("jump host's ssh client", outcome.error)
+        # One sentence, and it says why: the client that refused is not ours.
+        self.assertIn("the Collector's own ssh client cannot be used behind a jump host: the ssh "
+                      "client that refused this device is the jump host's", outcome.error)
 
     def test_any_other_refusal_is_never_relayed(self):
         device = self.device("Permission denied, please try again.\n", errors=[CONNECT_FAILED])

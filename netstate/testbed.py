@@ -35,10 +35,14 @@ def placeholder_name(address: str) -> str:
 # where `devices:` puts it. Anything deeper belongs to the device above. The
 # name may define an anchor (`  R1: &xr`) for other devices to refer to: not
 # read as a device, its lines joined the block above and were commented out
-# with it. A device in any other form on its name line is caught by
-# _check_blocks rather than read.
+# with it. The name may stand in quotes, single or double, which is how a
+# name YAML would otherwise read as something else is written (`"2960":` is a
+# name, `2960:` is a number, and a testbed's device names must be text); the
+# name read is what is between them. A device in any other form on its name
+# line is caught by _check_blocks rather than read.
+_NAME = r"""(?P<quote>["']?)(?P<name>[A-Za-z0-9_.-]+)(?P=quote)"""
 _DEVICE_LINE = re.compile(
-    r"^  (?P<name>[A-Za-z0-9_.-]+):(?:[ \t]+(?P<anchor>&[^\s#]+))?\s*(?:#.*)?$"
+    rf"^  {_NAME}:(?:[ \t]+(?P<anchor>&[^\s#]+))?\s*(?:#.*)?$"
 )
 
 
@@ -56,7 +60,7 @@ _TOP_LEVEL_KEY = re.compile(r"^[A-Za-z_][\w.-]*\s*:")
 # found and fixed, and nothing in the file says so. A comment the name line
 # carried live is carried behind the prefix too.
 _DISABLED_LINE = re.compile(
-    r"^  # (?P<name>[A-Za-z0-9_.-]+):(?:[ \t]+&[^\s#]+)?\s*(?:#.*)?$"
+    rf"^  # {_NAME}:(?:[ \t]+&[^\s#]+)?\s*(?:#.*)?$"
 )
 
 

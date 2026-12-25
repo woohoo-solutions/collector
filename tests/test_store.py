@@ -286,7 +286,10 @@ class PrunedSnapshotTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("pruned", message)
         self.assertIn(str(elsewhere), message)
-        self.assertIn("--db", message)
+        self.assertIn("Put the estate database it was collected into back", message)
+        # Nothing of another product's command line: no flag, no command.
+        self.assertNotIn("--db", message)
+        self.assertNotIn("disconet db", message)
 
     def test_a_pruned_snapshot_whose_database_was_moved_away_says_so(self):
         """BUG-193: the default database gone from beside the snapshots is the same case."""
@@ -323,7 +326,8 @@ class PrunedSnapshotTests(unittest.TestCase):
 
         with self.assertRaises(CollectionError) as caught:
             Snapshot.from_db(store.default_path(self.base), "nope")
-        self.assertIn("db list", str(caught.exception))
+        self.assertIn("holds no run called", str(caught.exception))
+        self.assertNotIn("db list", str(caught.exception))
 
 
 class TheDatabaseFileStandsAlone(unittest.TestCase):
@@ -667,7 +671,8 @@ class WhatTheReviewFoundInTheEstateTable(unittest.TestCase):
         self.connection.close()
         with self.assertRaises(store.SchemaTooNew) as caught:
             store.connect(self.db)
-        self.assertIn("newer DiscoNet", str(caught.exception))
+        self.assertIn("written by a newer release", str(caught.exception))
+        self.assertIn("Upgrade the Collector", str(caught.exception))
         self.connection = store.connect(store.default_path(Path(tempfile.mkdtemp())))
 
     def test_a_version_one_database_is_migrated_and_its_split_rows_folded(self):

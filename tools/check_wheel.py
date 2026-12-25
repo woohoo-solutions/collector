@@ -4,8 +4,8 @@
     python tools/check_wheel.py dist/disconet_collector-0.2.0-py3-none-any.whl
     python tools/check_wheel.py --tag v0.2.0
 
-The first checks that a wheel holds the allowlist and neither the tests nor
-the tools. The second checks that a tag names the version in
+The first checks that a wheel holds the allowlist and the example testbed,
+and neither the tests nor the tools. The second checks that a tag names the version in
 netstate/__init__.py, so a tag cannot publish a version the package does not
 report. Exit 0 when the check holds, 1 when it does not.
 """
@@ -33,6 +33,8 @@ def wheel_problems(path: Path) -> list[str]:
     problems = []
     if "netstate/commands.yaml" not in names:
         problems.append("the allowlist netstate/commands.yaml is missing")
+    if "netstate/testbed.example.yaml" not in names:
+        problems.append("the example testbed netstate/testbed.example.yaml is missing")
     if "netstate/cli.py" not in names:
         problems.append("netstate/cli.py is missing")
     stray = [name for name in names if name.startswith(("tests/", "tools/"))]

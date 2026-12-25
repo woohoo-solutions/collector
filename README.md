@@ -128,7 +128,8 @@ Things to know:
   keeps the old file as `testbed.yaml.bak`.
 - `--check` then logs in to each device once, one at a time, sends nothing,
   and writes the `os` each prompt proved. It stops after two password
-  refusals in a row.
+  refusals in a row. With `--no-telnet` a device that offers only Telnet is
+  named and not logged in to; it is still written into the testbed.
 - `init` exits 0 when everything listed answered, 1 when the testbed was
   written but something listed was silent or a line of the file could not be
   read, 2 when nothing was written.

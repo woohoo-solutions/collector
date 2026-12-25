@@ -458,9 +458,14 @@ def _add_testbed_commands(sub: Any) -> None:
                       help="write allow_legacy_ssh: true into the testbed. `collect` tries legacy ssh "
                            "algorithms by default either way; the line matters to a tool that runs the "
                            "engine with them off")
-    init.add_argument("--allow-telnet", action="store_true",
-                      help="write allow_telnet: true into the testbed. `collect` tries telnet last by "
-                           "default either way; the line matters to a tool that runs the engine with it off")
+    telnet = init.add_mutually_exclusive_group()
+    telnet.add_argument("--allow-telnet", action="store_true",
+                        help="write allow_telnet: true into the testbed. `collect` tries telnet last by "
+                             "default either way; the line matters to a tool that runs the engine with it off")
+    telnet.add_argument("--no-telnet", action="store_true",
+                        help="with --check, log in to no device over telnet: one that offers only telnet is "
+                             "named and left out. It is still written into the testbed as telnet; give "
+                             "--no-telnet to `collect` too")
     init.add_argument("--check", action="store_true",
                       help="then log in to each device once, in turn, to prove the credentials and the os. "
                            "Stops after 2 password refusals in a row, so the account is not locked out")
@@ -534,6 +539,7 @@ def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
         default_os=args.default_os,
         allow_legacy_ssh=args.allow_legacy_ssh,
         allow_telnet=args.allow_telnet,
+        no_telnet=args.no_telnet,
         check=args.check,
         check_limit=args.check_limit,
     )
@@ -582,7 +588,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         _out(f"Refused: {exc}.")
         return 2
     _out()
-    for line in builder.next_steps(result):
+    for line in builder.next_steps(result, no_telnet=args.no_telnet):
         _out(line)
     _out()
     return 0 if result.complete else 1

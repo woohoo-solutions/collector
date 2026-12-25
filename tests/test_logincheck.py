@@ -305,8 +305,8 @@ class OsFromLoginCheckTests(unittest.TestCase):
 class InitWithCheck(InADirectory):
     """`init --check` end to end: the testbed is written, checked, and written again."""
 
-    def check(self, script: dict, environment: dict, interactive=False, typed=None):
-        table = {(f"192.0.2.{n}", 22): OPEN for n in range(1, 6)}
+    def check(self, script: dict, environment: dict, interactive=False, typed=None, telnet=(), **wanted):
+        table = {(f"192.0.2.{n}", 23 if n in telnet else 22): OPEN for n in range(1, 6)}
         connects: list[str] = []
         typed = dict(typed or {})
         asked: list[str] = []
@@ -335,7 +335,7 @@ class InitWithCheck(InADirectory):
             for name in ("DISCONET_USERNAME", "DISCONET_PASSWORD", "DISCONET_ENABLE_PASSWORD"):
                 if name not in environment:
                     os.environ.pop(name, None)
-            result = builder.run_init(self.request(subnets=["192.0.2.0/29"], check=True), terminal)
+            result = builder.run_init(self.request(subnets=["192.0.2.0/29"], check=True, **wanted), terminal)
         return result, connects, asked
 
     ENVIRONMENT = {"DISCONET_USERNAME": "ops", "DISCONET_PASSWORD": "x", "DISCONET_ENABLE_PASSWORD": "x"}
@@ -348,6 +348,25 @@ class InitWithCheck(InADirectory):
         self.assertIn("os: corrected on 1 device(s) from the login prompt", self.printed())
         self.assertIn("Logins:    5 ok, 0 failed", self.printed())
         self.assertTrue(result.complete)
+
+    def test_no_telnet_leaves_a_telnet_only_device_out_of_the_check(self):
+        # Without the flag it is logged in to, in clear, as the testbed says.
+        result, connects, _ = self.check({}, self.ENVIRONMENT, telnet=(2, 4))
+        self.assertEqual(len(connects), 5)
+        self.output.unlink()
+        result, connects, _ = self.check({}, self.ENVIRONMENT, telnet=(2, 4), no_telnet=True)
+        self.assertEqual(connects, ["dev_192_0_2_1", "dev_192_0_2_3", "dev_192_0_2_5"])
+        self.assertIn("telnet only and --no-telnet given: dev_192_0_2_2, dev_192_0_2_4", self.printed())
+        self.assertIn("Login check: 3 device(s)", self.printed())
+        self.assertEqual(self.devices()["dev_192_0_2_2"]["connections"]["cli"]["protocol"], "telnet")
+        self.assertTrue(builder.next_steps(result, no_telnet=True)[-1].endswith(" --no-telnet"))
+        self.assertFalse(builder.next_steps(result)[-1].endswith("--no-telnet"))
+
+    def test_no_telnet_with_nothing_but_telnet_logs_in_nowhere_and_says_why(self):
+        result, connects, _ = self.check({}, self.ENVIRONMENT, telnet=range(1, 6), no_telnet=True)
+        self.assertEqual(connects, [])
+        self.assertIn("Login check not run: every device that answered is telnet only", self.printed())
+        self.assertFalse(result.complete)
 
     def test_the_stop_after_two_refusals_is_printed_and_the_testbed_stays_written(self):
         result, connects, _asked = self.check(

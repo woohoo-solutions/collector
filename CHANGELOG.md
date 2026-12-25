@@ -110,7 +110,8 @@ the new position explicitly.
   now holds `ssh` to one password per login (`NumberOfPasswordPrompts=1`).
 - **`--no-telnet` covers a testbed that names Telnet itself.** A device with
   `protocol: telnet`, a literal `telnet` command, or a jump host logged into
-  over Telnet is reported (`telnet-off`) and nothing is sent to it. The next
+  over Telnet is reported (`telnet-off`) and nothing is sent to it. `init
+  --check` has the same flag and leaves a Telnet-only device out. The next
   command a run prints, `--retry-failed` included, repeats the run's
   `--no-legacy-ssh`, `--no-telnet` and `--strict-host-keys`.
 - **The order is fixed: SSH, SSH with the legacy algorithms the device

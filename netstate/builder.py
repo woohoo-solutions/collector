@@ -93,6 +93,8 @@ class InitRequest:
     default_os: str = DEFAULT_OS
     allow_legacy_ssh: bool = False
     allow_telnet: bool = False
+    # The run's never: --check logs in to no device written as telnet.
+    no_telnet: bool = False
     check: bool = False
     check_limit: int = 0
 
@@ -449,12 +451,17 @@ def _check(
         return
     names = testbedgen.unique_names(plan.hosts, reserved=(plan.jump.name,) if plan.jump else ())
     silent = [names[address] for address in found.listed_silent if address in names]
-    tried = len(plan.hosts) - len(silent)
+    in_clear = [names[host.address] for host in plan.hosts
+                if request.no_telnet and host.telnet and names[host.address] not in silent]
+    if in_clear:
+        say(f"  Not logged in to, telnet only and --no-telnet given: {_shown(in_clear, len(in_clear))}")
+    tried = len(plan.hosts) - len(silent) - len(in_clear)
     if request.check_limit > 0:
         tried = min(tried, request.check_limit)
     if tried <= 0:
-        say("  Login check not run: no device answered the probe, so there is none to log in to.")
-        result.logins = logincheck.LoginReport(not_run="no device answered the probe")
+        why = "every device that answered is telnet only" if in_clear else "no device answered the probe"
+        say(f"  Login check not run: {why}, so there is none to log in to.")
+        result.logins = logincheck.LoginReport(not_run=why)
         return
     try:
         asked = credentials.ensure_for_testbed(
@@ -476,7 +483,7 @@ def _check(
     try:
         report = logincheck.check_logins(
             plan, output, limit=request.check_limit, progress=progress,
-            confirm_host_key=terminal.confirm_host_key, skip=silent,
+            confirm_host_key=terminal.confirm_host_key, skip=[*silent, *in_clear],
         )
     except CollectionError as exc:
         say(f"  Login check not run: {exc}. The testbed is written.")
@@ -501,7 +508,7 @@ def _check(
         + (f", {sum(len(names) for names in report.not_tried.values())} not tried" if report.stopped else ""))
 
 
-def next_steps(result: InitResult) -> list[str]:
+def next_steps(result: InitResult, no_telnet: bool = False) -> list[str]:
     """What to run next, with the variables the testbed needs in the environment."""
     if result.path is None:
         return []
@@ -511,5 +518,5 @@ def next_steps(result: InitResult) -> list[str]:
         lines.append(f"  The logins ({', '.join(needed)}) are asked for at the terminal when collect starts; "
                      f"for a run without a terminal, export them first.")
     lines.append("  collect corrects this testbed from what the devices answer, keeping a backup.")
-    lines.append(f"  Next: disconet-collector collect --testbed {result.path}")
+    lines.append(f"  Next: disconet-collector collect --testbed {result.path}" + (" --no-telnet" if no_telnet else ""))
     return lines

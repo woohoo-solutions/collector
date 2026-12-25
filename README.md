@@ -803,9 +803,33 @@ Details, and what a security reviewer needs, are in
 
 Version 0.5.0 is verified by its test suite, which runs the engine and the
 command line against fake devices, unicon's mock device and a local SSH
-server that offers only what old IOS offers. It has not been verified against
-real equipment. The owner's lab run on Cisco 1841 routers and Catalyst
-2950/2960 switches is pending; its checklist is
+server that offers only what old IOS offers.
+
+It has also been run by its owner against **one real device**, on 25 December
+2026: a Cisco 1812 router on IOS 12.4(15)T6, over SSH, from Ubuntu 26.04 with
+Python 3.12 and OpenSSH 10.2, with `--no-telnet --strict-host-keys`. On that
+device:
+
+- the login with the legacy algorithms it needs, the host-key question on the
+  first run and none on the second;
+- a full collection in privileged mode: 49 commands answered, 25 the image does
+  not have, no secret left readable in the running configuration;
+- a collection in user EXEC after a refused `enable`;
+- a key not pinned, a changed key and a testbed that says Telnet, each refused;
+- a wrong password: one failed login in the router's log, no second device tried;
+- a command that timed out: the session recovered in place, and the answers
+  after it were stored under their own commands;
+- `export`, `verify` (a changed archive refused) and `support-bundle`, with
+  neither login password in any archive.
+
+The run found defects, which are corrected in this release
+([CHANGELOG.md](CHANGELOG.md)).
+
+**Not proven on real equipment**: collection over Telnet, which is on by
+default; any switch; IOS 12.1, 12.2 and 15.x, IOS-XE, IOS-XR, Junos and ASA;
+RSA keys under 1024 bits; SSH version 1; a line password; VTY lines all in
+use; a session cut in mid-run; a jump host; and more than one device in a run.
+The full checklist is
 [docs/pilot-hardening/LAB-RUN-0.5.md](docs/pilot-hardening/LAB-RUN-0.5.md).
 
 One earlier fact, from the repository's history: the engine, as DiscoNet's
@@ -816,7 +840,7 @@ Telnet, the Collector's own SSH client, first-use host keys, retries, `init`,
 `finalize`, the summary) was part of it, and no IOS device was.
 
 This section is the one place field status is stated; the other documents
-point here. It will be updated with the result of the lab run.
+point here.
 
 ## For programs that use the engine
 

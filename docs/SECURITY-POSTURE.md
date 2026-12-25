@@ -88,15 +88,18 @@ Version 0.5.0 is verified by its test suite: against fake devices, against
 unicon's mock device (a local program standing in for a router: login,
 enable, `show` commands, a real Genie parse), and, for the Collector's own
 SSH client, against a local SSH server that offers only what old IOS offers.
-**It has not been verified against real equipment.** The owner's lab run on
-Cisco 1841 routers and Catalyst 2950/2960 switches is pending
-(`docs/pilot-hardening/LAB-RUN-0.5.md` in the repository).
+It has also been run by its owner against **one real device**, a Cisco 1812
+router on IOS 12.4(15)T6, over SSH with `--no-telnet --strict-host-keys`.
+**Not proven on real equipment**: collection over Telnet, which is on by
+default, a jump host, any switch and any other operating system or version.
+`README.md`, "Field status", lists what that run showed and what it did not.
 
 What that means for a reviewer: the statements below about the Collector's
 own code (what it imports, what it writes and with which modes, what an
 archive contains) are held by tests and do not depend on a device. The
 statements about a session through the real `ssh`, `ssh-keyscan` and `telnet`
-to a real device or through a real jump host rest on the code and on fakes.
+to a real device or through a real jump host rest on the code, on fakes and,
+for SSH, on that one router.
 If your review needs more, run a collection against a lab device with the
 host's outbound traffic logged.
 

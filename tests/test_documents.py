@@ -241,15 +241,19 @@ class WhatTheDocumentsPointAtIsThere(unittest.TestCase):
                 with self.subTest(document=name, variable=variable):
                     self.assertIn(re.sub(r"_\d+$", "", variable), base | example)
 
-    def test_field_status_is_stated_once_per_document_and_claims_no_device(self):
+    def test_field_status_is_stated_once_per_document_and_claims_one_device(self):
         stale = re.compile(r"not yet (?:run|met|been run)|has not yet|have not yet|fixtures and test doubles", re.IGNORECASE)
         for name in ("README.md", "docs/SECURITY-POSTURE.md"):
             text = text_of(name)
             with self.subTest(document=name):
                 self.assertEqual(text.count("\n## Field status\n"), 1)
                 section = text.split("\n## Field status\n", 1)[1].split("\n## ", 1)[0]
-                self.assertIn("not been verified against real equipment", " ".join(section.split()))
-                self.assertIn("pending", section)
+                said = " ".join(section.split())
+                # The owner's lab run of December 2026: one router, and what it left open.
+                self.assertIn("against **one real device**", said)
+                self.assertIn("Cisco 1812 router on IOS 12.4(15)T6", said)
+                self.assertRegex(said, r"\*\*Not proven on real equipment\*\*: collection over Telnet, which is on by default")
+                self.assertNotIn("pending", section)
                 # Nowhere else: the scattered repeats are gone.
                 self.assertIsNone(stale.search(text.replace(section, "")))
         for name in ("SECURITY.md", "docs/INSTALL-OFFLINE.md"):

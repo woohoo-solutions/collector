@@ -173,6 +173,9 @@ REASONS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# What each OS calls its whole configuration (`raw_only` in commands.yaml).
+CONFIGURATION_COMMANDS = ("show running-config", "show configuration")
+
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
     AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, LINE_PASSWORD, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
@@ -291,7 +294,7 @@ def command_code(entry: dict[str, Any]) -> str:
         return ""
     if any(detail.startswith(("not sent", "not collected")) for detail in details):
         return SESSION_LOST
-    if any("timed out" in detail or "timeout" in detail for detail in details):
+    if any("timed out" in detail or "timeout" in detail or detail.startswith("no prompt within") for detail in details):
         return COMMAND_TIMEOUT
     return COMMAND_FAILED
 
@@ -299,6 +302,12 @@ def command_code(entry: dict[str, Any]) -> str:
 def device_code(entry: dict[str, Any]) -> str:
     """The code of what a retry could cure on this device, or "" for one that is done."""
     return command_code(entry) if entry.get("connected") else reason_code(entry)
+
+
+def _legacy_ssh(entry: dict[str, Any]) -> bool:
+    """Was the login offered legacy algorithms: by this run, or by the testbed an earlier one corrected?"""
+    access = entry.get("access") or {}
+    return bool(access.get("legacy_ssh_added") or access.get("testbed_legacy_ssh") or entry.get("ssh_options"))
 
 
 def how_reached(entry: dict[str, Any]) -> str:
@@ -310,7 +319,7 @@ def how_reached(entry: dict[str, Any]) -> str:
     parts = [protocol]
     if access.get("relay") or entry.get("ssh_client"):
         parts.append("own client")
-    elif access.get("legacy_ssh_added") or entry.get("ssh_options"):
+    elif _legacy_ssh(entry):
         parts.append("legacy")
     if access.get("jump_hosts"):
         parts.append("via jump host")
@@ -523,7 +532,7 @@ def access_line(manifest: dict[str, Any]) -> str:
             telnet += 1
         if access.get("relay") or entry.get("ssh_client"):
             relay += 1
-        elif access.get("legacy_ssh_added") or entry.get("ssh_options"):
+        elif _legacy_ssh(entry):
             legacy += 1
         if str(access.get("host_key_trust") or "").startswith("accepted-new"):
             first_use += 1
@@ -537,6 +546,30 @@ def access_line(manifest: dict[str, Any]) -> str:
     if first_use:
         parts.append(f"{first_use} host key(s) accepted on first use")
     return ", ".join(parts) + f"; each is in manifest.json and {FAILURES_NAME}" if parts else ""
+
+
+def missing_configuration_lines(manifest: dict[str, Any], renamed: dict[str, str] | None = None) -> list[str]:
+    """The devices whose configuration was refused for lack of privilege, and what to do; [] for none.
+
+    Said apart from what is normal on old software: the configuration is
+    most of what a collection is for, and a retry does not go back for it.
+    """
+    renamed = renamed or {}
+    names = [
+        renamed.get(name, name) for name, entry in (manifest.get("devices") or {}).items()
+        if any(
+            command.get("privilege_gap") is True and str(command.get("command")) in CONFIGURATION_COMMANDS
+            for command in entry.get("commands") or []
+        )
+    ]
+    if not names:
+        return []
+    return [
+        f"Running configuration NOT collected on {len(names)} device(s): no privileged mode.",
+        *_wrapped("Fix: Check DISCONET_ENABLE_PASSWORD (or the login's privilege level), then run collect "
+                  "again with --devices; --retry-failed does not go back for it.", "    "),
+        f"    Devices: {paste_list(names)}",
+    ]
 
 
 def note_lines(manifest: dict[str, Any], limit: int = 8) -> list[str]:

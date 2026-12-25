@@ -2263,6 +2263,9 @@ class DeviceResult:
     access_protocol: str | None = None
     access_ssh_options: str | None = None
     testbed_ssh_options: bool = False
+    # Whether those name legacy algorithms, as `finalize` writes them after a
+    # first run that needed them.
+    testbed_legacy_ssh: bool = False
     host_key_trust: str | None = None
     jump_hosts: tuple[str, ...] = ()
     privilege: str | None = None
@@ -2306,7 +2309,10 @@ class DeviceResult:
         return min(moments, key=_instant_key) if moments else None
 
     def access(self) -> dict[str, Any]:
-        """The access method as the manifest records it; every key always present."""
+        """The access method as the manifest records it.
+
+        Every key always present, but `testbed_legacy_ssh`: only where true.
+        """
         return {
             "protocol": self.access_protocol,
             "ssh_options_added": self.access_ssh_options,
@@ -2318,6 +2324,7 @@ class DeviceResult:
             "jump_hosts": list(self.jump_hosts),
             "privilege": self.privilege,
             "setup_refused": list(self.setup_refused),
+            **({"testbed_legacy_ssh": True} if self.testbed_legacy_ssh else {}),
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -5903,9 +5910,9 @@ def _run_device(
     }
     declared_connection = _cli_connection(device)
     if hasattr(declared_connection, "get"):
-        session["testbed_ssh_options"] = bool(
-            hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
-        )
+        own_options = hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
+        session["testbed_ssh_options"] = bool(own_options)
+        session["testbed_legacy_ssh"] = bool(RUN_ADDED_SSH_OPTION.search(own_options or ""))
 
     def host_key_accepted() -> None:
         session["key_accepted"] = True
@@ -6993,6 +7000,7 @@ def _record_access(
         # that they exist is recorded, what they say is not.
         outcome.access_ssh_options = session.get("ssh_added") or None
         outcome.testbed_ssh_options = bool(session.get("testbed_ssh_options"))
+        outcome.testbed_legacy_ssh = bool(session.get("testbed_legacy_ssh"))
     if outcome.access_protocol == TELNET:
         outcome.host_key_trust = None
     elif session.get("key_accepted"):

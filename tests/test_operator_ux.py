@@ -510,6 +510,28 @@ class TheSummary(OperatorCase):
         self.assertEqual(code, cli.EXIT_NOTHING, said)
         self.assertIn("--no-telnet", said.rstrip().splitlines()[-1])
 
+    def test_a_configuration_refused_for_privilege_is_not_called_normal(self):
+        def gap(name, root):
+            result = answered(name)
+            result.privilege = "user-exec"
+            result.commands.append(collector.CommandResult(command="show running-config", status="failed", privilege_gap=True))
+            return result
+
+        self.behaviour = {"R1": gap}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertIn("Running configuration NOT collected on 1 device(s): no privileged mode.", said)
+        self.assertIn("Check DISCONET_ENABLE_PASSWORD", said)
+        self.assertLess(said.index("NOT collected on 1"), said.index("Normal on old software"))
+        self.behaviour = {}
+        self.assertNotIn("NOT collected", self.collect()[1])
+
+    def test_a_command_that_got_no_prompt_in_time_is_a_timeout(self):
+        # The engine's own words, not the ones a test made up.
+        status, detail = collector.describe_failure(TimeoutError("timeout occurred"), 2, extended=True)
+        entry = {"connected": True, "commands": [{"command": "show version", "status": status, "detail": detail}]}
+        self.assertEqual(runreport.device_code(entry), "command-timeout")
+
     def test_failures_txt_holds_every_message_in_full(self):
         self.fail_some()
         long_error = AUTH_REFUSED + " " + "the dialog said so, " * 30

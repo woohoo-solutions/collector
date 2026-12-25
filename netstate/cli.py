@@ -1319,6 +1319,11 @@ def _collect(args: argparse.Namespace) -> int:
         _out("Not collected, by cause:")
         for line in groups:
             _out(line)
+    missing = runreport.missing_configuration_lines(result, renamed)
+    if missing:
+        _out()
+        for line in missing:
+            _out(line)
     notes = runreport.note_lines(result)
     if notes:
         _out()

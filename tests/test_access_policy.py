@@ -1514,6 +1514,18 @@ class TheManifestRecordsHowEachDeviceWasReached(LadderTestCase):
         self.assertEqual((access["ssh_options_added"], access["testbed_ssh_options"]), (KEX_OPTION, True))
         for secret in ("bastion-secret-9", "bastion.example.net", "id_estate", "ProxyCommand"):
             self.assertNotIn(secret, str(access))
+    def test_legacy_algorithms_the_testbed_already_lists_are_still_reported(self):
+        # finalize writes them after the first run; the second one is no less legacy.
+        from netstate import runreport
+
+        for options, legacy in ((KEX_OPTION, True), ("-o ServerAliveInterval=5", False)):
+            device = self.device("pe-1#\n", errors=[None], connection={
+                "protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
+            entry = self.collect(device).as_dict()
+            self.assertEqual(entry["access"].get("testbed_legacy_ssh", False), legacy)
+            self.assertFalse(entry["access"]["legacy_ssh_added"])
+            self.assertEqual(runreport.how_reached(entry), "ssh, legacy" if legacy else "ssh")
+
     def test_how_the_key_is_trusted_is_read_from_the_pin_file_on_every_run(self):
         pins = self.root / "known_hosts"
         key = scanned(ADDRESS)

@@ -484,6 +484,7 @@ the manifest holds:
 | `protocol` | what the session ran over: `ssh`, `telnet`, or `command` for a login the testbed spells out itself |
 | `ssh_options_added`, `legacy_ssh_added` | the legacy SSH options this run added for the device, and whether it added any |
 | `testbed_ssh_options` | whether the testbed had SSH options of its own for the device: true or false, never their text |
+| `testbed_legacy_ssh` | present, and true, only where those options name legacy algorithms, as `finalize` writes them after a run that needed them |
 | `relay`, `host_key_bits` | the Collector's own SSH client, where it made the login, and the size of the RSA host key where that was the reason |
 | `host_key_trust` | how the pinned key came to be trusted, read from `known_hosts` on every run: `accepted-new-unconfirmed`, `confirmed`, `shown-not-confirmed`, `pinned-by-hand`; `jump-host` where the jump host's client checked it, and `accepted-new-on-jump-host` or `accepted-new` where an SSH client other than this machine's pinned one asked its first-use question and was answered yes; `unmanaged` for a login the testbed spells out as a command; nothing for Telnet |
 | `jump_hosts` | the names of the jump hosts on the way |

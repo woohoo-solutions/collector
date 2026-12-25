@@ -99,6 +99,11 @@ the new position explicitly.
   Short of that, `allow_legacy_ssh` / `allow_telnet` under a device's or the
   testbed's `custom:` decide for that device either way, so `false` switches
   a way in off for one device.
+- **The summary says three things plainly.** A running configuration refused
+  for lack of privilege has its own lines, apart from what is normal on old
+  software. A login that uses legacy algorithms is `ssh, legacy` on every
+  run, not only the one that found they were needed. A command that got no
+  prompt in time is `command-timeout`, not `command-failed`.
 - **A wrong password is one failed login on the device.** Refused once,
   OpenSSH opens a second password request by itself; the Collector never
   answered it, and IOS 12.4 counted it as a second failure. The command line

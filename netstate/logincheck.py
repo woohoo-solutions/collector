@@ -201,7 +201,7 @@ def check_logins(
     if plan.jump and plan.jump.name in testbed.devices:
         reached.append(testbed.devices[plan.jump.name])
     for device in reached:
-        hostkeys.apply(device, pins)
+        hostkeys.apply(device, pins, one_password=True)
     if confirm_host_key is not None:
         hostkeys.confirm_first_use(reached, pins, confirm_host_key)
 
@@ -405,7 +405,7 @@ def connect_jump_host(
     testbed = genie_load(definition)
     device = testbed.devices[jump.name]
     pins = Path(known_hosts) if known_hosts is not None else hostkeys.known_hosts_path("testbed.yaml")
-    hostkeys.apply(device, pins)
+    hostkeys.apply(device, pins, one_password=True)
     if confirm_host_key is not None:
         hostkeys.confirm_first_use([device], pins, confirm_host_key)
     dialog = login_dialog(login_prompts(device, testbed))

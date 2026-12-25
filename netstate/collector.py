@@ -7339,7 +7339,7 @@ RUN_ADDED_SSH_OPTION = re.compile(
 # The host-key policy the run itself puts in front of every ssh it spawns
 # (hostkeys.policy_options).
 _POLICY_SSH_OPTION = re.compile(
-    r"-o\s*(?:StrictHostKeyChecking|UserKnownHostsFile|GlobalKnownHostsFile)=\S+"
+    r"-o\s*(?:StrictHostKeyChecking|UserKnownHostsFile|GlobalKnownHostsFile|NumberOfPasswordPrompts)=\S+"
 )
 # unicon's line for the program it starts: `+++ connection to spawn: ssh -l
 # netops 192.0.2.10 -p 22 <the device's whole ssh_options>, id: 1 +++`. It is
@@ -8024,7 +8024,8 @@ def run_collect(
                 return
             held.add(device.name)
             for holder in [device, *(testbed.devices[name] for name in proxy_names(device) if name in testbed.devices)]:
-                overridden = hostkeys.apply(holder, pins)
+                # Only for a run that spares the account; without, as it was.
+                overridden = hostkeys.apply(holder, pins, one_password=resilient.refusal_limit > 0)
                 if overridden:
                     log.warning(
                         "%s: the testbed's own %s is overridden: host keys are checked "

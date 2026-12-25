@@ -99,6 +99,10 @@ the new position explicitly.
   Short of that, `allow_legacy_ssh` / `allow_telnet` under a device's or the
   testbed's `custom:` decide for that device either way, so `false` switches
   a way in off for one device.
+- **A wrong password is one failed login on the device.** Refused once,
+  OpenSSH opens a second password request by itself; the Collector never
+  answered it, and IOS 12.4 counted it as a second failure. The command line
+  now holds `ssh` to one password per login (`NumberOfPasswordPrompts=1`).
 - **`--no-telnet` covers a testbed that names Telnet itself.** A device with
   `protocol: telnet`, a literal `telnet` command, or a jump host logged into
   over Telnet is reported (`telnet-off`) and nothing is sent to it. The next

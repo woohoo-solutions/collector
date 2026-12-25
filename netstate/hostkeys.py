@@ -105,6 +105,15 @@ def policy_options(path: Path | str) -> str:
     )
 
 
+# One password per login. Refused once, OpenSSH opens a second
+# keyboard-interactive request by itself before it prints another prompt. The
+# Collector never answers that one, and IOS counts it as a failed login all
+# the same: two failures against the account for one wrong password (seen on
+# a Cisco 1812, IOS 12.4(15)T6).
+ONE_PASSWORD = "-o NumberOfPasswordPrompts=1"
+_PROMPTS_KEY = "numberofpasswordprompts"
+
+
 def without_policy(options: str | None, path: Path | str | None) -> str | None:
     """``options`` with the policy prefix taken off, for what a run records.
 
@@ -117,7 +126,10 @@ def without_policy(options: str | None, path: Path | str | None) -> str | None:
     if options == prefix:
         return None
     if options.startswith(prefix + " "):
-        return options[len(prefix) + 1:] or None
+        rest = options[len(prefix) + 1:]
+        if rest == ONE_PASSWORD or rest.startswith(ONE_PASSWORD + " "):
+            rest = rest[len(ONE_PASSWORD):].lstrip()
+        return rest or None
     return options
 
 
@@ -399,11 +411,29 @@ def spawned_here(connection: Any) -> bool:
     return not connection.get("proxy")
 
 
-def apply(device: Any, path: Path | str) -> list[str]:
+def _several_passwords(connection: Any) -> bool:
+    """Does the testbed itself ask for more than one password in one login?
+
+    Its own NumberOfPasswordPrompts, or unicon's `login_creds` naming several
+    credentials to try in turn on the same session.
+    """
+    if _PROMPTS_KEY in str(connection.get("ssh_options") or "").lower():
+        return True
+    arguments = connection.get("arguments")
+    for holder in (connection, arguments if hasattr(arguments, "get") else {}):
+        named = holder.get("login_creds")
+        if isinstance(named, (list, tuple)) and len(named) > 1:
+            return True
+    return False
+
+
+def apply(device: Any, path: Path | str, one_password: bool = False) -> list[str]:
     """Put the policy in front of every ssh connection this machine spawns for ``device``.
 
     Idempotent. Returns the policy keys the testbed set itself on those
     connections, which the policy now overrides, so the caller can say so.
+    ``one_password`` also holds the client to one password per login
+    (ONE_PASSWORD), unless the testbed asks for more itself.
     """
     prefix = policy_options(path)
     overridden: list[str] = []
@@ -414,7 +444,8 @@ def apply(device: Any, path: Path | str) -> list[str]:
         if current == prefix or current.startswith(prefix + " "):
             continue
         overridden.extend(key for key in POLICY_KEYS if key.lower() in current.lower())
-        connection["ssh_options"] = f"{prefix} {current}".strip()
+        added = f"{prefix} {ONE_PASSWORD}" if one_password and not _several_passwords(connection) else prefix
+        connection["ssh_options"] = f"{added} {current}".strip()
     return overridden
 
 

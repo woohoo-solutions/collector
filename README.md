@@ -428,7 +428,10 @@ built so that a wrong password meets at most two devices:
   tried. A refusal at a jump host is counted against the jump host's login.
 - A device that was not logged in to for this reason is `not attempted` in
   the summary. `--retry-failed` picks it up once the password is right.
-- A refused login is never tried again within a run.
+- A refused login is never tried again within a run, and the system's `ssh` is
+  held to one password per login, so a wrong one is one failed login on the
+  device. A testbed that asks for more (`-o NumberOfPasswordPrompts=2`
+  in `ssh_options`, several `login_creds`) is left as it is.
 
 `init --check` counts the same way.
 

@@ -428,6 +428,24 @@ class TestTheRecordedOptionsLeaveThePolicyOut(OptInTestCase):
         # The session itself kept the policy in front of what was added.
         self.assertTrue(device.connections["cli"]["ssh_options"].startswith(hostkeys.policy_options(pins)))
 
+    def test_one_password_per_login_is_the_run_s_own_option_and_recorded_nowhere(self):
+        pins = self.root / "known_hosts"
+        cli = {"protocol": "ssh", "ip": "10.0.0.12", "ssh_options": KEX_OPTION}
+        hostkeys.apply(SimpleNamespace(connections={"cli": cli}), pins, one_password=True)
+        self.assertEqual(cli["ssh_options"], f"{hostkeys.policy_options(pins)} {hostkeys.ONE_PASSWORD} {KEX_OPTION}")
+        self.assertEqual(hostkeys.without_policy(cli["ssh_options"], pins), KEX_OPTION)
+        self.assertIsNone(hostkeys.without_policy(f"{hostkeys.policy_options(pins)} {hostkeys.ONE_PASSWORD}", pins))
+        # Not asked for, as for a program that imports the engine; and never
+        # over a testbed that wants several passwords in one login.
+        for one_password, extra in (
+            (False, {}), (True, {"ssh_options": "-o NumberOfPasswordPrompts=2"}),
+            (True, {"login_creds": ["default", "second"]}),
+            (True, {"arguments": {"login_creds": ["default", "second"]}}),
+        ):
+            cli = {"protocol": "ssh", "ip": "10.0.0.12", **extra}
+            hostkeys.apply(SimpleNamespace(connections={"cli": cli}), pins, one_password=one_password)
+            self.assertNotIn(hostkeys.ONE_PASSWORD, cli["ssh_options"])
+
 
 class TestTheHostKeyAdvice(unittest.TestCase):
     def test_a_strict_refusal_names_the_pin_file_and_the_way_to_pin(self):

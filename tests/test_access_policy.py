@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -1007,6 +1008,55 @@ class AgainstARealSshServerWithOpenSshItself(unittest.TestCase):
             RuntimeError("failed to connect"), False, said, known_hosts=self.pins, host_keys=hostkeys.ACCEPT_NEW,
         )
         self.assertIn("has changed since it was pinned", hint)
+
+    def test_a_wrong_password_is_one_failed_login_on_the_device(self):
+        # A Cisco 1812 logged two for one password sent: the client's second
+        # request, opened unasked and never answered, counted as well.
+        opened: list[str] = []
+
+        class LikeIos(self.asyncssh.SSHServer):
+            def begin_auth(self, username):
+                return True
+
+            def password_auth_supported(self):
+                return False
+
+            def kbdint_auth_supported(self):
+                return True
+
+            def get_kbdint_challenge(self, username, lang, submethods):
+                opened.append(username)
+                return "", "", "", [("Password: ", False)]
+
+            def validate_kbdint_response(self, username, responses):
+                return False
+
+        async def start():
+            return await self.asyncssh.create_server(
+                LikeIos, "127.0.0.1", 0, server_host_keys=[self.asyncssh.generate_private_key("ssh-ed25519")],
+            )
+
+        server = asyncio.run_coroutine_threadsafe(start(), self.loop).result(15)
+        self.addCleanup(self.loop.call_soon_threadsafe, server.close)
+        port = server.sockets[0].getsockname()[1]
+        answer = self.pins.parent / "askpass"
+        answer.write_text("#!/bin/sh\necho wrong\n")
+        answer.chmod(0o700)
+        device = SimpleNamespace(name="R1", connections={"cli": {"protocol": "ssh", "ip": "127.0.0.1", "port": port}})
+        with mock.patch.object(legacyssh, "scan", return_value=[]):
+            hostkeys.confirm_first_use([device], self.pins, hostkeys.accept_new)
+        for one_password, requests in ((True, 1), (False, 3)):
+            with self.subTest(one_password=one_password):
+                opened.clear()
+                cli = {"protocol": "ssh", "ip": "127.0.0.1", "port": port}
+                hostkeys.apply(SimpleNamespace(connections={"cli": cli}), self.pins, one_password=one_password)
+                subprocess.run(
+                    ["ssh", *shlex.split(cli["ssh_options"]), "-o", "ConnectTimeout=10", "-o", "PubkeyAuthentication=no",
+                     "-p", str(port), "-l", "netops", "127.0.0.1", "true"],
+                    capture_output=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
+                    env={**os.environ, "SSH_ASKPASS": str(answer), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"},
+                )
+                self.assertEqual(len(opened), requests)
 
 
 # --------------------------------------------------------------------------

@@ -456,15 +456,20 @@ class FinalizeTests(unittest.TestCase):
         snapshot.devices[name] = {"os": "iosxe", "connected": connected, "protocol": "telnet"}
         return snapshot
 
-    def test_a_device_reached_over_telnet_gets_that_protocol_and_the_port_in_its_block(self):
+    def test_a_device_reached_over_telnet_keeps_ssh_and_is_noted(self):
+        # 0.5.0 rewrote the block to `protocol: telnet`, and one fallback,
+        # for a busy VTY or a reset port, became permanent.
         report = finalize(self.path, self.over_telnet())
-        self.assertEqual(report.protocol_set, {"dev_192_0_2_11": "telnet"})
+        self.assertEqual(report.telnet_noted, ["dev_192_0_2_11"])
+        self.assertEqual(report.protocol_set, {})
         text = self.path.read_text()
         cli = yaml.safe_load(text)["devices"]["core-pe-1"]["connections"]["cli"]
-        self.assertEqual((cli["protocol"], cli["port"]), ("telnet", 23))
-        self.assertIn("crosses the network in clear", text)
+        self.assertEqual(cli["protocol"], "ssh")
+        self.assertNotIn("port", cli)
+        self.assertIn("reached this device over telnet, in clear", text)
+        self.assertNotIn("refused this device's host key", text)
 
-    def test_the_ssh_options_an_earlier_run_wrote_go_when_telnet_is_the_way_in(self):
+    def test_the_ssh_options_an_earlier_run_wrote_stay_when_telnet_was_the_way_in(self):
         text = self.path.read_text().replace(
             "        ip: 192.0.2.11\n",
             "        ip: 192.0.2.11\n        # added by `disconet-collector finalize`: the login needed these algorithms, and no others were re-enabled\n"
@@ -473,34 +478,24 @@ class FinalizeTests(unittest.TestCase):
         self.path.write_text(text)
         finalize(self.path, self.over_telnet())
         cli = yaml.safe_load(self.path.read_text())["devices"]["core-pe-1"]["connections"]["cli"]
-        self.assertNotIn("ssh_options", cli)
-        self.assertNotIn("needed these algorithms", self.path.read_text())
-        self.assertEqual(cli["protocol"], "telnet")
+        self.assertEqual(cli["ssh_options"], "-o KexAlgorithms=+diffie-hellman-group1-sha1")
+        self.assertEqual(cli["protocol"], "ssh")
 
-    def test_an_explicit_ssh_port_becomes_the_telnet_port(self):
-        """BUG-083: a block with `port: 22` was switched to telnet on port 22.
-
-        The run reached the device on TCP/23, and a block that names 22 fails
-        the next collection exactly as this one did over ssh.
-        """
-        self.path.write_text(self.path.read_text().replace(
-            "        ip: 192.0.2.11\n", "        ip: 192.0.2.11\n        port: 22\n"
-        ))
-        report = finalize(self.path, self.over_telnet())
-        self.assertEqual(report.protocol_set, {"dev_192_0_2_11": "telnet"})
-        text = self.path.read_text()
-        cli = yaml.safe_load(text)["devices"]["core-pe-1"]["connections"]["cli"]
-        self.assertEqual((cli["protocol"], cli["port"]), ("telnet", 23))
-        self.assertNotIn("port: 22", text)
-
-    def test_finalising_twice_leaves_a_telnet_block_alone(self):
+    def test_finalising_twice_notes_a_telnet_fallback_once(self):
         finalize(self.path, self.over_telnet())
         snapshot = self.over_telnet()
         snapshot.devices["core-pe-1"] = snapshot.devices.pop("dev_192_0_2_11")
         snapshot._raws[("core-pe-1", "show running-config")] = "hostname core-pe-1\n"
         report = finalize(self.path, snapshot)
-        self.assertEqual(report.protocol_set, {})
-        self.assertEqual(self.path.read_text().count("port: 23"), 1)
+        self.assertEqual(report.telnet_noted, [])
+        self.assertEqual(self.path.read_text().count("reached this device over telnet"), 1)
+
+    def test_a_block_that_says_telnet_itself_is_left_alone(self):
+        self.path.write_text(self.path.read_text().replace(
+            "        ip: 192.0.2.11\n", "        ip: 192.0.2.11\n        port: 23\n"
+        ).replace("protocol: ssh", "protocol: telnet", 1))
+        report = finalize(self.path, self.over_telnet())
+        self.assertEqual(report.telnet_noted, [])
 
     def test_suggestions_can_be_declined(self):
         report = finalize(self.path, self.answered(), apply_suggestions=False)

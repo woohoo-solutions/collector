@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from netstate import testbedgen
+from netstate import collector, testbedgen
 from netstate.collector import RedactingFilter
 
 # The refusal count and what a refused password looks like are the
@@ -214,7 +214,7 @@ def check_logins(
                 report.not_tried.setdefault(credential, []).append(name)
                 continue
             device = testbed.devices[name]
-            cli = getattr(device, "connections", {}).get("cli", {})
+            cli = collector._cli_connection(device) or {}
             # pyATS gives the connection as an object that is also a mapping.
             address = str(getattr(cli, "ip", "") or (cli.get("ip") if hasattr(cli, "get") else "") or "")
             check = LoginCheck(name=name, address=address, credential=credential)
@@ -234,6 +234,7 @@ def check_logins(
                     log_stdout=False,
                     logfile=str(logfile),
                     **QUIET_CONNECT_ARGUMENTS,
+                    **collector.connect_via(device),
                     **extra,
                 )
 
@@ -429,6 +430,7 @@ def connect_jump_host(
             init_exec_commands=[],
             init_config_commands=[],
             logfile=str(transcript),
+            **collector.connect_via(device),
             **extra,
         )
     except BaseException:

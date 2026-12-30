@@ -4514,6 +4514,17 @@ PREAUTH_CRYPTO_MARKERS = (
     "ssh_dispatch_run_fatal",
 )
 
+# The refusals among those that are the host key failing to sign: never a
+# way to telnet, whatever else is allowed.
+HOST_KEY_SIGNATURE_MARKERS = ("ssh_rsa_verify", "key_verify failed", "incorrect signature")
+
+
+def bad_host_key_signature(transcript: str) -> bool:
+    """Did the ssh client refuse the exchange because the host key's signature did not verify?"""
+    lowered = (transcript or "").lower()
+    return any(marker in lowered for marker in HOST_KEY_SIGNATURE_MARKERS)
+
+
 # The server speaks SSH protocol 1 only (`SSH-1.5-Cisco-1.25`; 1.99 is a
 # server that speaks both). No current client does, the Collector's own
 # included, so telnet is the only way in.
@@ -4575,6 +4586,10 @@ NOSSH_PROTOCOL_ONE = "sshv1"
 NOSSH_ABSENT = "absent"
 NOSSH_CLOSED = "closed"
 NOSSH_CLIENT_MISSING = "no-client"
+# The refusals legacy SSH, or the Collector's own client offering it, gets
+# past. Under --no-legacy-ssh a device refused this way is reported, and is
+# not sent to telnet instead.
+LEGACY_SSH_KINDS = (NOSSH_NEGOTIATION, NOSSH_CRYPTO)
 SSH_FAILURE_LABELS = {
     NOSSH_SHORT_KEY: "OpenSSH refuses the device's short RSA host key",
     NOSSH_CRYPTO: "OpenSSH refused the device's key exchange",
@@ -4908,12 +4923,18 @@ def legacy_ssh_fix(dialog: str, known: Mapping[str, Sequence[str]] | None) -> Le
     is added in the '+' form, so a device that negotiates normally keeps its
     modern algorithms and the weak ones are re-enabled for this device only.
     """
-    lowered = (dialog or "").lower()
+    # Only the ssh client's own refusal line counts: a banner, or a device's
+    # output, that quotes one is the device's text, and 0.5.0 sent a second
+    # login with a password on the strength of it.
+    refusal = "\n".join(
+        line for line in device_words(dialog or "").splitlines() if SSH_NEGOTIATION_LINE.search(line)
+    )
+    lowered = refusal.lower()
     for marker, option_name, family, label in LEGACY_SSH_FAMILIES:
         if marker not in lowered:
             continue
         offered = tuple(
-            name for name in _offered_algorithms(dialog).split(",") if name.strip()
+            name for name in _offered_algorithms(refusal).split(",") if name.strip()
         )
         if not offered:
             return None
@@ -5650,7 +5671,22 @@ def opted_in(device, key: str, flag: bool = False, never: bool = False) -> bool:
 
 # `telnet` as a program in a command line: `telnet 192.0.2.1`, `/usr/bin/telnet ...`,
 # `ssh -t bastion telnet ...`. Not part of a longer word.
-TELNET_COMMAND = re.compile(r"(?:^|[\s/;|&'\"])telnet(?=[\s'\"]|$)")
+# The Debian and Ubuntu spellings of the same program count too (0.5.0 missed
+# them), and so does any command that names TCP/23 itself.
+TELNET_COMMAND = re.compile(
+    r"(?:^|[\s/;|&'\"])(?:inetutils-telnet|telnet\.netkit|telnet-ssl|telnet)(?=[\s'\"]|$)"
+    r"|(?:^|[\s:,])23(?=[\s'\"]|$)"
+)
+# A raw TCP client as the program that is spawned: whatever it reaches, it
+# is no SSH client, and a login typed through it crosses the network as
+# typed. Only as the command itself, not inside an ssh ProxyCommand, where
+# it carries SSH.
+RAW_TCP_PROGRAM = re.compile(r"^\s*(?:\S*/)?(?:nc|ncat|netcat|socat)(?=\s|$)")
+
+
+def is_clear_text_command(command: str) -> bool:
+    """Is this literal command a telnet login, or one that crosses the network as typed?"""
+    return bool(TELNET_COMMAND.search(command) or RAW_TCP_PROGRAM.search(command))
 
 
 def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
@@ -5667,20 +5703,49 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
     command = connection.get("command")
     if command:
         # A literal command is what is spawned, whatever `protocol:` says.
-        if TELNET_COMMAND.search(str(command)):
+        if is_clear_text_command(str(command)):
             return "its connection command is a telnet command"
     elif str(connection.get("protocol") or "").lower() == TELNET:
         return "its block in the testbed says `protocol: telnet`"
     for entry in _connection_proxies(device):
-        if hasattr(entry, "get") and TELNET_COMMAND.search(str(entry.get("command") or "")):
+        if hasattr(entry, "get") and is_clear_text_command(str(entry.get("command") or "")):
             return "a hop on the way to it is a telnet command in the testbed"
     devices = getattr(getattr(device, "testbed", None), "devices", None)
     if hasattr(devices, "get"):
         for name in proxy_names(device):
             hop = devices.get(name)
-            if hop is not None and name not in seen and declared_telnet(hop, seen | {name}):
+            if hop is None or name in seen:
+                continue
+            # unicon picks the jump host's connection itself, with no `via`
+            # from here: any of its connections that is telnet may be the one.
+            if declared_telnet(hop, seen | {name}) or any(
+                _telnet_declared(entry) for entry in _connections(hop).values()
+            ):
                 return f"the jump host {name} is logged into over telnet"
     return None
+
+
+def _pinned(known_hosts: Path | str, address: str, connection: Any) -> bool:
+    """Is an SSH host key pinned for this address and the connection's SSH port?"""
+    try:
+        port = int(connection.get("port") or hostkeys.SSH_PORT)
+    except (TypeError, ValueError):
+        port = hostkeys.SSH_PORT
+    try:
+        return hostkeys.is_pinned(known_hosts, address, port)
+    except OSError:
+        log.debug("could not read %s", known_hosts, exc_info=True)
+        return False
+
+
+def _telnet_declared(connection: Any) -> bool:
+    """Does this one connection block say telnet, by protocol or by command?"""
+    if not hasattr(connection, "get"):
+        return False
+    command = connection.get("command")
+    if command:
+        return is_clear_text_command(str(command))
+    return str(connection.get("protocol") or "").lower() == TELNET
 
 
 def opt_in_advice(flag: str, key: str) -> str:
@@ -5874,6 +5939,15 @@ def _run_device(
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
         return outcome
+    named_connection = cli_connection_name(device)
+    if named_connection is not None and named_connection not in _connections(device):
+        outcome.error = (
+            f"the testbed's `connections: defaults: via:` names '{named_connection}', which is "
+            f"not one of this device's connections; nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TESTBED
+        log.warning("%s skipped: %s", device.name, outcome.error)
+        return outcome
     # The run's never covers a testbed that names telnet itself, not only the
     # fallback: refused here, before a probe or a login, so nothing is sent.
     clear = declared_telnet(device) if no_telnet else None
@@ -5885,6 +5959,15 @@ def _run_device(
         outcome.failure_cause = CAUSE_TELNET_OFF
         log.warning("%s: %s", device.name, outcome.error)
         return outcome
+    unused_telnet = sorted(
+        name for name, entry in _connections(device).items()
+        if name != named_connection and _telnet_declared(entry)
+    )
+    if unused_telnet:
+        log.info(
+            "%s: the testbed also gives it the telnet connection(s) %s; the login is made "
+            "over '%s' only", device.name, ", ".join(unused_telnet), named_connection,
+        )
     session_setup, second_enable = _session_steps(device, platform, asked_for_second_enable)
     # What the device proved it runs before any enable was sent, when that
     # had to be asked, and whether that stopped the enable. Kept for the
@@ -5913,6 +5996,22 @@ def _run_device(
         own_options = hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
         session["testbed_ssh_options"] = bool(own_options)
         session["testbed_legacy_ssh"] = bool(RUN_ADDED_SSH_OPTION.search(own_options or ""))
+        declared_options = str(declared_connection.get("ssh_options") or "")
+        if no_legacy_ssh and RUN_ADDED_SSH_OPTION.search(declared_options):
+            # --no-legacy-ssh is final for the run, the testbed's own legacy
+            # options included: in 0.5.0 the ones `finalize` had written were
+            # passed to ssh unchanged. They go for this run, and only for it;
+            # the device is then reached with modern SSH or reported.
+            kept = " ".join(RUN_ADDED_SSH_OPTION.sub(" ", declared_options).split())
+            removed = " ".join(RUN_ADDED_SSH_OPTION.findall(declared_options))
+            if kept:
+                declared_connection["ssh_options"] = kept
+            else:
+                declared_connection.pop("ssh_options", None)
+            log.warning(
+                "%s: the testbed gives it the legacy ssh options %s; not used, because "
+                "%s is final for this run", device.name, removed, NO_LEGACY_SSH_FLAG,
+            )
 
     def host_key_accepted() -> None:
         session["key_accepted"] = True
@@ -6062,6 +6161,7 @@ def _run_device(
                     init_exec_commands=[] if typed_here else session_setup,
                     init_config_commands=SESSION_CONFIG_SETUP,
                     **QUIET_CONNECT_ARGUMENTS,
+                    **connect_via(device),
                     **extra,
                 )
             except Exception as refusal:
@@ -6248,6 +6348,10 @@ def _run_device(
         added: list[str] = []
         families: set[str] = set()
         while True:
+            if session["credential_sent"]:
+                # A credential was asked for: another login is another
+                # attempt against the account, whatever the dialog says.
+                break
             fix = legacy_ssh_fix(transcript, known)
             if fix is None:
                 break
@@ -6522,13 +6626,37 @@ def _run_device(
                     + opt_in_advice(NO_TELNET_FLAG, ALLOW_TELNET_KEY)
                 )
             return failure, transcript, connect_log
-        if kind == NOSSH_NEGOTIATION and not legacy_allowed:
-            # SSH with the algorithms the device offers would reach it, and
-            # only the run's own switch stands in the way: that is no reason
-            # to send the login in clear.
+        if kind in LEGACY_SSH_KINDS and not legacy_allowed:
+            # SSH with the algorithms the device offers, or the Collector's
+            # own client, would reach it, and only the run's own switch
+            # stands in the way: that is no reason to send the login in
+            # clear. A group-exchange modulus under 2048 is one of these
+            # (0.5.0 sent it to telnet).
             legacy_notes.append(
                 "telnet was not tried: SSH with legacy algorithms would reach this device, "
                 "and a login is not sent in clear while an encrypted one is only switched off"
+            )
+            return failure, transcript, connect_log
+        if not hops and known_hosts is not None and _pinned(known_hosts, address, connection):
+            # This address has spoken SSH here before, with a key that is
+            # pinned: an SSH port that now closes, resets or will not
+            # negotiate is no reason to send its login in clear. It is a busy
+            # or a changed device, or somebody in the way (0.5.0 went on to
+            # telnet).
+            legacy_notes.append(
+                "telnet was not tried: this address has an SSH host key pinned in "
+                f"{known_hosts}, and a device that has spoken SSH is not logged into in clear"
+            )
+            return failure, transcript, connect_log
+        if kind == NOSSH_CRYPTO and bad_host_key_signature(transcript):
+            # The device's host key did not sign the exchange. That may be an
+            # old image's bug, which the Collector's own client gets past, or
+            # somebody between here and the device who has its public key
+            # and not its private one: never a reason to send the login in
+            # clear.
+            legacy_notes.append(
+                "telnet was not tried: the device's host key signature did not verify, and a "
+                "login is not sent in clear past a key that could not prove itself"
             )
             return failure, transcript, connect_log
         saved = {key: connection.get(key) for key in ("protocol", "port", "ssh_options")}
@@ -8612,14 +8740,64 @@ def _connection_ip(device) -> str:
     return ""
 
 
-def _cli_connection(device) -> Any:
+# pyATS keeps the testbed's `connections: defaults:` block among the
+# connections; it is not one.
+CONNECTION_DEFAULTS = "defaults"
+
+
+def _connections(device) -> dict[str, Any]:
+    """The device's connections by name, its `defaults:` block left out."""
     try:
         connections = device.connections
     except AttributeError:
-        return None
-    if hasattr(connections, "get"):
-        return connections.get("cli") or next(iter(connections.values()), None)
+        return {}
+    if not hasattr(connections, "items"):
+        return {}
+    try:
+        return {
+            str(name): entry for name, entry in connections.items()
+            if str(name) != CONNECTION_DEFAULTS
+        }
+    except Exception:  # noqa: BLE001 - a connections object that cannot be listed names none
+        return {}
+
+
+def cli_connection_name(device) -> str | None:
+    """The name of the connection a login to this device is made over, or None.
+
+    The one pyATS itself would take, and that every login of a run is then
+    told to take with `via=`: the one `connections: defaults: via:` names,
+    else `cli`, else the only one there is. In 0.5.0 every decision about a
+    login read `cli`, while `device.connect()` with no `via` took the one
+    the defaults named: a testbed whose defaults named a telnet connection
+    was logged into over telnet under --no-telnet.
+    """
+    connections = _connections(device)
+    try:
+        defaults = device.connections.get(CONNECTION_DEFAULTS)
+    except Exception:  # noqa: BLE001 - no defaults block is the ordinary case
+        defaults = None
+    named = defaults.get("via") if hasattr(defaults, "get") else None
+    if named:
+        return str(named)
+    if "cli" in connections:
+        return "cli"
+    if connections:
+        return next(iter(connections))
     return None
+
+
+def connect_via(device) -> dict[str, str]:
+    """`via=` for device.connect(): the connection every decision about the login was made on."""
+    name = cli_connection_name(device)
+    return {"via": name} if name is not None and name in _connections(device) else {}
+
+
+def _cli_connection(device) -> Any:
+    name = cli_connection_name(device)
+    if name is None:
+        return None
+    return _connections(device).get(name)
 
 
 class CrawlRefused(CollectionError):

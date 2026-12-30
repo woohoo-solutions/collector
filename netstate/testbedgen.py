@@ -996,8 +996,12 @@ class FinalizeReport:
     # The devices whose block now carries the exact ssh_options the run
     # logged in with, and what they are.
     ssh_options_set: dict[str, str] = field(default_factory=dict)
-    # The devices whose block now names the protocol the run reached them over.
+    # Kept for callers of 0.5.0; finalize no longer writes a protocol (see
+    # TELNET_FALLBACK_NOTE), so it stays empty.
     protocol_set: dict[str, str] = field(default_factory=dict)
+    # The devices the run reached over telnet after SSH failed, whose block
+    # now says so in a comment and still says ssh.
+    telnet_noted: list[str] = field(default_factory=list)
     double_enable_added: list[str] = field(default_factory=list)
     # The devices that need double_enable and did not get it, because their
     # `custom:` is shared ("an alias", "an anchor") or in a form finalize
@@ -1022,7 +1026,8 @@ class FinalizeReport:
         return (
             len(self.renamed) + len(self.platform_set) + len(self.os_corrected) + len(self.os_confirmed)
             + len(self.disabled) + len(self.ssh_options_added) + len(self.ssh_options_set)
-            + len(self.protocol_set) + len(self.double_enable_added) + len(self.revived)
+            + len(self.protocol_set) + len(self.telnet_noted) + len(self.double_enable_added)
+            + len(self.revived)
             + len(self.kept_for_anchor) + len(self.suggested)
         )
 
@@ -1222,9 +1227,9 @@ def _edit_block(
         if changed:
             report.ssh_options_set[outcome.name] = outcome.ssh_options
     if outcome.protocol:
-        out, changed = _with_protocol(out, outcome.protocol)
+        out, changed = _with_telnet_note(out, outcome.protocol)
         if changed:
-            report.protocol_set[outcome.name] = outcome.protocol
+            report.telnet_noted.append(outcome.name)
     if outcome.double_enable:
         out, changed, withheld = _with_double_enable(
             out, "the run that collected it sent `enable` a second time (--double-enable)"
@@ -1372,9 +1377,9 @@ def finalize(
         if not outcome.answered:
             repair = lines
             if outcome.protocol:
-                repair, changed = _with_protocol(lines, outcome.protocol)
+                repair, changed = _with_telnet_note(lines, outcome.protocol)
                 if changed:
-                    report.protocol_set[name] = outcome.protocol
+                    report.telnet_noted.append(name)
             elif outcome.ssh_options:
                 # The run already found the algorithms; what refused the
                 # login came after them. The exact line goes in, live inside
@@ -1519,54 +1524,42 @@ def _with_exact_ssh_options(lines: list[str], options: str) -> tuple[list[str], 
     return out, False
 
 
-def _with_protocol(lines: list[str], protocol: str) -> tuple[list[str], bool]:
-    """Set this device's connection to the protocol the run reached it over.
+# Written under a device the run reached over telnet after SSH failed. The
+# block keeps saying ssh: 0.5.0 rewrote it to `protocol: telnet` here, and a
+# fallback once taken, for a busy VTY or a reset port, was then taken for
+# good, with SSH never tried again.
+TELNET_FALLBACK_NOTE = (
+    "# the last run reached this device over telnet, in clear, after SSH failed; "
+    "the next run tries SSH first. Write `protocol: telnet` here only if telnet is how it must be reached"
+)
 
-    Telnet takes the port the sweep would have written, and loses the
-    `ssh_options` line and its comment, which mean nothing to a telnet
-    session. A block that already says so is left alone.
+
+def _with_telnet_note(lines: list[str], protocol: str) -> tuple[list[str], bool]:
+    """Say under the connection that the run reached the device over telnet; change nothing else.
+
+    A block that already says `protocol: telnet`, or already carries the
+    note, is left alone. Its `ssh_options` stay: SSH is tried first again.
     """
-    out: list[str] = []
-    changed = False
+    if protocol != TELNET:
+        return lines, False
     for line in lines:
         stripped = line.strip()
-        if protocol == TELNET and stripped.startswith("port:"):
-            # The run reached the device on TCP/23 whatever the block said;
-            # an explicit `port: 22` kept beside `protocol: telnet` fails the
-            # next collection exactly as this one failed over ssh.
-            wanted = line[: len(line) - len(line.lstrip())] + f"port: {TELNET_PORT}"
-            if line.rstrip() != wanted:
-                out.append(wanted)
-                changed = True
-                continue
-        if stripped.startswith(
-            tuple(f"# added by {spelling}: the login needed these" for spelling in _FINALIZE_SPELLINGS)
-        ):
-            changed = True
+        if stripped.startswith("#"):
+            if stripped.startswith(TELNET_FALLBACK_NOTE[:60]):
+                return lines, False
             continue
-        if stripped.startswith("ssh_options:") and not stripped.startswith("#"):
-            changed = True
-            continue
-        if stripped.startswith("protocol:") and not stripped.startswith("#"):
+        if stripped.startswith("protocol:"):
             declared = stripped.split("protocol:", 1)[1].split("#", 1)[0].strip()
-            if declared != protocol:
-                out.append(
-                    f"        # {protocol}: the ssh client refused this device's host key "
-                    f"and TCP/{TELNET_PORT} answered; the login crosses the network in clear"
-                )
-                out.append(f"        protocol: {protocol}")
-                changed = True
-                continue
-        out.append(line)
-    if protocol == TELNET and not any(
-        line.strip().startswith("port:") and not line.strip().startswith("#") for line in out
-    ):
-        for position, line in enumerate(out):
-            if line.strip().startswith("ip:"):
-                out.insert(position + 1, f"        port: {TELNET_PORT}")
-                changed = True
-                break
-    return out, changed
+            if declared == TELNET:
+                return lines, False
+    out = list(lines)
+    for position, line in enumerate(out):
+        # Above `ip:`, not below it: a comment that ends a block is read as
+        # the head of the next one.
+        if line.strip().startswith("ip:"):
+            out.insert(position, f"        {TELNET_FALLBACK_NOTE}")
+            return out, True
+    return out, False
 
 
 def _with_double_enable(
@@ -2026,8 +2019,11 @@ def report_lines(report: FinalizeReport) -> list[str]:
         lines.append(f"os         {name}: the guess was right; its marker is removed")
     for name, platform in sorted(report.platform_set.items()):
         lines.append(f"platform   {name}: {platform}")
-    for name, protocol in sorted(report.protocol_set.items()):
-        lines.append(f"protocol   {name}: {protocol}, the one the run reached it over")
+    for name in sorted(report.telnet_noted):
+        lines.append(
+            f"telnet     {name}: reached over telnet, in clear, after SSH failed; the block still "
+            f"says ssh. Write `protocol: telnet` by hand only if that is how it must be reached"
+        )
     for name in sorted(report.ssh_options_set):
         lines.append(f"ssh        {name}: the ssh_options the login needed")
     for name in sorted(report.ssh_options_added):

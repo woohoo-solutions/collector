@@ -350,11 +350,11 @@ def _protocol_of(text: str) -> str:
 
 
 def _names_in(cells: Sequence[str]) -> dict[int, str]:
-    """The cells that could be a device's name, by column: not an address, an OS or a protocol."""
+    """The cells that could be a device's name, by column: not an address, an OS, a protocol or filler."""
     return {
         index: text for index, text in enumerate(cells)
         if text and not _valid_address(text) and not _os_of(text) and not _protocol_of(text)
-        and HOSTNAME.match(text)
+        and not _filler(text) and HOSTNAME.match(text)
     }
 
 
@@ -428,7 +428,7 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
             # Any text but an address, a subnet, an OS or a protocol, which
             # are read for what they are.
             if text and not _valid_address(text) and _valid_network(text) is None \
-                    and not _os_of(text) and not _protocol_of(text):
+                    and not _os_of(text) and not _protocol_of(text) and not _filler(text):
                 texts[index] = texts.get(index, 0) + 1
 
     def title(index: int) -> str:
@@ -462,15 +462,27 @@ def _hand_kept_list(source: str) -> bool:
 # Compared after casefolding and taking out blanks, brackets and punctuation:
 # `N/A.`, `( blank )`, `<blank>`, `[blank]` and `-` are all one of these.
 _NO_NAME = frozenset({
-    "", "na", "nan", "none", "null", "nil", "tba", "tbd", "x", "empty", "blank", "unknown", "pending",
+    "", "na", "nan", "none", "null", "nil", "tba", "tbc", "tbd", "x", "xxx", "empty", "blank", "unknown",
+    "pending", "nk", "spare",
 })
+
+
+def _filler(text: str) -> bool:
+    """Does this cell say that nobody wrote a name (`N/A`, `TBA`, `#N/A`, `-`, ...)?
+
+    The same test under a name header, in a sheet with no header and in a
+    hand-kept list: a filler cell is an empty one.
+    """
+    return (
+        re.sub(r"[\W_]+", "", text.casefold()) in _NO_NAME
+        or text.startswith("-") or text.strip().startswith("#")
+    )
 
 
 def _named_cell(text: str) -> str:
     """The name a cell under a name header gives, or "" where it gives none."""
-    normalised = re.sub(r"[\W_]+", "", text.casefold())
     if (
-        normalised in _NO_NAME or text.startswith("-") or text.strip().startswith("#")
+        _filler(text)
         or not any(character.isalpha() for character in text) or _valid_address(text)
         or _valid_network(text) is not None or _is_ipv6(text) or _os_of(text) or _protocol_of(text)
     ):
@@ -548,9 +560,9 @@ def _choose_name_column(
                 raise _refuse_names(
                     source, header,
                     "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
-                    + " could each be the devices' names (put each name in the same column, or save "
-                    "the list as .txt, where each row's one name is read wherever it stands)",
-                    advice=several,
+                    + " could each be the devices' names (put each device's name in the same "
+                    "column, or add a header named `name` above it)",
+                    advice=False,
                 )
             columns.ragged = tuple(qualified)
         elif qualified:

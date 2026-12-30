@@ -215,12 +215,14 @@ def check_logins(
     # sight of each key is confirmed here, where someone is at the terminal.
     pins = Path(known_hosts) if known_hosts is not None else hostkeys.known_hosts_path(testbed_path)
     reached = [testbed.devices[name] for name in names]
-    if plan.jump and plan.jump.name in testbed.devices:
-        reached.append(testbed.devices[plan.jump.name])
+    # The jump host is opened from here whatever its own `proxy:` says.
+    hops = [testbed.devices[plan.jump.name]] if plan.jump and plan.jump.name in testbed.devices else []
     for device in reached:
         hostkeys.apply(device, pins, one_password=True)
+    for device in hops:
+        hostkeys.apply(device, pins, one_password=True, hop=True)
     if confirm_host_key is not None:
-        hostkeys.confirm_first_use(reached, pins, confirm_host_key)
+        hostkeys.confirm_first_use(reached, pins, confirm_host_key, hops=hops)
 
     report = LoginReport()
     refusals = RefusalCount(MAX_PASSWORD_REFUSALS)
@@ -239,7 +241,7 @@ def check_logins(
                 continue
             cli = collector._cli_connection(device) or {}
             # pyATS gives the connection as an object that is also a mapping.
-            address = str(getattr(cli, "ip", "") or (cli.get("ip") if hasattr(cli, "get") else "") or "")
+            address = str(getattr(cli, "ip", "") or (hostkeys.address_of(cli) if hasattr(cli, "get") else "") or "")
             check = LoginCheck(name=name, address=address, credential=credential)
             logfile = Path(workdir) / f"{testbedgen.safe_name(name)}.login.tmp"
             # Owner-only before unicon writes a byte; unicon gives a file it
@@ -456,9 +458,9 @@ def connect_jump_host(
     testbed = genie_load(definition)
     device = testbed.devices[jump.name]
     pins = Path(known_hosts) if known_hosts is not None else hostkeys.known_hosts_path("testbed.yaml")
-    hostkeys.apply(device, pins, one_password=True)
+    hostkeys.apply(device, pins, one_password=True, hop=True)
     if confirm_host_key is not None:
-        hostkeys.confirm_first_use([device], pins, confirm_host_key)
+        hostkeys.confirm_first_use([], pins, confirm_host_key, hops=[device])
     dialog = login_dialog(login_prompts(device, testbed))
     extra = {"connect_reply": dialog} if dialog is not None else {}
     # unicon writes a transcript of every session. Told nothing, it writes

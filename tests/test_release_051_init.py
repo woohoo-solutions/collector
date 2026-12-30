@@ -288,9 +288,11 @@ class AnUnheadedColumnInAHeadedSheetNamesNothing(SheetTestCase):
         path = self.write("r.csv", "R1;240.10.0.11\n240.10.0.12;R2\n;R3;240.10.0.13\n")
         with self.assertRaises(inventory.InventoryError) as raised:
             inventory.read_hosts(path)
-        self.assertIn("save the list as .txt", str(raised.exception))
-        # Round 7: not the header advice, which would lose R2 and R3.
-        self.assertNotIn("Add a header named", str(raised.exception))
+        # Round 8: no advice to save it as .txt, which read a password as a
+        # name; the same column, or a header.
+        self.assertIn("put each device's name in the same column, or add a header named `name` above it",
+                      str(raised.exception))
+        self.assertNotIn(".txt", str(raised.exception))
 
 
 class SheetErrorsAndFillerAreNoNames(SheetTestCase):
@@ -440,6 +442,27 @@ class APasswordVariableNeverLeavesAMessage(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DISCONET_USERNAME": "netops"}):
             said = collector.summarise_error(RuntimeError("login as netops refused"), 300)
         self.assertIn("netops", said)
+
+
+class FillerIsEmptyInEverySheet(SheetTestCase):
+    """Round 8: filler counts as an empty cell with no header and in a hand-kept list too."""
+
+    FILLER = ("N/A", "#N/A", "-", "TBA", "TBC", "x", "xxx", "nan", "pending", "unknown", "none", "null",
+              "tbd", "empty", "blank", "n/k", "spare")
+
+    def test_a_headerless_csv_and_a_text_list(self):
+        for cell in self.FILLER:
+            for name in ("h.csv", "h.txt"):
+                with self.subTest(cell=cell, file=name):
+                    path = self.write(name, f"127.0.0.1,zg-core-01\n127.0.0.2,{cell}\n127.0.0.3,zg-core-03\n")
+                    self.assertEqual([h.name for h in inventory.read_hosts(path)], ["zg-core-01", "", "zg-core-03"])
+
+    def test_a_single_filler_cell_is_no_name(self):
+        for cell in self.FILLER:
+            for name in ("one.csv", "one.txt"):
+                with self.subTest(cell=cell, file=name):
+                    path = self.write(name, f"127.0.0.1,{cell}\n")
+                    self.assertEqual([h.name for h in inventory.read_hosts(path)], [""])
 
 
 if __name__ == "__main__":

@@ -387,6 +387,7 @@ class Merged:
 def merge_runs(
     base_root: Path | str, newer_root: Path | str, base_dir: Path | str | None = None,
     same_device: dict[str, str] | None = None, testbed_names: dict[str, str] | None = None,
+    testbed_devices: set[str] | None = None,
 ) -> Merged:
     """Write one snapshot out of a run and a later run of some of its devices.
 
@@ -610,6 +611,8 @@ def merge_runs(
             ])
             if str(name) not in held_names and str(name) not in aliases and str(name) not in deselected
             and str(name) not in cut_short
+            # One taken out of the testbed since is no longer the estate's.
+            and (testbed_devices is None or str(name) in testbed_devices)
         ]
         manifest.pop("devices_never_collected", None)
         manifest.pop("requested_aliases", None)

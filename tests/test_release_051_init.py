@@ -100,12 +100,36 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
         path = self.write("c.csv", "Mgmt IP,Node (SNMP sysName),Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
 
-    def test_two_unique_columns_under_headers_that_say_no_name_are_refused(self):
-        # Neither header says it is the name: one of them may be a password
-        # under a word this does not know.
+    def test_a_header_in_no_list_is_not_trusted_where_another_candidate_is(self):
+        # `Tajna` (a secret) is in no list; `Code` is known to hold no credential.
         path = self.write("c.csv", "Mgmt IP,Code,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
+    def test_two_unique_columns_under_headers_in_no_list_are_refused(self):
+        path = self.write("c.csv", "Mgmt IP,Xyz,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
         with self.assertRaises(inventory.InventoryError):
             inventory.read_hosts(path)
+
+    def test_round_3_underscore_digit_and_unlisted_credential_headers(self):
+        for title in ("ssh_password", "enable_secret", "snmp_community", "Device_Password", "pwd1", "api_key",
+                      "Geslo", "Hasło", "Lozinka_SSH", "PW_SSH"):
+            with self.subTest(title=title):
+                path = self.write("c.csv", f"Mgmt IP,Router,{title}\n192.0.2.11,PE Zagreb 1,Zg7pass01\n"
+                                           "192.0.2.12,PE Rijeka 1,Ri8pass02\n")
+                self.assertNoPassword(inventory.read_hosts(path))
+                path = self.write("c.csv", f"Mgmt IP,Hostname,{title}\n192.0.2.11,pe-1,Zg7pass01\n"
+                                           "192.0.2.12,,Ri8pass02\n")
+                self.assertNoPassword(inventory.read_hosts(path))
+
+    def test_round_3_a_repeating_name_like_column_never_beats_a_unique_one(self):
+        for other in ("Site name", "Device type", "Switch model", "Host group"):
+            for first in ("Label", "Equipment"):
+                with self.subTest(first=first, other=other):
+                    path = self.write("c.csv", f"Mgmt IP,{first},{other}\n"
+                                               "240.10.0.1,zg-core-01,Zagreb\n240.10.0.2,zg-core-02,Zagreb\n"
+                                               "240.10.0.3,bg-edge-01,Beograd\n240.10.0.4,bg-edge-02,Beograd\n")
+                    self.assertEqual([host.name for host in inventory.read_hosts(path)],
+                                     ["zg-core-01", "zg-core-02", "bg-edge-01", "bg-edge-02"])
 
     def test_a_headerless_sheet_with_two_unique_columns_is_refused(self):
         path = self.write("c.csv", "192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n192.0.2.13,pe-3,Pu9pass03\n")
@@ -183,6 +207,18 @@ class TheCrawlFenceIsReadAsStrictlyAsASweep(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_fence(["240.20.30.1/8"])
         self.assertEqual([str(n) for n in parse_fence(["240.15.1.33/24"])], ["240.15.1.0/24"])
+
+    def test_init_subnet_names_both_readings_in_init_words(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from netstate import cli
+        said = StringIO()
+        with redirect_stderr(said), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["init", "--subnet", "240.20.30.1/8"])
+        self.assertIn("240.0.0.0/8", said.getvalue())
+        self.assertIn("240.20.30.1/32", said.getvalue())
+        self.assertNotIn("crawl", said.getvalue())
 
     def test_the_command_line_refuses_it_before_anything_runs(self):
         from contextlib import redirect_stderr

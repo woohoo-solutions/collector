@@ -506,7 +506,8 @@ def _check(
         return
     if asked:
         say(f"  Held for this run only, written nowhere: {', '.join(asked)}")
-    say(f"Login check: {tried} device(s), one at a time. Nothing is sent after the login."
+    say(f"Login check: {tried} device(s), one at a time. Nothing is sent after the login "
+        "but, at a privileged prompt, an `enable` with no password."
         + (f" {len(silent)} that did not answer the probe are not tried." if silent else ""))
 
     def progress(check: Any) -> None:

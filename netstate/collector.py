@@ -69,6 +69,7 @@ from netstate.crawl import (
 from netstate.inheritance import effective_lines
 from netstate.ledger import ConfigLine, numbered_lines
 from netstate.naming import hostname_key, is_interface_name, normalise_interface
+from netstate.probe import OPEN as PROBE_OPEN
 from netstate.probe import REFUSED as PROBE_REFUSED
 from netstate.probe import TELNET, TELNET_PORT, ProbeError, probe_address, probe_outcome
 from netstate.probe import UNREACHABLE as PROBE_UNREACHABLE
@@ -4704,6 +4705,19 @@ SSH_FAILURE_LABELS = {
 }
 
 
+def far_side_spoke(dialog: str) -> bool:
+    """Has the device, or an ssh client on the way to it, said anything at all in this login?
+
+    The lines unicon writes itself and a hop's own command echoed back do not
+    count: they are this side's.
+    """
+    for line in device_words(dialog).splitlines():
+        text = line.strip()
+        if text and not text.startswith(("ssh ", "telnet ", "+++")):
+            return True
+    return False
+
+
 def credentials_reached(words: str) -> bool:
     """Did the dialog get as far as asking for, or refusing, a credential?"""
     lowered = words.lower()
@@ -5637,6 +5651,7 @@ SSH_DETOUR_OPTION = re.compile(r"(?i)(?:^|\s)-[JFW](?:\s|$)|proxyjump|proxycomma
 
 def no_listener(
     device, telnet_allowed: bool, timeout: float, known: bool = False,
+    alive: Callable[[], None] | None = None,
 ) -> tuple[str, bool] | None:
     """Is a login at this device's address refused before it starts? (what to report, refused?) or None.
 
@@ -5676,10 +5691,16 @@ def no_listener(
         ports.append(TELNET_PORT)
     states: dict[int, str] = {}
     for number in ports:
+        # On the SSH port the server's banner is read where it is asked who
+        # is there (`alive`): a server that sends one holds its place among
+        # the logins awaiting a verdict (resilience.LoginGovernor._counts).
+        read_banner = alive is not None and number == port and protocol == "ssh"
         try:
-            state, _said = probe_outcome(address, number, timeout, banner=False)
+            state, said = probe_outcome(address, number, timeout, banner=read_banner)
         except ProbeError:
             return None
+        if read_banner and state == PROBE_OPEN and said.startswith("SSH-") and alive is not None:
+            alive()
         if state not in (PROBE_REFUSED, PROBE_UNREACHABLE):
             return None
         states[number] = state
@@ -5830,43 +5851,85 @@ CLEAR_TEXT_PROGRAMS = frozenset({
 })
 _IPV4_PORT_23 = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}:23$|^\[[0-9A-Fa-f:.]+\]:23$")
 _SOCAT_PORT_23 = re.compile(r"(?i)^(?:tcp[46]?|tcp-connect|openssl):[^:,]+:23(?:,|$)")
-# Options of ssh whose value is a command of its own that carries SSH.
-_SSH_PROXY_VALUE = re.compile(r"(?i)^(?:-o)?\s*(?:proxycommand|localcommand|remotecommand)\b")
+# Options of ssh whose value carries SSH (a proxy, a jump), and so is no
+# clear-text login even where it names nc: ProxyCommand, ProxyJump, and the
+# -W and -J flags. RemoteCommand and LocalCommand are commands like any other.
+_SSH_CARRIER_OPTION = re.compile(r"(?i)^(?:-o)?\s*(?:proxycommand|proxyjump)\b")
+_SSH_CARRIER_FLAGS = ("-W", "-J")
+# How deep a command quoted inside a command is read: `ssh -t b 'sh -c "telnet x"'`.
+_COMMAND_DEPTH = 4
+
+
+def _split(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _command_words(text: str, depth: int = 0) -> list[list[str]]:
+    """The words of a command line, and of every command quoted inside it, as separate lists.
+
+    A word holding blanks or ; | & is a command of its own (`sh -c 'telnet x'`,
+    `ssh bastion 'telnet x'`, `a;telnet x`) and is read again. 0.5.1's second
+    cut read a quoted remote command as one word, and `telnet` in it was missed.
+    """
+    commands: list[list[str]] = [[]]
+    for word in _split(re.sub(r"[;|&]+", " ; ", text)):
+        if word == ";":
+            commands.append([])
+            continue
+        if depth < _COMMAND_DEPTH and re.search(r"[\s;|&]", word):
+            commands.extend(_command_words(word, depth + 1))
+            commands.append([])
+            continue
+        commands[-1].append(word)
+    return [command for command in commands if command]
 
 
 def is_clear_text_command(command: str) -> bool:
     """Is this literal command a telnet login, or one that crosses the network as typed?
 
-    Any word of it that is such a program (after `env`, `sudo`, `busybox`
-    or on a bastion: `ssh -t bastion nc ...`), in any case, or a port
-    argument of 23. Not the value of an ssh ProxyCommand, which carries SSH.
+    Any word of it, or of a command quoted inside it, that is such a program
+    (after `env`, `sudo`, `busybox`, `script -c`, on a bastion, in an ssh
+    RemoteCommand), in any case, or a port argument of 23. Not the value of
+    an ssh ProxyCommand, ProxyJump, -W or -J, which carries SSH. `ssh -p 23`
+    is encrypted and is not refused.
     """
-    try:
-        words = shlex.split(command or "")
-    except ValueError:
-        words = (command or "").split()
-    previous = ""
-    skip_next = False
-    for word in words:
-        if skip_next:
-            skip_next = False
-            previous = word
+    words = _split(command or "")
+    cleaned: list[str] = []
+    skip = False
+    for index, word in enumerate(words):
+        if skip:
+            skip = False
             continue
-        if word == "-o":
-            skip_next = True
-            previous = word
+        if word in _SSH_CARRIER_FLAGS:
+            skip = True
             continue
-        if _SSH_PROXY_VALUE.match(word):
-            previous = word
+        if word == "-o" and index + 1 < len(words) and _SSH_CARRIER_OPTION.match(words[index + 1]):
+            skip = True
             continue
-        program = word.rsplit("/", 1)[-1].lower()
-        if program in CLEAR_TEXT_PROGRAMS:
-            return True
-        if word == "23" and (previous in ("-p", "-P", "--port") or (previous and not previous.startswith("-"))):
-            return True
-        if _IPV4_PORT_23.match(word) or _SOCAT_PORT_23.match(word):
-            return True
-        previous = word
+        if _SSH_CARRIER_OPTION.match(word) and word.lower().startswith("-o"):
+            continue
+        cleaned.append(word)
+    for part in _command_words(shlex.join(cleaned) if cleaned else ""):
+        program_seen = ""
+        previous = ""
+        for word in part:
+            program = word.rsplit("/", 1)[-1].lower()
+            if program in CLEAR_TEXT_PROGRAMS:
+                return True
+            if not program_seen and not word.startswith("-") and "=" not in word:
+                program_seen = program
+            ssh_port = program_seen == "ssh" and previous in ("-p", "-P")
+            if word == "23" and not ssh_port and (
+                previous in ("-p", "-P", "--port") or (previous and not previous.startswith("-"))
+                and previous != program_seen
+            ) and previous.lower() not in ("connecttimeout", "serveraliveinterval"):
+                return True
+            if (_IPV4_PORT_23.match(word) or _SOCAT_PORT_23.match(word)) and program_seen != "ssh":
+                return True
+            previous = word
     return False
 
 
@@ -5903,7 +5966,10 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             # unicon picks the jump host's connection itself, with no `via`
             # from here: where its testbed block names none, any of its
             # connections that is telnet may be the one.
-            if declared_telnet(hop, seen | {name}) or (not connection_decided(hop) and any(
+            # Only `connections: defaults: via:` decides that: unicon is given
+            # no via for a proxy, and a `cli` beside a telnet `a:` was no
+            # proof (0.5.1's second cut let `a:` carry the jump password).
+            if declared_telnet(hop, seen | {name}) or (not _defaults_via(hop) and any(
                 _telnet_declared(entry) for entry in _connections(hop).values()
             )):
                 return f"the jump host {name} is logged into over telnet"
@@ -5928,6 +5994,12 @@ def weak_algorithm(name: str) -> bool:
     )
 
 
+def _option_pair(value: str) -> tuple[str, str, str]:
+    """(key, "", setting) of one `-o` value: `Key=value`, `Key value` or `Key<TAB>value`."""
+    parts = re.split(r"\s*=\s*|\s+", value.strip(), maxsplit=1)
+    return parts[0], "", (parts[1].strip() if len(parts) > 1 else "")
+
+
 def legacy_ssh_options(options: str) -> tuple[str, list[str]]:
     """(the options without any that offers a legacy algorithm, the ones taken out).
 
@@ -5949,6 +6021,11 @@ def legacy_ssh_options(options: str) -> tuple[str, list[str]]:
             pair = [token, tokens[index + 1]]
             value = tokens[index + 1]
             index += 2
+            if token == "-o" and value.endswith("=") and index < len(tokens):
+                # `Key=<TAB>value` unquoted: the value is the next word.
+                pair.append(tokens[index])
+                value += tokens[index]
+                index += 1
         else:
             index += 1
             if token.startswith(("-o", "-c", "-m")) and len(token) > 2:
@@ -5956,16 +6033,20 @@ def legacy_ssh_options(options: str) -> tuple[str, list[str]]:
         flag = pair[0][:2]
         legacy = False
         if flag == "-o" and value:
-            key, _sep, setting = value.replace("=", " ", 1).partition(" ")
-            setting = setting.strip()
-            if key.strip().lower() in _ALGORITHM_OPTIONS:
-                legacy = setting.startswith(("+", "^")) or any(
-                    weak_algorithm(name) for name in setting.lstrip("+^-").split(",")
-                )
+            key, _sep, setting = _option_pair(value)
+            if key.lower() == "requiredrsasize":
+                # Below OpenSSH's floor of 2048 bits: a short RSA key let in.
+                legacy = setting.isdigit() and int(setting) < 2048
+            elif key.lower() in _ALGORITHM_OPTIONS and not setting.startswith("-"):
+                # `-` takes algorithms away, which is hardening; `+`, `^` or a
+                # plain list is legacy only where it names a weak algorithm.
+                legacy = any(weak_algorithm(name) for name in setting.lstrip("+^").split(","))
         elif flag in ("-c", "-m") and value:
             legacy = any(weak_algorithm(name) for name in value.split(","))
         (removed if legacy else kept).extend(pair)
-    return (shlex.join(kept) if kept else ""), ([shlex.join(removed)] if removed else [])
+    if not removed:
+        return options or "", []
+    return (shlex.join(kept) if kept else ""), [shlex.join(removed)]
 
 
 def _drop_legacy_ssh_options(device) -> tuple[str, list[str]]:
@@ -6429,9 +6510,10 @@ def _run_device(
             if watch is not None:
                 # Asked by the gate while others wait behind this login: has
                 # it got as far as a credential prompt yet?
-                watch(lambda: credentials_reached(
-                    connect_dialog_tail(str(transcript_path), dialog_start, limit=None)
-                ))
+                def dialog_now() -> str:
+                    return connect_dialog_tail(str(transcript_path), dialog_start, limit=None)
+
+                watch(lambda: credentials_reached(dialog_now()), lambda: far_side_spoke(dialog_now()))
             session["logins"] = session.get("logins", 0) + 1
             try:
                 device.connect(
@@ -6912,6 +6994,15 @@ def _run_device(
                     + opt_in_advice(NO_TELNET_FLAG, ALLOW_TELNET_KEY)
                 )
             return failure, transcript, connect_log
+        if kind == NOSSH_SHORT_KEY and no_legacy_ssh:
+            # The Collector's own client is the one way past a short key that
+            # the run allows; where it could not be used or failed before a
+            # password, the device is reported, not logged into in clear.
+            legacy_notes.append(
+                "telnet was not tried: the device's RSA host key is shorter than OpenSSH accepts, "
+                f"and with {NO_LEGACY_SSH_FLAG} only the Collector's own ssh client may take it"
+            )
+            return failure, transcript, connect_log
         if kind in LEGACY_SSH_KINDS and not legacy_allowed:
             # SSH with the algorithms the device offers, or the Collector's
             # own client, would reach it, and only the run's own switch
@@ -7061,6 +7152,7 @@ def _run_device(
         silent = no_listener(
             device, telnet_allowed, resilience.tcp_probe,
             known=bool(port_answered is not None and port_answered()),
+            alive=getattr(login_gate, "note_life", None),
         )
         if silent is not None:
             outcome.error, refused = silent
@@ -9093,6 +9185,15 @@ def cli_connection_name(device) -> str | None:
     if connections:
         return next(iter(connections))
     return None
+
+
+def _defaults_via(device) -> str:
+    """What `connections: defaults: via:` names, or ""."""
+    try:
+        defaults = device.connections.get(CONNECTION_DEFAULTS)
+    except Exception:  # noqa: BLE001 - no defaults block is the ordinary case
+        return ""
+    return str(defaults.get("via") or "") if hasattr(defaults, "get") else ""
 
 
 def connection_decided(device) -> bool:

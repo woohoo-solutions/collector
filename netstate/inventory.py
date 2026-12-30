@@ -259,25 +259,58 @@ _NAME_HEADERS = frozenset({
 # password column, whose values differ on every row, won the count of
 # distinct names, and the password became the device's key in the testbed,
 # its snapshot directory, the log and the export.
-_CREDENTIAL_HEADER = re.compile(
-    r"(?i)(?<!\w)(?:pass\w*|pwd?|secrets?|(?:auth)?keys?|community|psk|enable|tokens?|otp|pin|"
-    r"credentials?|user(?:name)?s?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|"
-    r"authentication)(?!\w)"
+# A header is read word by word: split on everything that is not a letter,
+# so `ssh_password`, `Device_Password`, `pwd1` and `api_key` are read as
+# their words (0.5.1's second cut missed them at the underscore).
+def _header_words(title: str) -> list[str]:
+    return [word for word in re.split(r"[^a-zA-Z\u00C0-\u024F]+", (title or "").lower()) if word]
+
+
+# A word of a header that names a credential: its column is never a device's
+# name. In the three languages the sheets come in.
+_CREDENTIAL_WORD = re.compile(
+    r"pass\w*|pwd?|secrets?|keys?|authkeys?|community|psk|enable|tokens?|otp|pin|credentials?|"
+    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|authentication|"
+    r"geslo|hasło|haslo|parola|lösenord|losenord|wachtwoord|contraseña|contrasena|senha|mot"
 )
-# Words of a header that says its column holds the devices' names, in the
-# three languages the sheets come in.
-_NAME_WORDS = re.compile(
-    r"(?i)(?<!\w)(?:\w*name|host\w*|device\w*|router\w*|switch\w*|nodes?|naziv\w*|ime|ure[đd]aj\w*|"
-    r"ger(?:ä|ae)t\w*)(?!\w)"
+# A word that says the column holds the devices' names.
+_NAME_WORD = re.compile(
+    r"\w*name|hostname|host|device|router|switch|node|naziv|ime|ure[đd]aj|ger(?:ä|ae)t|label|equipment|oprema"
+)
+# A word that says the column is about the device, not its name: `Site name`,
+# `Device type`, `Switch model` and `Host group` are not names.
+_QUALIFIER_WORD = re.compile(
+    r"site|location|lokacija|mjesto|mesto|type|tip|model|group|grupa|vendor|role|class|region|city|grad|"
+    r"status|serial|description|opis|platform|os|version|domain|zone"
+)
+# Headers known to hold something other than a credential: a candidate under
+# one of these may be the name; under a header in no list, where another
+# candidate exists, it is not trusted to be (`Geslo`, `PW_SSH`, an unlisted word).
+_KNOWN_OTHER_WORD = re.compile(
+    r"site|location|lokacija|mjesto|mesto|type|tip|model|group|grupa|vendor|role|region|city|grad|"
+    r"status|serial|description|opis|comment|notes?|napomena|asset|tag|rack|room|floor|building|id|"
+    r"code|kod"
 )
 
 
 def _names_a_credential(title: str) -> bool:
-    return bool(title and _CREDENTIAL_HEADER.search(title))
+    return any(_CREDENTIAL_WORD.fullmatch(word) for word in _header_words(title))
 
 
 def _names_a_name(title: str) -> bool:
-    return bool(title and (title.lower() in _NAME_HEADERS or _NAME_WORDS.search(title)))
+    """Does the header say its column is the devices' name, and not a property of them?"""
+    if not title:
+        return False
+    if title.lower() in _NAME_HEADERS:
+        return True
+    words = _header_words(title)
+    return any(_NAME_WORD.fullmatch(word) for word in words) and not any(
+        _QUALIFIER_WORD.fullmatch(word) for word in words
+    )
+
+
+def _known_other(title: str) -> bool:
+    return any(_KNOWN_OTHER_WORD.fullmatch(word) for word in _header_words(title))
 
 
 class AmbiguousNameColumn(InventoryError):
@@ -428,6 +461,12 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
         return header[index] if index < len(header) else ""
 
     names = {index: found for index, found in names.items() if not _names_a_credential(title(index))}
+    if header and len(names) > 1:
+        # Where there is a choice, only a header known to say name, or known
+        # to hold something other than a credential, is trusted to be it.
+        trusted = {index: found for index, found in names.items()
+                   if _names_a_name(title(index)) or _known_other(title(index))}
+        names = trusted if trusted else names
     columns = _Columns(titles=tuple(header))
     if not addresses and unheaded:
         addresses = unheaded
@@ -442,10 +481,13 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
         columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
         columns.address_title = title(columns.address)
     if names:
+        # A header that is the name decides, as in 0.5.0; otherwise what is
+        # different on every row, and a header that says name only breaks a
+        # tie: `Site name` that repeats never beats a column that does not.
         columns.name = max(
             names,
             key=lambda index: (
-                title(index).lower() in _NAME_HEADERS, _names_a_name(title(index)), len(names[index]), -index,
+                title(index).lower() in _NAME_HEADERS, len(names[index]), _names_a_name(title(index)), -index,
             ),
         )
         columns.name_by_header = title(columns.name).lower() in _NAME_HEADERS

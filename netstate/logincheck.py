@@ -5,7 +5,8 @@ Two sessions `disconet-collector init` opens, and the only two:
 * :func:`connect_jump_host`, so the sweep can be run from where the
   management range is reachable.
 * :func:`check_logins` (`init --check`), which logs in to the devices of the
-  testbed just written, one after another, asks each for nothing, and logs
+  testbed just written, one after another, asks each for nothing (at most
+  an `enable` with no password where pyATS lands at a privileged prompt), and logs
   out. A login that is going to fail fails here, in under a minute, and the
   prompt of one that works says what the device runs.
 
@@ -254,10 +255,9 @@ def check_logins(
                     init_config_commands=[],
                     log_stdout=False,
                     logfile=str(logfile),
-                    # The login and nothing after it: no `enable`, which unicon
-                    # sends on IOS, IOS-XE and ASA unless told to keep the
-                    # session where the login left it. 0.5.0 sent it, and the
-                    # enable password with it.
+                    # The login and nothing after it but, where pyATS lands at a
+                    # privileged prompt, one `enable` with no password: no
+                    # enable password, which 0.5.0 sent on IOS, IOS-XE and ASA.
                     mit=True,
                     **QUIET_CONNECT_ARGUMENTS,
                     **collector.connect_via(device),

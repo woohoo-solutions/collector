@@ -344,6 +344,10 @@ class _Flight:
         self.since = since
         self.probe: Callable[[], bool] | None = None
         self.at_prompt = False
+        # Whether the far side has shown it is there: an SSH banner read by
+        # the probe, or anything the device or its client said.
+        self.alive_probe: Callable[[], bool] | None = None
+        self.alive = False
         # The keys it is in flight under (LoginGovernor.admit).
         self.keys: tuple[str, ...] = ()
 
@@ -379,6 +383,7 @@ class LoginGate:
         self.hop_keys = hop_keys or {}
         self._held: list[tuple[TimedGate, object]] = []
         self._flight: _Flight | None = None
+        self._alive = False
 
     def __enter__(self) -> LoginGate:
         governor = self.governor
@@ -386,6 +391,7 @@ class LoginGate:
             for gate in governor.gates_for(self.credential, self.jump):
                 self._held.append((gate, gate.enter(governor.check_interrupt)))
             self._flight = governor.admit(self.credential, self.account, self.jump, self._hop_accounts())
+            self._flight.alive = self._flight.alive or self._alive
             governor.pace()
             governor.check_interrupt()
             reason = governor.blocked(self.credential, self.jump, self.account, self._hop_accounts())
@@ -396,10 +402,17 @@ class LoginGate:
             raise
         return self
 
-    def watch(self, at_prompt: Callable[[], bool]) -> None:
-        """How to ask whether this login has got as far as a credential prompt."""
+    def watch(self, at_prompt: Callable[[], bool], alive: Callable[[], bool] | None = None) -> None:
+        """How to ask whether this login has got as far as a credential prompt, and whether the far side answers."""
         if self._flight is not None:
             self._flight.probe = at_prompt
+            self._flight.alive_probe = alive
+
+    def note_life(self) -> None:
+        """The far side has shown it is there (the probe read its SSH banner)."""
+        self._alive = True
+        if self._flight is not None:
+            self._flight.alive = True
 
     def verdict(self, refused: bool | None, where: str = "", hop: str | None = None) -> None:
         governor = self.governor
@@ -535,21 +548,33 @@ class LoginGovernor:
         return None
 
     def _counts(self, flight: _Flight) -> bool:
-        """Does this login still hold a place among those awaiting a verdict? Always, until it has one.
+        """Does this login still hold a place among those awaiting a verdict?
 
-        0.5.0 let a login that had not reached a credential prompt within
-        the hold give its place up: a server slow to ask (UseDNS, GSSAPI)
-        then asked after the next login had started, and a credential that
-        stopped working met a third device. A place is now given up only by
-        a verdict or the end of the login; the TCP probe keeps silent
-        addresses out of the queue before they get one.
+        A login whose far side has shown it is there (an SSH banner, a
+        prompt, anything the device said) holds it until its verdict,
+        however slowly the server asks: 0.5.0 let one slow to ask for the
+        password (UseDNS, GSSAPI) give its place up after the hold, and a
+        credential that stopped working met a third device. A login that
+        has shown nothing at all holds it for the hold only, so two silent
+        addresses (a wedged sshd, a dead address behind a jump host) do not
+        stop every other login of the credential for the connect timeout.
+        What remains: a server that shows nothing, not even its SSH banner,
+        and then asks for the password after the hold.
         """
-        if flight.probe is not None and not flight.at_prompt:
+        if not flight.at_prompt and flight.probe is not None:
             try:
                 flight.at_prompt = bool(flight.probe())
             except Exception:  # noqa: BLE001 - a transcript that cannot be read proves nothing
                 flight.at_prompt = False
-        return True
+        if not flight.alive and flight.alive_probe is not None:
+            try:
+                flight.alive = bool(flight.alive_probe())
+            except Exception:  # noqa: BLE001 - a transcript that cannot be read proves nothing
+                flight.alive = False
+        if flight.at_prompt or flight.alive:
+            return True
+        hold = self.resilience.login_hold
+        return hold <= 0 or self.resilience.clock() - flight.since < hold
 
     def admit(
         self, credential: str, account: str | None = None, jump: tuple[str, ...] = (),

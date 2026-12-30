@@ -23,8 +23,10 @@ account:
 - **A password could be sent in clear despite `--no-telnet`**, with a
   testbed whose `connections: defaults: via:` named a Telnet connection:
   every check read the `cli` connection, and the login was made over the
-  one the defaults named. Every login is now made with `via=` the
-  connection every check was made on.
+  one the defaults named. The login is now made with `via=` the connection
+  every check was made on wherever the testbed names it (`cli` or
+  `connections: defaults: via:`); where it names none, any Telnet
+  connection refuses the device.
 - **Other ways to Telnet are closed**: an address whose SSH host key is
   pinned is never logged into over Telnet (a reset or closed SSH port there
   may be someone in the way), behind a jump host too. A host key whose signature does not verify
@@ -35,9 +37,12 @@ account:
   becomes permanent (see `finalize` below). `--no-telnet` now also recognises `inetutils-telnet`,
   `telnet.netkit`, `busybox telnet`, raw TCP clients (`nc`, `ncat`,
   `netcat`, `socat`), `krb5-telnet`, `rlogin` and `rsh` anywhere in a
-  command (after `env`, `sudo`, `busybox`, or on a bastion), and a port
-  argument of 23; and a jump host whose testbed block names no connection
-  and has any Telnet one. `--no-legacy-ssh` now also leaves out the legacy
+  command, a command quoted inside it included (`sh -c 'telnet x'`, a
+  bastion's remote command, an ssh `RemoteCommand`), and a port argument of
+  23 (`ssh -p 23` is SSH and is not refused); and a jump host whose
+  `connections: defaults: via:` names no connection and that has any Telnet
+  one. A short RSA host key under `--no-legacy-ssh` goes to the Collector's
+  own client only, and is reported where that cannot take it. `--no-legacy-ssh` now also leaves out the legacy
   algorithm options the testbed itself carries, in any form and on every
   connection on the way, and refuses a literal command that names one.
 - **Wrong passwords could count more than once.** The Collector's own SSH
@@ -159,7 +164,20 @@ account:
   round is refused.
 - **Logins with one credential** wait for each other's verdict: at most
   two of them await one at a time (one after a refusal), however slowly the
-  devices ask, so a run over many slow devices logs in more slowly.
+  devices ask, where the server has shown it is there (its SSH banner, which
+  the TCP probe now reads on the SSH port: one read, then the connection is
+  closed; or any word). A login that has shown nothing
+  gives its place up after the hold, so silent addresses do not stall the
+  rest.
+- **A sheet's name column**: a column different on every row beats one that
+  repeats, whatever the headers say (`Site name`, `Device type`, `Switch
+  model` and `Host group` are not names); headers are read word by word
+  (`ssh_password`, `pwd1`, `api_key`), and a header in no list is not
+  trusted to be the name where another candidate is.
+- **`-o HostKeyAlgorithms=-ssh-rsa`** and other options that take
+  algorithms away, or add modern ones, are not counted as legacy and are
+  not taken out under `--no-legacy-ssh`; `-o RequiredRSASize` under 2048
+  is. An `ssh -F <file>` configuration is not read.
 
 ### Formats, exit codes and flags
 - **Manifest, additive**: a merged manifest may carry
@@ -187,7 +205,8 @@ account:
 - **For programs that use the engine**: `login_dialog()` takes
   `known_hosts=`; `LoginGovernor.gate()` and `admit()` take the jump hosts'
   own account keys; `merge_runs()` takes `testbed_names=`; every
-  `device.connect()` is made with `via=`. Defaults are as before.
+  `device.connect()` is made with `via=` where the testbed names the
+  connection. Defaults are as before.
 
 ## 0.5.0
 

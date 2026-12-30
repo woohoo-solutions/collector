@@ -254,11 +254,13 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
     """The Collector's own ssh client sends one password per login, by whichever method is asked."""
 
     METHODS = ("kbdint", "password")
+    PROMPT = "Password: "
 
     def setUp(self):
         import asyncssh
 
         methods = self.METHODS
+        challenge = self.PROMPT
 
         legacyssh._quiet()
         directory = tempfile.TemporaryDirectory()
@@ -286,7 +288,7 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
 
             def get_kbdint_challenge(self, username, lang, submethods):
                 attempts.append("kbdint request")
-                return "", "", "", [("Password: ", False)]
+                return "", "", "", [(challenge, False)]
 
             def validate_kbdint_response(self, username, responses):
                 attempts.append(f"kbdint response {responses}")
@@ -346,7 +348,8 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
         )
         os.close(terminal)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), os.close(controller)))
-        self.assertIn("Password:", self.read(controller, "Password:"))
+        asked = self.PROMPT.strip() if "kbdint" in self.METHODS else "Password:"
+        self.assertIn(asked, self.read(controller, asked))
         os.write(controller, typed[0])
         after = self.read(controller, timeout=3.0)
         # A second credential (unicon's login_creds) typed all the same: it
@@ -364,7 +367,7 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
     def test_one_wrong_password_reaches_the_server_once(self):
         after = self.login(b"wrongpw\r")
         self.assertEqual(self.attempts, self.expected("wrongpw"), after)
-        self.assertNotIn("Password:", after)
+        self.assertNotIn(self.PROMPT.strip(), after)
 
     def test_a_second_credential_typed_after_it_reaches_no_server(self):
         after = self.login(b"wrongpw\r", b"secondpw\r")
@@ -384,6 +387,14 @@ class OneWrongPasswordIsOneAttemptOnAKbdintOnlyServer(OneWrongPasswordIsOneAttem
 @unittest.skipUnless(legacyssh.available(), "needs asyncssh")
 class OneWrongPasswordIsOneAttemptOnAPasswordOnlyServer(OneWrongPasswordIsOneAttempt):
     METHODS = ("password",)
+
+
+# Round 3: a first round that does not say "password" is the one answer too.
+for _prompt in ("Enter PASSCODE: ", "Lozinka: ", "Passwort: ", "Kennwort: ", "Token: "):
+    _name = "OneWrongAnswerIsOneAttemptAt_" + "".join(ch for ch in _prompt if ch.isalpha())
+    globals()[_name] = unittest.skipUnless(legacyssh.available(), "needs asyncssh")(
+        type(_name, (OneWrongPasswordIsOneAttempt,), {"METHODS": ("kbdint",), "PROMPT": _prompt})
+    )
 
 @unittest.skipUnless(legacyssh.available(), "needs asyncssh")
 class ASecondChallengeThatIsNoPasswordGoesThrough(OneWrongPasswordIsOneAttempt):
@@ -594,7 +605,10 @@ class APromptAfterTheHoldDoesNotLetAThirdLoginIn(unittest.TestCase):
 
         def login(name):
             try:
-                with governor.gate("set-1", (), name, account="user:admin") as gate:
+                gate = governor.gate("set-1", (), name, account="user:admin")
+                # The probe read the server's SSH banner: it is there, and slow to ask.
+                gate.note_life()
+                with gate:
                     asked = time.monotonic() + 0.6
                     gate.watch(lambda: time.monotonic() >= asked)
                     time.sleep(0.6)
@@ -611,6 +625,41 @@ class APromptAfterTheHoldDoesNotLetAThirdLoginIn(unittest.TestCase):
         for worker in workers:
             worker.join(15)
         self.assertEqual(len(typed), 2, typed)
+
+
+class TwoSilentLoginsDoNotStallTheCredential(unittest.TestCase):
+    """Round 3: two TCP-open but silent servers held every other login until the connect timeout."""
+
+    def test_the_others_start_after_the_hold_not_the_timeout(self):
+        governor = resilience.LoginGovernor(Resilience.collector(login_hold=1.0, login_interval=0.0))
+        start = time.monotonic()
+        started: list[float] = []
+        lock = threading.Lock()
+
+        def silent(name):
+            with governor.gate("set-1", (), name) as gate:
+                gate.watch(lambda: False, lambda: False)
+                time.sleep(6.0)  # the connect timeout, nothing said
+
+        def ordinary(name):
+            with governor.gate("set-1", (), name) as gate:
+                with lock:
+                    started.append(time.monotonic() - start)
+                gate.verdict(False)
+
+        threads = [threading.Thread(target=silent, args=(f"dead{n}",), daemon=True) for n in range(2)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.1)
+        others = [threading.Thread(target=ordinary, args=(f"R{n}",), daemon=True) for n in range(3)]
+        for thread in others:
+            thread.start()
+        for thread in others:
+            thread.join(10)
+        self.assertEqual(len(started), 3)
+        self.assertLess(max(started), 3.0, started)
+        for thread in threads:
+            thread.join(10)
 
 
 class AJumpHostsAccountIsTheDevicesAccountToo(unittest.TestCase):

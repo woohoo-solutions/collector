@@ -178,6 +178,19 @@ def _cidr(value: str) -> list[str]:
     return parts
 
 
+def _subnet(value: str) -> list[str]:
+    """`init --subnet`: refused as `init` words it, with both readings of a wide address with its mask."""
+    from netstate.inventory import InventoryError, parse_subnet
+
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    for part in parts:
+        try:
+            parse_subnet(part)
+        except InventoryError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return parts
+
+
 def _device_list(value: str) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
 
@@ -433,7 +446,7 @@ def _add_testbed_commands(sub: Any) -> None:
             f"second login, a line password, enable twice) is installed with the Collector: {EXAMPLE_TESTBED}"
         ),
     )
-    init.add_argument("--subnet", action="append", type=_cidr, metavar="CIDR",
+    init.add_argument("--subnet", action="append", type=_subnet, metavar="CIDR",
                       help="management subnet to sweep (repeatable, or comma-separated)")
     init.add_argument("--addresses", metavar="FILE",
                       help="file of management addresses, one per line (or .csv, .xlsx); optional "
@@ -1098,10 +1111,11 @@ def _collect(args: argparse.Namespace) -> int:
                 if name not in held_now.values() and name not in deselected and name not in aliases
                 and name not in needed and name not in testbed.jump_hosts
             ]
-            if added:
-                _out(f"Not in {base.snapshot_id}, added to {testbed.path} since: {', '.join(added)}; "
+            shown = [name for name in added if not args.devices or name in args.devices]
+            if shown:
+                _out(f"Not in {base.snapshot_id}, added to {testbed.path} since: {', '.join(shown)}; "
                      f"collected now and merged in.")
-                needed += added
+            needed += added
         wanted = [name for name in needed if name in args.devices] if args.devices else list(needed)
         if not wanted and needed:
             # Only the --devices filter left nothing: the run itself still has
@@ -1341,6 +1355,7 @@ def _collect(args: argparse.Namespace) -> int:
             ) if testbed.devices else ({}, [])
             merged = merge.merge_runs(
                 base.root, root, args.base_dir, same_device=same_device, testbed_names=held_now,
+                testbed_devices=set(testbed.devices) if testbed.devices else None,
             )
             result_root, result = merged.root, merged.manifest
             answers = sum(len(commands) for commands in merged.commands_kept.values())

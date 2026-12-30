@@ -172,7 +172,8 @@ algorithm options the testbed itself carries, and a device that legacy SSH
 or the Collector's own client would have reached is reported, not sent to
 Telnet; Telnet then remains only for the cases no algorithm settles (nothing
 on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh`
-program); with first-use pinning that leaves Telnet only for an address
+program; not a short RSA host key, which only the Collector's own client
+may take, and is otherwise reported); with first-use pinning that leaves Telnet only for an address
 contacted for the first time, and a fallback no longer becomes permanent.
 A host key whose signature does not verify is refused like a changed key:
 neither the Collector's own client nor Telnet is tried after it.
@@ -184,10 +185,13 @@ already been offered it over SSH. A reviewer should read the rule as it is:
 a device whose SSH could not be used, and that has no key pinned, can still
 be logged into over Telnet when its TCP/23 is open. `--no-telnet` rules that
 out, and also refuses, before anything is sent, a device the testbed itself
-reaches over Telnet: by the connection the login is made over (every login
-is made with `via=` the connection `connections: defaults: via:` names, else
-`cli`), by a literal Telnet or raw-TCP command, or by any connection of a
-jump host on the way.
+reaches over Telnet: by the connection the login is made over (the login is
+made with `via=` the connection `connections: defaults: via:` or `cli` names;
+where neither names one, any Telnet connection refuses the device), by a
+literal command with a Telnet, rlogin, rsh or raw-TCP program anywhere in
+it, a command quoted inside it included, or by a jump host on the way whose
+`connections: defaults: via:` names a Telnet connection, or that names none
+and has any Telnet one.
 
 In 0.5.0 two of these promises were not kept: with `--no-legacy-ssh`, a
 device refused for a group-exchange modulus under 2048 was logged into over
@@ -340,10 +344,14 @@ with its own account, whose refusals also count against a username the
 devices share. One login is one attempt: the Collector's own SSH client
 sends one password per login, whichever method the device asks for it by
 (a passcode or token round after it is answered as the device's prompts
-say). A login that has started holds its place until its verdict or its end,
-however slowly the server asks: a place is not given up after a time, so a
-credential that stopped working meets no more devices than the count
-allows. Usernames are compared without regard to case.
+say). A login whose server has shown it is there (its SSH banner, read by
+the probe, or anything the device said) holds its place until its verdict
+or its end, however slowly the server asks, so a credential that stopped
+working meets no more devices than the count allows. A login that has shown
+nothing at all gives its place up after the hold (20 seconds), so two silent
+addresses do not stop every other login for the connect timeout; what that
+leaves open is a server that sends nothing, not even its banner, and asks
+for the password after the hold. Usernames are compared without regard to case.
 A refused login is never repeated within a run; only a transient connect
 failure (refused, closed before a prompt, timed out) is tried again. A login
 that only timed out is not counted as a refused password: a refusal is read
@@ -513,7 +521,8 @@ Leaves the machine:
 
 - to your devices: the login and the allowlisted commands; from `init`, a
   TCP connect to ports 22 and 23 of each address, and with `--check` a
-  login with no command after it;
+  login with no command after it but, where pyATS lands at a privileged
+  prompt, one `enable` with no password;
 - to a jump host given to `init`: the login, and the probe described under
   "Network";
 - an export archive or a support bundle, when your engineer sends it. Both

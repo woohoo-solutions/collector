@@ -87,34 +87,43 @@ class NoLegacySshCoversTheTestbedsOwnOptions(LadderTestCase):
 
 
 class EverySpellingOfTelnetIsTelnet(unittest.TestCase):
-    """--no-telnet refuses a literal command whatever the telnet program is called."""
+    """--no-telnet refuses a literal command whatever the telnet program is called, and wherever it stands."""
+
+    CLEAR = (
+        "telnet 192.0.2.1", "/usr/bin/telnet 192.0.2.1", "inetutils-telnet 192.0.2.1",
+        "telnet.netkit 192.0.2.1 23", "busybox telnet 192.0.2.1", "nc 192.0.2.1 23",
+        "/bin/nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:23", "ncat 192.0.2.1 23",
+        "ssh -t bastion inetutils-telnet 192.0.2.1",
+        # Round 2 (C1): not as the first word, and other spellings.
+        "env nc 192.0.2.1 23", "sudo nc 192.0.2.1 2001", "busybox nc 192.0.2.1 2001",
+        "ssh -t bastion nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:2003", "rlogin 192.0.2.1",
+        "rsh 192.0.2.1", "krb5-telnet 192.0.2.1", "TELNET 192.0.2.1",
+        # Round 3: a command quoted inside the command, and RemoteCommand.
+        "sh -c 'telnet x'", "ssh -t bastion 'telnet x'", 'ssh -t bastion "telnet 192.0.2.1"',
+        "ssh -tt jump01 'telnet 192.0.2.1 23'", "ssh -t -o 'RemoteCommand telnet 192.0.2.1' bastion",
+        "ssh -t b 'exec telnet x'", "ssh -t b 'socat - TCP:x:2001'", "ssh bastion;telnet 192.0.2.1",
+        "script -qc 'telnet x' /dev/null", "ssh -t b 'nc 192.0.2.1 2001'",
+        "ssh -t b 'sh -c \"telnet 192.0.2.1\"'",
+    )
+    ENCRYPTED = (
+        "ssh -l netops 192.0.2.1", "ssh -o ProxyCommand='nc -X connect -x 192.0.2.9:3128 %h %p' 192.0.2.1",
+        "ssh -o ConnectTimeout=23 192.0.2.23", "ssh pe-23", "ssh -p 2323 192.0.2.1",
+        # Round 2 (C2): IPv6 ending in 23, a quoted option with 23 in it.
+        "ssh -l admin 2001:db8::23", "ssh -o 'ConnectTimeout 23' 192.0.2.1",
+        "ssh -oProxyCommand='nc %h %p' 192.0.2.1",
+        # Round 3: SSH to port 23 is encrypted; -W and -J carry SSH.
+        "ssh -p 23 192.0.2.1", "ssh -W 192.0.2.1:23 bastion", "ssh -J bastion 192.0.2.1",
+    )
 
     def test_clear_text_commands(self):
-        for command in (
-            "telnet 192.0.2.1", "/usr/bin/telnet 192.0.2.1", "inetutils-telnet 192.0.2.1",
-            "telnet.netkit 192.0.2.1 23", "busybox telnet 192.0.2.1", "nc 192.0.2.1 23",
-            "/bin/nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:23", "ncat 192.0.2.1 23",
-            "ssh -t bastion inetutils-telnet 192.0.2.1",
-            # Not as the first word (the review's C1), and other spellings.
-            "env nc 192.0.2.1 23", "sudo nc 192.0.2.1 2001", "busybox nc 192.0.2.1 2001",
-            "ssh -t bastion nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:2003", "rlogin 192.0.2.1",
-            "rsh 192.0.2.1", "krb5-telnet 192.0.2.1", "TELNET 192.0.2.1", "ssh -p 23 192.0.2.1",
-            "ssh 192.0.2.1:23",
-        ):
+        for command in self.CLEAR:
             with self.subTest(command=command):
                 self.assertTrue(collector.is_clear_text_command(command))
 
     def test_ssh_commands(self):
-        for command in (
-            "ssh -l netops 192.0.2.1", "ssh -o ProxyCommand='nc -X connect -x 192.0.2.9:3128 %h %p' 192.0.2.1",
-            "ssh -o ConnectTimeout=23 192.0.2.23", "ssh pe-23", "ssh -p 2323 192.0.2.1",
-            # The review's C2: IPv6 ending in 23, a quoted option with 23 in it.
-            "ssh -l admin 2001:db8::23", "ssh -o 'ConnectTimeout 23' 192.0.2.1",
-            "ssh -oProxyCommand='nc %h %p' 192.0.2.1",
-        ):
+        for command in self.ENCRYPTED:
             with self.subTest(command=command):
                 self.assertFalse(collector.is_clear_text_command(command))
-
 
 class ABannerThatQuotesARefusalIsNoSecondLogin(LadderTestCase):
     """A legacy-SSH retry only before a credential, and only from the client's own line."""
@@ -146,6 +155,9 @@ class NoLegacySshCoversEveryFormAndEveryHop(LadderTestCase):
             "-o KexAlgorithms=diffie-hellman-group1-sha1", "-o KexAlgorithms=^diffie-hellman-group14-sha1",
             '-o "Ciphers aes128-cbc"', "-o ciphers=+aes128-cbc", "-oMACs=hmac-md5", "-c 3des-cbc",
             "-m hmac-sha1", "-o HostKeyAlgorithms=+ssh-rsa", "-o PubkeyAcceptedKeyTypes=+ssh-dss",
+            # Round 3: the tab forms and a short RSA key let in.
+            '-o "KexAlgorithms\t+diffie-hellman-group1-sha1"', "-o KexAlgorithms=\t+diffie-hellman-group1-sha1",
+            "-o RequiredRSASize=1024",
         ):
             with self.subTest(options=options):
                 device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
@@ -153,6 +165,17 @@ class NoLegacySshCoversEveryFormAndEveryHop(LadderTestCase):
                 self.assertIn(device.steps[0]["ssh_options"] or "", ("", None))
                 self.assertTrue(outcome.as_dict().get("testbed_legacy_ssh_removed"))
                 self.assertNotIn("testbed_legacy_ssh", outcome.as_dict().get("access") or {})
+
+    def test_hardening_options_are_not_legacy(self):
+        # Round 3: a `-` setting takes algorithms away; `^`/`+` of modern ones is no legacy either.
+        for options in ("-o HostKeyAlgorithms=-ssh-rsa", "-o Ciphers=-aes128-cbc,3des-cbc",
+                        "-o HostKeyAlgorithms=^ssh-ed25519", "-o KexAlgorithms=+curve25519-sha256"):
+            with self.subTest(options=options):
+                self.assertEqual(collector.legacy_ssh_options(options), (options, []))
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
+                outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+                self.assertIn(options.split("=", 1)[1], str(device.steps[0]["ssh_options"]))
+                self.assertNotIn("testbed_legacy_ssh_removed", outcome.as_dict())
 
     def test_a_modern_option_stays(self):
         options = "-o Ciphers=aes256-gcm@openssh.com -o ConnectTimeout=5"
@@ -175,6 +198,23 @@ class NoLegacySshCoversEveryFormAndEveryHop(LadderTestCase):
         outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
         self.assertEqual(device.steps, [])
         self.assertIn("names legacy SSH algorithms", outcome.error)
+
+
+class AShortKeyUnderNoLegacySshIsNeverSentToTelnet(LadderTestCase):
+    """Round 3: the relay failing before a password, for a short RSA key, ended in telnet under --no-legacy-ssh."""
+
+    def test_the_relay_unusable_or_failed_then_no_telnet(self):
+        from tests.test_collector_enable import SHORT_HOST_KEY
+        for relayed in (False, True):
+            with self.subTest(relayed=relayed):
+                device = self.device(SHORT_HOST_KEY, SHORT_HOST_KEY, "sw-1#\n",
+                                     errors=[CONNECT_FAILED, CONNECT_FAILED, None])
+                if relayed:
+                    self.relay(device)
+                outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+                self.assertFalse(outcome.connected)
+                self.assertNotIn("telnet", [step["protocol"] for step in device.steps])
+                self.patched["port_answers"].assert_not_called()
 
 
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
@@ -660,6 +700,49 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
         self.assertEqual(OPENED, [])
         self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
         self.assertIn("jump host jh1", outcome.error)
+
+    def test_a_jump_host_with_cli_ssh_beside_telnet_connections_is_refused(self):
+        # Round 3: unicon is given no via for a proxy; `cli` beside a telnet
+        # `a:` decides nothing, and `a:` carried the jump password in clear.
+        for telnet in ("a: {protocol: telnet, ip: 127.0.0.6, port: 2001}",
+                       "a: {protocol: telnet, ip: 127.0.0.6, port: 2001}\n                  b: {protocol: telnet, ip: 127.0.0.7, port: 2001}"):
+            with self.subTest(telnet=telnet):
+                OPENED.clear()
+                devices = self.load(f"""
+            devices:
+              jh1:
+                os: linux
+                type: linux
+                connections:
+                  defaults: {{class: release051_fakeconn.RecordingConnection}}
+                  cli: {{protocol: ssh, ip: 127.0.0.1, port: 2299}}
+                  {telnet}
+              r1:
+                os: iosxe
+                type: router
+                credentials: {{default: {{username: netops, password: login-secret}}}}
+                connections:
+                  defaults: {{class: release051_fakeconn.RecordingConnection}}
+                  cli: {{protocol: ssh, ip: 192.0.2.12, proxy: jh1}}
+                """).devices
+                outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
+                self.assertEqual(OPENED, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+
+    def test_a_quoted_remote_telnet_command_is_refused_with_nothing_opened(self):
+        devices = self.load("""
+            devices:
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: admin, password: Secr3tPw}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  cli: {command: "sh -c 'telnet 127.0.0.1 2323'"}
+        """).devices
+        outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
+        self.assertEqual(OPENED, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
 
     def test_a_jump_host_whose_testbed_names_its_ssh_connection_is_not_refused(self):
         # Its telnet console entry is never what the hop is made over.

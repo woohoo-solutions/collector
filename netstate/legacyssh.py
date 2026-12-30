@@ -314,6 +314,7 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
             self.prompts = 0
             self.passed_rounds = 0
             self.said_refused = False
+            self.first_round: tuple[str, ...] = ()
 
         def validate_host_public_key(self, host: str, addr: str, port_: int, key: Any) -> bool:
             self.refusal = _host_key_refusal(known_hosts, address, port, key)
@@ -345,17 +346,24 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
         ) -> list[str] | None:
             if not prompts:
                 return []
-            asks_password = any(PASSWORD_ROUND.search(prompt or "Password: ") for prompt, _echo in prompts)
-            if asks_password:
-                # A second password round in one login is a second attempt.
-                # Any other round (a passcode, a token, a new password after
-                # an accepted one) goes to the terminal, as typed by unicon's
-                # declared prompts: 0.5.1's first cut refused it, and counted
-                # a password that may have been right as refused.
-                if self.prompts >= MAX_PASSWORD_PROMPTS:
-                    return None
-                self.prompts += 1
+            asked = tuple(prompt for prompt, _echo in prompts)
+            if self.prompts == 0:
+                # The first credential round, in any words ("Password:",
+                # "Enter PASSCODE:", "Lozinka:", "Token:"): the one answer
+                # this login gives. 0.5.1's second cut counted only rounds
+                # that said "password", and sent a passcode again and again.
+                self.prompts = 1
+                self.first_round = asked
+            elif asked == self.first_round or any(
+                PASSWORD_ROUND.search(prompt or "Password: ") for prompt in asked
+            ):
+                # The same question again, or a password once more, in the
+                # same conversation: a second attempt, refused.
+                return None
             else:
+                # A further round the server asks only after the first was
+                # accepted: a second factor, or a new password. It goes to
+                # the terminal, as the device's declared prompts answer it.
                 self.passed_rounds += 1
             if instructions:
                 _write(instructions.rstrip("\n") + "\n")

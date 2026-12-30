@@ -61,13 +61,29 @@ class ADeviceAddedAfterACleanRunIsRetried(OperatorCase):
         self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
         self.collect()
         self.write_testbed((*self.DEVICES, ("R5", "ios")))
-        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED), "R5": lambda name, root: unreached(name, AUTH_REFUSED)}
-        self.collect("--retry-failed")
+        # R2 only: R5 is collected by no run, and named never-collected.
+        self.collect("--retry-failed", "--devices", "R2")
+        self.assertEqual(self.manifest(self.runs()[-1])["devices_never_collected"], ["R5"])
         self.write_testbed(self.DEVICES)
         self.behaviour = {}
         code, said = self.collect("--retry-failed")
         self.assertNotEqual(code, 2, said)
         self.assertNotIn("R5", self.collected)
+        # Round 3: R2 recovered, R5 gone from the testbed: nothing is left,
+        # in the merged record either, and the run is complete.
+        self.assertEqual(code, cli.EXIT_COMPLETE, said)
+        manifest = self.manifest(self.runs()[-1])
+        self.assertNotIn("R5", manifest.get("devices_never_collected", []))
+        self.assertNotIn("R5", manifest["devices"])
+
+    def test_a_device_filter_is_applied_before_the_note_of_added_devices(self):
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        self.collect()
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        self.behaviour = {}
+        _code, said = self.collect("--retry-failed", "--devices", "R2")
+        self.assertNotIn("added to", said)
+        self.assertEqual(self.collected, ["R2"])
 
 
 class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):

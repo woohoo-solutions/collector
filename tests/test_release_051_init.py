@@ -109,10 +109,10 @@ class ARowLeftOutIsNotPrintedWhole(SheetTestCase):
 class AnAddressWithItsMaskIsNotASubnetToSweep(unittest.TestCase):
     def test_host_bits_are_refused_and_both_readings_named(self):
         with self.assertRaises(inventory.InventoryError) as raised:
-            inventory.parse_subnets("10.20.30.1/8")
+            inventory.parse_subnets("240.20.30.1/8")
         said = str(raised.exception)
-        self.assertIn("10.0.0.0/8", said)
-        self.assertIn("10.20.30.1/32", said)
+        self.assertIn("240.0.0.0/8", said)
+        self.assertIn("240.20.30.1/32", said)
 
     def test_a_subnet_written_as_one_is_read(self):
         self.assertEqual([str(n) for n in inventory.parse_subnets("192.0.2.0/24 198.51.100.7/32")],

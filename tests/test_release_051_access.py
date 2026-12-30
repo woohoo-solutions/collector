@@ -23,6 +23,12 @@ from tests.test_access_policy import (
 )
 from tests.test_collector_enable import CONNECT_FAILED, KEX_REFUSED
 
+try:
+    import unicon  # noqa: F401 - imported only to learn whether it is installed
+    HAVE_UNICON = True
+except Exception:  # noqa: BLE001 - any import failure means "not here"
+    HAVE_UNICON = False
+
 
 class NoLegacySshNeverEndsInTelnet(LadderTestCase):
     """--no-legacy-ssh: a device that needs legacy algorithms is reported, not logged into in clear."""
@@ -163,6 +169,88 @@ class APinnedAddressIsNeverDowngradedToTelnet(LadderTestCase):
         self.assertEqual(outcome.protocol, "telnet")
 
 
+class AParserCannotWriteThroughTheSpawnsOwnSend(unittest.TestCase):
+    """The parse guard: unicon's pty spawn writes through `_send`, which 0.5.0 left open."""
+
+    def device(self, parser):
+        from tests.test_parse_guard import FakeGenieDevice
+
+        device = FakeGenieDevice(parser)
+        spawn = device.connection.spawn
+        spawn._send = lambda data: spawn.wire.append(f"_send:{data}")
+        return device
+
+    def test_a_write_through_it_is_refused(self):
+        device = self.device(lambda dev, out: dev.connection.spawn._send("show version\r"))
+        with self.assertRaises(collector.ParseRefused) as caught:
+            collector.guarded_parse(device, "iosxe", "show version", "x")
+        self.assertEqual([command.strip() for command in caught.exception.commands], ["show version"])
+        self.assertNotIn("_send:show version\r", device.wire)
+
+    def test_a_write_of_nothing_still_passes(self):
+        device = self.device(lambda dev, out: (dev.connection.spawn._send(""), {})[1])
+        collector.guarded_parse(device, "iosxe", "show version", "x")
+        self.assertIn("_send:", device.wire)
+
+
+class AJumpHostsKeyQuestionIsAnsweredByThePins(unittest.TestCase):
+    """Behind a jump host under accept-new: a pinned device's key is answered by its pin."""
+
+    KEY = ED25519_KEY
+
+    def question(self, fingerprint: str, address: str = ADDRESS, other_names: int = 0) -> str:
+        names = "".join(f"    host-{index}.example.net\n" for index in range(other_names))
+        return (
+            f"The authenticity of host '{address} ({address})' can't be established.\n"
+            f"ED25519 key fingerprint is {fingerprint}.\n"
+            + (f"This host key is known by the following other names/addresses:\n{names}" if names else "")
+            + "Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+        )
+
+    def pins(self, address: str = ADDRESS):
+        path = Path(tempfile.mkdtemp()) / "known_hosts"
+        path.write_text(f"{address} ssh-ed25519 {self.KEY}\n")
+        return path
+
+    def test_the_pinned_key_is_yes_another_key_is_no_and_an_unpinned_one_is_new(self):
+        from netstate import hostkeys
+        pins = self.pins()
+        self.assertEqual(collector.pinned_answer(self.question(hostkeys.fingerprint(self.KEY)), pins), "yes")
+        self.assertEqual(collector.pinned_answer(self.question("SHA256:" + "A" * 43), pins), "no")
+        self.assertEqual(collector.pinned_answer(self.question("SHA256:" + "A" * 43, "192.0.2.99"), pins), "new")
+
+    @unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
+    def test_unicon_is_never_left_to_answer_yes(self):
+        from unicon.eal.expect import Spawn
+
+        def answered(question: str, pins) -> str:
+            script = Path(tempfile.mkdtemp()) / "ask.py"
+            script.write_text(
+                "import sys, time\n"
+                f"sys.stdout.write({question!r}); sys.stdout.flush()\n"
+                "sys.stdin.readline(); time.sleep(0.5)\n"
+            )
+            spawn = Spawn(f"{sys.executable} {script}")
+            typed: list[str] = []
+            real = spawn.sendline
+            spawn.sendline = lambda text="": (typed.append(text), real(text))[1]
+            try:
+                dialog = collector.login_dialog((), accept_new_host_key=True, known_hosts=pins)
+                try:
+                    dialog.process(spawn, timeout=5)
+                except Exception:  # noqa: BLE001 - the script ends; what it was told is the point
+                    pass
+            finally:
+                spawn.close()
+            return "answer:" + ",".join(typed)
+
+        pins = self.pins()
+        self.assertIn("answer:no", answered(self.question("SHA256:" + "A" * 43), pins))
+        self.assertIn("answer:yes", answered(self.question("SHA256:" + "A" * 43, "192.0.2.99"), pins))
+        # A paragraph longer than the whole question allows is answered no, not by unicon.
+        self.assertIn("answer:no", answered(self.question("SHA256:" + "A" * 43, "192.0.2.99", other_names=300), pins))
+
+
 try:
     from pyats.connections import BaseConnection
     from pyats.topology import loader
@@ -197,7 +285,7 @@ if HAVE_PYATS:
             raise AssertionError("nothing is sent")
 
     sys.modules.setdefault("release051_fakeconn", types.ModuleType("release051_fakeconn"))
-    sys.modules["release051_fakeconn"].RecordingConnection = RecordingConnection  # type: ignore[attr-defined]
+    sys.modules["release051_fakeconn"].RecordingConnection = RecordingConnection  # type: ignore[attr-defined] - a module made at run time
 
 
 @unittest.skipUnless(HAVE_PYATS, "pyATS is not installed")

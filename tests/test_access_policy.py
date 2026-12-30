@@ -670,7 +670,8 @@ class TheLoginDialogAnswersTheHostKeyQuestion(unittest.TestCase):
         dialog = collector.login_dialog((), accept_new_host_key=True, accepted=lambda: told.append("yes"), answers=2)
         for _ in range(5):
             dialog.statements[0].action(spawn)
-        self.assertEqual(spawn.sendline.call_count, 2)
+        # Asked again it is answered no (0.5.1), never left to unicon's own "yes".
+        self.assertEqual([call.args[0] for call in spawn.sendline.call_args_list], ["yes", "yes", "no", "no", "no"])
         self.assertEqual(told, ["yes", "yes"])
 
     def test_yes_needs_openssh_s_whole_question_last_in_the_buffer(self):

@@ -908,8 +908,8 @@ def parse_subnet(text: str) -> ipaddress.IPv4Network:
         and "/" in text and ipaddress.ip_interface(text.strip()).ip != network.network_address
     ):
         # `240.15.1.33/24` is typed for the subnet one's own address is in,
-        # and is read so. `10.20.30.1/8` is an address with its mask, which a
-        # file reads as that one address; 0.5.0 swept all of 10.0.0.0/8 for
+        # and is read so. `240.20.30.1/8` is an address with its mask, which a
+        # file reads as that one address; 0.5.0 swept all of 240.0.0.0/8 for
         # it without a word. Wider than a /16 it is refused, both readings named.
         address = ipaddress.ip_interface(text.strip()).ip
         raise InventoryError(

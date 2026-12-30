@@ -2632,7 +2632,11 @@ PARSE_GUARDED_CONNECTION_ROUTES = (
     "execute", "sendline", "send", "transmit", "expect", "configure", "connection_provider",
     *SESSION_CHANGING_ROUTES,
 )
-PARSE_GUARDED_SPAWN_ROUTES = ("send", "sendline", "write")
+# `_send` too: unicon's pty spawn writes through it, and in 0.5.0 a call
+# made on it directly reached the device unrecorded.
+PARSE_GUARDED_SPAWN_ROUTES = ("send", "_send", "sendline", "write")
+# The spawn routes a write of nothing at all still goes through (_Refuser).
+ZERO_BYTE_SPAWN_ROUTES = ("send", "_send")
 
 # Parsers that send their own command even when given the output, replaced by
 # one that reads the output it is given: (os, command) -> (module, class,
@@ -2829,7 +2833,7 @@ def parse_guard(device: Any):
             spawn = getattr(connection, "__dict__", {}).get("spawn")
             if spawn is not None:
                 for route in PARSE_GUARDED_SPAWN_ROUTES:
-                    real = getattr(spawn, route, None) if route == "send" else None
+                    real = getattr(spawn, route, None) if route in ZERO_BYTE_SPAWN_ROUTES else None
                     _shadow(spawn, route, _Refuser(f"spawn.{route}", attempts, zero_bytes=real), undo)
                 closed_spawns.append(spawn)
         # Fail closed: a connection that answers with a spawn this walk did
@@ -3996,10 +4000,51 @@ HOST_KEY_QUESTION = r"continue connecting \(yes/no(/\[fingerprint\])?\)\?"
 # with nothing typed after it. A banner that merely quotes the question does
 # not carry the paragraph, and one that copies both is not the last thing
 # printed once the device's own prompt follows it.
+# The paragraph can run long: OpenSSH lists the other names a key is known
+# by, and 800 characters, as in 0.5.0, left a longer one to unicon's own
+# unrecorded "yes".
 HOST_KEY_QUESTION_WHOLE = (
-    r"The authenticity of host '[^'\r\n]+' can't be established\.[\s\S]{0,800}?"
+    r"The authenticity of host '[^'\r\n]+' can't be established\.[\s\S]{0,4000}?"
     r"Are you sure you want to continue connecting \(yes/no(?:/\[fingerprint\])?\)\?\s*\Z"
 )
+# What the question says the key is, and of which host.
+_QUESTION_HOST = re.compile(
+    r"authenticity of host '(?:\[(?P<bracketed>[^\]]+)\]:(?P<port>\d+)|(?P<host>[^' (]+))"
+    r"(?: \((?P<address>[^)]+)\))?'"
+)
+_QUESTION_FINGERPRINT = re.compile(r"key fingerprint is (?P<fingerprint>SHA256:[A-Za-z0-9+/=]+)")
+
+
+def pinned_answer(question: str, known_hosts: Path | str | None) -> str:
+    """"yes", "no" or "new": what a jump host's question about a key is answered, by the estate's pins.
+
+    "new" where nothing in the estate's known_hosts pins the address the
+    question names: first use, answered yes by the caller. "yes" where the
+    key it shows is the one pinned. "no" where the address is pinned and the
+    key differs, or the question cannot be read for it: 0.5.0 answered yes
+    to a jump host about a device pinned from a direct run with another key.
+    """
+    if known_hosts is None:
+        return "new"
+    host = _QUESTION_HOST.search(question or "")
+    if host is None:
+        return "no"
+    named = host.group("bracketed") or host.group("host") or ""
+    port = int(host.group("port") or hostkeys.SSH_PORT)
+    candidates = [name for name in (host.group("address"), named) if name]
+    try:
+        pins = [key for name in candidates for _type, key in hostkeys.known_keys(known_hosts, name, port)]
+    except OSError:
+        return "no"
+    if not pins:
+        return "new"
+    shown = _QUESTION_FINGERPRINT.search(question or "")
+    if shown is None:
+        return "no"
+    try:
+        return "yes" if shown.group("fingerprint") in {hostkeys.fingerprint(key) for key in pins} else "no"
+    except (ValueError, TypeError):
+        return "no"
 
 
 def _refuse_unknown_host_key(spawn) -> None:
@@ -4011,6 +4056,7 @@ def login_dialog(
     accept_new_host_key: bool = False,
     accepted: Callable[[], None] | None = None,
     answers: int = 1,
+    known_hosts: Path | str | None = None,
 ):
     """The unicon connect dialog for one login: the host-key answer, then the declared prompts.
 
@@ -4045,9 +4091,21 @@ def login_dialog(
 
     def accept_unknown_host_key(spawn) -> None:
         if given["count"] >= answers:
+            # Asked once more than there are clients on the way: no, never
+            # left for unicon's own "yes".
+            spawn.sendline("no")
             return
         given["count"] += 1
-        if accepted is not None:
+        question = str(getattr(getattr(spawn, "match", None), "match_output", "") or "")
+        answer = pinned_answer(question, known_hosts)
+        if answer == "no":
+            log.warning(
+                "an ssh client on the way showed a host key for an address the estate has pinned "
+                "with another key, or one it could not read; answered no"
+            )
+            spawn.sendline("no")
+            return
+        if answer == "new" and accepted is not None:
             accepted()
         spawn.sendline("yes")
 
@@ -4061,6 +4119,12 @@ def login_dialog(
             continue_timer=bool(accept_new_host_key),
         )
     ]
+    if accept_new_host_key:
+        # The question in any other shape (a paragraph this does not read
+        # whole) is answered no here, before unicon's own dialog can say yes.
+        statements.append(Statement(
+            pattern=HOST_KEY_QUESTION, action=_refuse_unknown_host_key, loop_continue=True, continue_timer=False,
+        ))
     for prompt in prompts:
         def answer(spawn, response=prompt.response):  # bound now, not at call time
             spawn.sendline(response)
@@ -6087,7 +6151,10 @@ def _run_device(
         1 if hasattr(declared_connection, "get") and declared_connection.get("command") else 0
     )
     dialog = (
-        login_dialog(prompts, accept_new_host_key=True, accepted=host_key_accepted, answers=clients_on_the_way)
+        login_dialog(
+            prompts, accept_new_host_key=True, accepted=host_key_accepted, answers=clients_on_the_way,
+            known_hosts=known_hosts,
+        )
         if host_keys == hostkeys.ACCEPT_NEW and clients_on_the_way else login_dialog(prompts)
     )
     if prompts:

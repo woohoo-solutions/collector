@@ -1,7 +1,7 @@
 """0.5.1: what a retry, a merge and finalize report.
 
 Each class is one defect of 0.5.0, reproduced with the command line over
-stand-in devices (tests/test_operator_ux.py); its test failed on 0.5.0.
+the stand-in devices of the operator tests; its test failed on 0.5.0.
 """
 
 from __future__ import annotations
@@ -157,6 +157,40 @@ class AMergeOfRunsUnderOtherSettingsNamesThem(OperatorCase):
         self.assertEqual([source.get("double_enable") for source in manifest["merged_from"]], [True, False])
         self.assertIn("double_enable", manifest["settings_differ"])
         self.assertTrue(manifest["double_enable"])  # the type and the key are as in 0.5.0
+
+
+class TheBundleHoldsNoAnswerOfADeviceThatDidNotLogInInFull(OperatorCase):
+    """support-bundle: a device recorded as not connected may still have answered `show version`."""
+
+    def test_a_show_answer_before_a_failed_second_enable_is_not_packed(self):
+        import tarfile
+        from pathlib import Path
+
+        from netstate import bundle
+
+        def second_enable_timed_out(name, root):
+            path = Path(root) / name / "connect.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "Username: netops\nPassword: \nR1>\n"
+                "2026-12-30 10:00:01,000: %UNICON-INFO: +++ R1 with via 'cli': executing command 'show version' +++\n"
+                "Cisco IOS Software, C1800 Software, Version 12.4(15)T6, SERIAL-NUMBER-FTX0000A0AA\n"
+                "R1>enable\nPassword: \n% timeout\n",
+                encoding="utf-8",
+            )
+            result = unreached(name, "logged in, but the second enable timed out", cause="enable")
+            result.connect_log = f"{name}/connect.log"
+            return result
+
+        self.behaviour = {"R1": second_enable_timed_out}
+        self.collect("--workers", "1")
+        [root] = self.runs()
+        packed = bundle.build_bundle(root)
+        with tarfile.open(packed.path) as tar:
+            texts = {info.name: tar.extractfile(info).read().decode() for info in tar.getmembers()}
+        dialog = next(text for name, text in texts.items() if name.endswith("R1/connect.log"))
+        self.assertNotIn("SERIAL-NUMBER-FTX0000A0AA", dialog)
+        self.assertIn("Username: netops", dialog)
 
 
 if __name__ == "__main__":

@@ -194,6 +194,11 @@ def build_bundle(
                                f"not packed)")
                 continue
             dialog = login
+        else:
+            # Not logged in, as the manifest has it, and yet a command may
+            # have been answered: `show version` before a second `enable`
+            # that then timed out. Cut there too (0.5.0 packed it whole).
+            dialog = login_part(dialog) or dialog
         texts.append((relative, dialog))
     where = Path(error_logs) if error_logs is not None else Path.cwd()
     try:

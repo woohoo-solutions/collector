@@ -3,6 +3,146 @@
 Notable changes per release, newest first. `README.md` is the operator's
 guide to the current release; the full history is in git.
 
+## 0.5.1
+
+A correction release for 0.5.0. An independent review of 0.5.0 found
+defects in what it promised about passwords and clear text; each is
+corrected here with a test that failed on 0.5.0. Nothing new is added.
+Field status is unchanged and kept in one place: `README.md`, "Field
+status". 0.5.1 has been verified by its test suite only.
+
+### Security
+For anyone who ran 0.5.0. Each of these could expose a password or lock an
+account:
+
+- **A password could be sent in clear despite `--no-legacy-ssh`.** A device
+  whose SSH key exchange failed with "DH GEX group out of range" (a
+  group-exchange modulus under 2048 bits) was logged into over Telnet when
+  its TCP/23 answered. The README and this changelog said it would be
+  reported instead. It now is.
+- **A password could be sent in clear despite `--no-telnet`**, with a
+  testbed whose `connections: defaults: via:` named a Telnet connection:
+  every check read the `cli` connection, and the login was made over the
+  one the defaults named. Every login is now made with `via=` the
+  connection every check was made on.
+- **Other ways to Telnet are closed**: an address whose SSH host key is
+  pinned is never logged into over Telnet (a reset or closed SSH port there
+  may be someone in the way), and neither is one whose host key signature
+  did not verify. `--no-telnet` now also recognises `inetutils-telnet`,
+  `telnet.netkit`, `busybox telnet`, raw TCP clients (`nc`, `ncat`,
+  `netcat`, `socat`) and any command that names TCP/23, and a jump host any
+  of whose connections is Telnet. `--no-legacy-ssh` now also leaves out the
+  legacy algorithm options the testbed itself carries.
+- **Wrong passwords could count more than once.** The Collector's own SSH
+  client (`disconet-ssh`) made two authentication attempts for each wrong
+  password, and up to three passwords per login: with an AAA lockout at
+  three or four failures, "stop after two refusals" could lock the account.
+  It now sends one password per login.
+- **More attempts reached an account than the limit.** A jump host slow to
+  refuse was sent a third password after the gate's hold; a refusal at a
+  jump host was not counted against the username the devices share; and
+  `init --check` counted per credential set, not per account, missed a
+  connection closed after the password, and sent `enable` (and the enable
+  password) after the login. Each is corrected.
+- **A login that only timed out was counted as a refused password.**
+  unicon's timeout message lists the refusal patterns it was waiting for,
+  so one slow or filtered first device stopped every login of the run and
+  blamed the password. A refusal is now read only from unicon's own refusal
+  or from the device's words after a credential prompt.
+- **A sheet's password column could become a device name.** `init
+  --addresses` with a `.csv` or `.xlsx` sheet could take the password
+  column for the devices' names. The password then stood in
+  `testbed.yaml`, in snapshot directory names, the manifest, `collect.log`,
+  `failures.txt` and the export. A column whose header names a credential
+  is never read as a name now, and a headerless sheet that could go either
+  way is refused.
+- **Passwords could stand in what `init` printed**: a row left out of a
+  sheet was printed whole, password cell included; an error during
+  `init --check` or the jump host's login could repeat a typed passcode; and
+  a `DISCONET_` variable a testbed names for a password, but whose name says
+  neither PASSWORD nor SECRET, was asked for with echo. Each is corrected.
+- **Behind a jump host**, a device's host key question was answered yes
+  even where the estate had the address pinned with a different key. It is
+  now answered from the estate's `known_hosts`.
+
+**What to do:**
+
+1. Upgrade to 0.5.1.
+2. Check every testbed `init` wrote from a `.csv` or `.xlsx` sheet: if a
+   device's name is one of your passwords, rename the block, and delete the
+   snapshots, logs and exports that carry that name.
+3. Change any password that may have been exposed: one used with
+   `--no-legacy-ssh` or `--no-telnet` against a device that has Telnet
+   open (look for `telnet` in the `Reached` column or the manifest's
+   `protocol`), one in a sheet's password column, and one typed at a
+   jump host prompt that `init` printed.
+4. Re-lock what pins 0.5.0: DiscoNet 1.6.2 locks `disconet-collector==0.5.0`,
+   and the (DiscoNet, Collector) pairs that mopgen checks need 0.5.1.
+
+### Changes an operator will notice
+- **`finalize` no longer writes `protocol: telnet`** after a Telnet
+  fallback. The block keeps `protocol: ssh` and gains a comment saying the
+  last run reached the device over Telnet; the next run tries SSH first.
+  0.5.0 made one fallback, for a busy VTY or a reset port, permanent. The
+  finalize summary says `telnet` for such a device, where it said
+  `protocol`.
+- **Standalone `finalize` comments out a device only for its own
+  failure.** A device that failed for this machine's or the run's own reason
+  (no `ssh` or `telnet` program, no login loaded, a host key refused with
+  nobody to ask, `--no-telnet`, an internal error, an interrupt, an unusable
+  block) is left as it is.
+- **A retry reports what is still missing.** A device added to the testbed
+  after the whole run is named in the merged result as `never-collected`,
+  counted as not collected, and collected by the next retry. A retry exits
+  0 only when the merged result is the whole estate: `--retry-failed
+  --devices` that leaves nothing to retry names the devices that still need
+  one and exits 1; a run whose only gaps are privilege gaps is partial
+  (exit 1); a retry whose merge failed exits 1 (it could exit 0 or 3) and
+  prints the retry to run again, not `export`.
+- **The retry command a run prints carries `--double-enable`.**
+- **`init`**: an address the file lists as telnet is asked on TCP/22 first
+  and written as ssh where SSH answers; a `--subnet` written with host bits
+  set wider than a /16 (`240.20.30.1/8`) is refused, both readings named; a
+  sheet's row whose name cell is empty is named after its address.
+- **`init --check` logs in and sends nothing**, not even `enable`, and its
+  description now says what it is: not `collect`'s access order.
+- **A `Password for user@host:` prompt**, which unicon answers, now ends
+  the access order like any other credential prompt.
+- **A legacy-SSH retry** is made only from the ssh client's own refusal
+  line, never from a banner that quotes one, and never once a credential
+  was asked for.
+- **Telnet under `--no-legacy-ssh`** remains for the cases no algorithm
+  settles: nothing on TCP/22, SSH-1 only, a connection closed before the key
+  exchange, no `ssh` program. The README's flag table says so.
+- **`support-bundle`** cuts every packed transcript at its first command,
+  also of a device recorded as not connected (one that answered
+  `show version` before a second `enable` failed).
+- **The parse guard** also shadows the spawn's `_send`.
+
+### Formats, exit codes and flags
+- **Manifest, additive**: a merged manifest may carry
+  `devices_never_collected` (list of names) and `requested_aliases`
+  (testbed name to held name), which `Snapshot.gaps()` already read;
+  `settings_differ` (list of the run settings the merged runs disagree on:
+  `double_enable`, `connection_policy`, `mode`, `connect_timeout`); and each
+  `merged_from` entry now records that run's own values of those four. The
+  top-level keys keep their names, types and the earlier run's values, as
+  in 0.5.0.
+- **Failure code**, new: `never-collected`, in `failures.txt` and the
+  summary.
+- **Testbed written by `finalize`**: no `protocol: telnet`/`port: 23`
+  rewrite; a comment instead. A testbed written by `init` from a sheet may
+  name a device differently (by address, where 0.5.0 took another cell).
+- **Exit codes**: the values are unchanged; `collect --retry-failed` exits
+  1 in the three cases above where 0.5.0 exited 0 (or 3).
+- **Flags**: none added or removed.
+- **State files**: `known_hosts`, `testbed.settings.yaml` and the estate
+  database are unchanged.
+- **For programs that use the engine**: `login_dialog()` takes
+  `known_hosts=`; `LoginGovernor.gate()` and `admit()` take the jump hosts'
+  own account keys; `merge_runs()` takes `testbed_names=`; every
+  `device.connect()` is made with `via=`. Defaults are as before.
+
 ## 0.5.0
 
 The pilot-readiness release. The Collector now writes its own testbed

@@ -2,7 +2,7 @@
 
 For the person who reviews the Collector before it is allowed onto a network:
 what it connects to, what it reads and writes, how it handles credentials,
-what it depends on, and how to report a problem. It describes version 0.5.0
+what it depends on, and how to report a problem. It describes version 0.5.1
 as built into the offline bundle, on Linux. Where a test holds a statement in
 place, the test is named.
 
@@ -84,11 +84,13 @@ No independent party has assessed the Collector.
 
 ## Field status
 
-Version 0.5.0 is verified by its test suite: against fake devices, against
+Version 0.5.1 is verified by its test suite: against fake devices, against
 unicon's mock device (a local program standing in for a router: login,
 enable, `show` commands, a real Genie parse), and, for the Collector's own
-SSH client, against a local SSH server that offers only what old IOS offers.
-It has also been run by its owner against **one real device**, a Cisco 1812
+SSH client, against local SSH servers, one of which offers only what old IOS
+offers. 0.5.1 has not been run against real equipment; its corrections
+(CHANGELOG, 0.5.1, "Security") are proven by tests only. Version 0.5.0 has
+been run by its owner against **one real device**, a Cisco 1812
 router on IOS 12.4(15)T6, over SSH with `--no-telnet --strict-host-keys`.
 **Not proven on real equipment**: collection over Telnet, which is on by
 default, a jump host, any switch and any other operating system or version.
@@ -160,19 +162,34 @@ devices are reached"):
 | SSH | the device's SSH port | the system's OpenSSH client |
 | SSH with legacy algorithms, where the device shares no algorithm with the client | the same | the same client, with the algorithms the device offered added to its defaults for this device |
 | the Collector's own SSH client, where OpenSSH refuses the device outright (an RSA host key under 1024 bits, a group-exchange modulus under 2048 bits) | the same | `disconet-ssh`, held to the same pinned host key. Not behind a jump host |
-| Telnet, only after every SSH route failed before a credential was sent and TCP/23 answers (TCP/22 refused or silent, SSH version 1 only, SSH neither client could negotiate, a connection closed before the key exchange, no `ssh` program on this host), or where the testbed says `protocol: telnet` | the device's port 23 | the system's `telnet`; the login crosses the network in clear |
+| Telnet, only after every SSH route failed before a credential was sent and TCP/23 answers (TCP/22 refused or silent, SSH version 1 only, SSH neither client could negotiate, a connection closed before the key exchange, no `ssh` program on this host), never for an address with a pinned SSH host key, or where the testbed says `protocol: telnet` on the connection the login is made over | the device's port 23 | the system's `telnet`; the login crosses the network in clear |
 
 All four are used by default, as each device requires. `--no-legacy-ssh` and
 `--no-telnet` switch the second and the fourth off for a run (and the third
 for everything but a short host key), and `custom:` in the testbed does the
-same per device. Telnet is never tried after a password was asked for, a
-login was refused or a host key was refused, nor after a failure the
-Collector does not recognise, so a credential is not sent in clear to a
-device that had already been offered it over SSH. A reviewer should read the
-rule as it is: a device that offers SSH can still be logged into over Telnet
-when its SSH could not be used and its TCP/23 is open. `--no-telnet` rules
-that out, and also refuses, before anything is sent, a device the testbed
-itself reaches over Telnet.
+same per device. `--no-legacy-ssh` also leaves out, for the run, legacy
+algorithm options the testbed itself carries, and a device that legacy SSH
+or the Collector's own client would have reached is reported, not sent to
+Telnet; Telnet then remains only for the cases no algorithm settles (nothing
+on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh`
+program). Telnet is never tried after a password was asked for, a login was
+refused, a host key was refused or its signature did not verify, for an
+address whose SSH host key is pinned, nor after a failure the Collector does
+not recognise, so a credential is not sent in clear to a device that had
+already been offered it over SSH. A reviewer should read the rule as it is:
+a device whose SSH could not be used, and that has no key pinned, can still
+be logged into over Telnet when its TCP/23 is open. `--no-telnet` rules that
+out, and also refuses, before anything is sent, a device the testbed itself
+reaches over Telnet: by the connection the login is made over (every login
+is made with `via=` the connection `connections: defaults: via:` names, else
+`cli`), by a literal Telnet or raw-TCP command, or by any connection of a
+jump host on the way.
+
+In 0.5.0 two of these promises were not kept: with `--no-legacy-ssh`, a
+device refused for a group-exchange modulus under 2048 was logged into over
+Telnet, and `--no-telnet` was bypassed by a testbed whose
+`connections: defaults: via:` named a Telnet connection. Both are corrected
+in 0.5.1 (CHANGELOG, 0.5.1, "Security").
 
 Before a login, a directly reached device is asked once over TCP on port 22
 and, where Telnet could be the way in, port 23: a connect, nothing sent,
@@ -189,9 +206,12 @@ differs from the pinned one is refused, and no other way in is tried for
 that device. With `--strict-host-keys`, each new key is shown to an engineer
 at the terminal and pinned only on `y`; with nobody at a terminal it is
 refused. Behind a jump host, the device's key is checked by the jump host's
-own SSH client; its first-use question is answered yes (no under
-`--strict-host-keys`), and the manifest records that the jump host checked
-the key.
+own SSH client; its first-use question is answered from the estate's
+`known_hosts`: yes where the key shown is the one pinned for that address,
+no where the address is pinned with another key or the question cannot be
+read, yes on first use only where nothing pins the address (no under
+`--strict-host-keys`). The manifest records that the jump host checked the
+key.
 
 What widens the set of devices contacted, only where you ask for it:
 
@@ -263,9 +283,16 @@ Builds the testbed file, and contacts only what it is pointed at:
   looked up once with the system resolver, so that its own address is left
   out of the sweep and never sent a device's login.
 - **With `--check`**, one login to each device written, one device at a
-  time, through the same code path as `collect`. No command is sent after
-  the login. After two devices in a row refuse the password of one
-  credential, no further device is tried with it.
+  time. It is not `collect`'s code path, and 0.5.0's document said it was:
+  it has no access order (no legacy-SSH retry, the Collector's own SSH
+  client only for a short RSA host key, no Telnet fallback), and it asks at
+  the terminal about a host key it has not seen and refuses it with nobody
+  there, rather than pinning it on first use. Nothing is sent after the
+  login, not even `enable` (0.5.0 sent `enable` on IOS, IOS-XE and ASA). A
+  failed login is read as `collect` reads it, and after two refusals in a
+  row of one account (one username, whichever password set) no further
+  device is tried with it. What it prints is redacted with the testbed's
+  credentials.
 
 ### `finalize`
 
@@ -298,9 +325,22 @@ logged in to alone before the others; if it refuses the credential, no other
 device is touched with it. During the run, logins with a credential stop
 after two devices in a row refuse it. No more logins with one credential are
 under way without a verdict than that count still allows, so a wrong
-password meets at most two devices. A refused login is never repeated within
-a run; only a transient connect failure (refused, closed before a prompt,
-timed out) is tried again. `tests/test_robustness.py` holds this on fakes.
+password meets at most two devices. The same holds for each account a login
+types a password for: the device's username, and each jump host on the way
+with its own account, whose refusals also count against a username the
+devices share. One login is one attempt: the Collector's own SSH client
+sends one password per login, whichever method the device asks for it by.
+A refused login is never repeated within a run; only a transient connect
+failure (refused, closed before a prompt, timed out) is tried again. A login
+that only timed out is not counted as a refused password: a refusal is read
+from unicon's own refusal or from the device's words after a credential
+prompt, never from the text of a timeout. `tests/test_robustness.py` and
+the 0.5.1 login tests hold this on fakes, unicon's own exceptions and a
+local SSH server.
+
+In 0.5.0 the Collector's own SSH client sent a second attempt for each wrong
+password, and a login that only timed out stopped the run's logins and blamed
+the password. Both are corrected in 0.5.1.
 
 ## What it reads
 

@@ -119,17 +119,39 @@ Things to know:
 
 - There is no limit on the size of a range. The number of addresses is
   printed first. A large sweep looks like a scan of two ports to whatever
-  watches your network; announce it if that matters.
+  watches your network; announce it if that matters. A subnet written with
+  host bits set is read as the subnet it is in up to a /16
+  (`240.15.1.33/24` is `240.15.1.0/24`); wider than that it is refused, and
+  both readings are named: `240.20.30.1/8` is an address with its mask, not
+  a request to sweep sixteen million addresses.
+- From a `.csv` or `.xlsx` sheet, a device's name is taken from the column
+  headed `name` or `hostname` (or `host`, `device`, `node`, `sysname`), and
+  otherwise from the column whose values differ on every row. A column whose
+  header names a credential (password, secret, key, community, SNMP, user,
+  login, PSK, enable, token, OTP) is never read as a name. A row whose name
+  cell is empty is named after its address. A sheet with no header row in
+  which two columns could each be the name is refused until one is headed
+  `name`.
+- An address the file lists as telnet is asked on TCP/22 first like every
+  other, and is written as ssh where SSH answers; the difference is
+  printed.
 - IPv4 only.
 - `os:` is taken from the SSH banner where the banner names one. Otherwise
   `--default-os` is written and marked as a guess. Either way `collect`
   corrects it from what the device says.
 - `init` does not replace an existing testbed without `--force`, and then
   keeps the old file as `testbed.yaml.bak`.
-- `--check` then logs in to each device once, one at a time, sends nothing,
-  and writes the `os` each prompt proved. It stops after two password
-  refusals in a row. With `--no-telnet` a device that offers only Telnet is
-  named and not logged in to; it is still written into the testbed.
+- `--check` then logs in to each device once, one at a time, sends nothing
+  after the login (no `enable`), and writes the `os` each prompt proved. It
+  reads a failed login as `collect` does, a connection closed after the
+  password included, and stops after two refusals in a row of one account
+  (one username, whichever password set it is tried with). It is not
+  `collect`'s access order: it logs in over the connection the testbed
+  gives, uses the Collector's own SSH client only for a short RSA host key,
+  never falls back to Telnet, and asks at the terminal about a host key it
+  has not seen, refusing it where there is no terminal. With `--no-telnet` a
+  device that offers only Telnet is named and not logged in to; it is still
+  written into the testbed.
 - `init` exits 0 when everything listed answered, 1 when the testbed was
   written but something listed was silent or a line of the file could not be
   read, 2 when nothing was written.
@@ -175,7 +197,7 @@ for the logins that are not set, and starts.
 
 ```console
 $ disconet-collector collect
-The Collector 0.5.0
+The Collector 0.5.1
 Devices:    3 in testbed.yaml (3 ios)
 Collecting: everything: base state and all 22 optional group(s)
 Commands:   ios 74 show command(s) per device, from the allowlist; nothing is configured
@@ -188,21 +210,32 @@ Press Enter to start, or type s and Enter for settings (q: quit):
 ```
 
 After the run, `collect` corrects the testbed from what the devices proved:
-the `os`, the hostname each device gave, the platform, and the protocol or
-SSH options a login needed. The file as it was is kept as a backup
+the `os`, the hostname each device gave, the platform, and the SSH options a
+login needed. A device reached over Telnet after SSH failed keeps
+`protocol: ssh`, with a comment saying so: the next run tries SSH first.
+Write `protocol: telnet` yourself only where Telnet is how it must be
+reached. The file as it was is kept as a backup
 (`testbed.yaml.bak`, then `.bak.1`, `.bak.2`; a backup is never overwritten)
 and every change is printed. `--no-finalize` switches this off.
 
 The `finalize` command does the same from runs already on disk, and
 additionally comments out (never deletes) each device that was not reached,
-with the reason. `finalize --dry-run` shows the changes and writes nothing.
+with the reason. A device whose failure was this machine's or the run's own
+(no `ssh` or `telnet` program, no login loaded, a host key refused with
+nobody to ask, `--no-telnet`, an internal error, an interrupt, an unusable
+block) is left as it is. `finalize --dry-run` shows the changes and writes nothing.
 
 ### 3. `collect --retry-failed`
 
 Collects again only the devices that were not logged in to, have commands
 that failed or were never sent, or were not reached before an interrupt. The
 result is merged with the earlier run into one new snapshot that holds every
-device. An answer the retry did not get is kept from the earlier run.
+device. An answer the retry did not get is kept from the earlier run. A
+device added to the testbed after the whole run is named in the merged
+result as never collected (`never-collected`), and the next retry collects
+it. A retry exits 0 only when the merged result holds the whole estate: one
+whose merge failed exits 1 and prints the retry to run again, and one whose
+`--devices` left nothing to retry names the devices that still need one.
 
 ### 4. `export` and `verify`
 
@@ -339,9 +372,11 @@ For each device the Collector tries, in this fixed order:
    - no `ssh` program on the collecting machine (not for a device behind a
      jump host).
 
-   Never after a password prompt, a refused login or a refused host key, and
-   never after a failure the Collector does not recognise. Telnet sends the
-   login in clear.
+   Never after a password prompt, a refused login or a refused host key,
+   never after a host key whose signature did not verify, never for an
+   address with an SSH host key pinned in `known_hosts` (it has spoken SSH
+   here before), and never after a failure the Collector does not recognise.
+   Telnet sends the login in clear.
 
 A device the testbed declares as `protocol: telnet` is logged into over
 Telnet directly, unless the run has `--no-telnet`.
@@ -351,8 +386,8 @@ summary's `Reached` column. Three flags narrow this for a run:
 
 | Flag | Effect |
 |---|---|
-| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. A device that needs legacy algorithms is reported, and is not sent to Telnet instead. |
-| `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet (`protocol: telnet`, a literal `telnet` command, a jump host logged into over Telnet) is reported as `telnet-off` with nothing sent to it. |
+| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program. |
+| `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet is reported as `telnet-off` with nothing sent to it: the connection the login is made over says `protocol: telnet` (that is the one `connections: defaults: via:` names, else `cli`, else the only one; every login is made with `via=` that connection), its literal command is a Telnet client (`telnet`, `inetutils-telnet`, `telnet.netkit`, `busybox telnet`), a raw TCP client (`nc`, `ncat`, `netcat`, `socat`) or names TCP/23, or any connection of a jump host on the way is Telnet. |
 | `--strict-host-keys` | Each new host key is shown at the terminal and pinned only when you type `y`; where nobody is there to ask, it is refused. |
 
 These flags are not remembered: give them again on every run, a
@@ -368,6 +403,11 @@ in `known_hosts` beside the testbed. The file records that the key was
 accepted on first use and confirmed by nobody, and the manifest repeats that
 on every later run. A key that differs from the pinned one is refused, with
 or without `--strict-host-keys`, and nothing else is tried for that device.
+Behind a jump host, the jump host's own SSH client asks about the device's
+key: it is answered from the same `known_hosts`. Yes where it shows the key
+pinned for that address, no where the address is pinned with another key or
+the question cannot be read, and yes on first use only where nothing pins
+the address.
 If the device was replaced or its key regenerated, remove its line
 (`ssh-keygen -R <address> -f known_hosts`) and run again.
 
@@ -483,7 +523,7 @@ password was wrong.
 
 ```console
 $ disconet-collector collect --yes --features none
-The Collector 0.5.0
+The Collector 0.5.1
 Devices:    3 in testbed.yaml (3 ios)
 Collecting: base state only, no optional group
 Commands:   ios 14 show command(s) per device, from the allowlist; nothing is configured
@@ -563,6 +603,7 @@ devices as a list that pastes into `--devices`:
 | `telnet-off` | the testbed reaches the device over Telnet and the run has `--no-telnet`: nothing was sent to it |
 | `no-client` | no `ssh` or `telnet` program on this machine |
 | `testbed` | the device's block in the testbed cannot be used |
+| `never-collected` | in the testbed, collected by no run behind a merged result (added after the whole run); retry |
 | `interrupted` | the run was stopped before this device |
 | `internal`, `other` | send a support bundle |
 | `session-lost`, `command-timeout`, `command-failed` | logged in, but not every command was collected |
@@ -576,7 +617,7 @@ After the retry, the merged run is the one to export:
 
 ```console
 $ disconet-collector collect --retry-failed
-The Collector 0.5.0
+The Collector 0.5.1
 Retrying:   1 device(s) of run 20261216T132629Z that were not collected in full (1 ios)
 Collecting: base state only, no optional group (as in 20261216T132629Z)
 Commands:   ios 14 show command(s) per device, from the allowlist; nothing is configured
@@ -802,12 +843,17 @@ Details, and what a security reviewer needs, are in
 
 ## Field status
 
-Version 0.5.0 is verified by its test suite, which runs the engine and the
-command line against fake devices, unicon's mock device and a local SSH
-server that offers only what old IOS offers.
+Version 0.5.1 is verified by its test suite, which runs the engine and the
+command line against fake devices, unicon's mock device and local SSH
+servers, among them one that offers only what old IOS offers. Version 0.5.1
+itself has not been run against real equipment. What it changes from 0.5.0
+(the security corrections in [CHANGELOG.md](CHANGELOG.md): one password per
+login through the Collector's own client, the refusal and timeout reading,
+the Telnet and legacy-SSH rules, `init`'s sheet reading, the retry and merge
+reports) is proven by tests only.
 
-It has also been run by its owner against **one real device**, on 25 December
-2026: a Cisco 1812 router on IOS 12.4(15)T6, over SSH, from Ubuntu 26.04 with
+Version 0.5.0 has also been run by its owner against **one real device**, on
+25 December 2026: a Cisco 1812 router on IOS 12.4(15)T6, over SSH, from Ubuntu 26.04 with
 Python 3.12 and OpenSSH 10.2, with `--no-telnet --strict-host-keys`. On that
 device:
 
@@ -823,7 +869,7 @@ device:
 - `export`, `verify` (a changed archive refused) and `support-bundle`, with
   neither login password in any archive.
 
-The run found defects, which are corrected in this release
+The run found defects, which were corrected in 0.5.0 itself
 ([CHANGELOG.md](CHANGELOG.md)).
 
 **Not proven on real equipment**: collection over Telnet, which is on by

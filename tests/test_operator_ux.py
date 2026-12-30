@@ -444,11 +444,11 @@ class UnsupportedIsNotAWarning(OperatorCase):
         self.assertEqual(seen, [logging.INFO])
         self.assertEqual(collector._status_level("unsupported"), logging.WARNING)
 
-    def test_the_release_is_0_5_0(self):
+    def test_the_release_is_0_5_1(self):
         from netstate import __version__
 
-        self.assertEqual(__version__, "0.5.0")
-        self.assertIn("## 0.5.0", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.5.1")
+        self.assertIn("## 0.5.1", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------

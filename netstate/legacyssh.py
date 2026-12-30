@@ -23,10 +23,19 @@ spawned by unicon in place of `ssh` through the connection's `command:`
   CBC ciphers, `ssh-rsa` signatures) is offered after the modern ones, so a
   device that speaks anything better gets it.
 
-It is only ever used after OpenSSH refused a device's host key for its
-length; a device OpenSSH can talk to never reaches it. :func:`scan` is the
-same client reading a host key without logging in, for the first-use pin that
-`ssh-keyscan` cannot read either.
+* one login is one attempt: one password is sent, by keyboard-interactive
+  or by password, whichever the device asks for, and a refusal ends the
+  login (0.5.0 let asyncssh open a second attempt for each wrong password).
+
+It is used only after OpenSSH failed before any credential was sent, for a
+reason no OpenSSH option lifts: a host key under 1024 bits, whatever the run
+allows; and, only where the run allows legacy SSH, a group-exchange modulus
+under 2048 bits or another key-exchange refusal, an offer the installed
+OpenSSH cannot negotiate, a connection closed before the banner, or no `ssh`
+program on this machine. Never behind a jump host. A device OpenSSH can talk
+to never reaches it. :func:`scan` is the same client reading a host key
+without logging in, for the first-use pin that `ssh-keyscan` cannot read
+either.
 
 By hand: `disconet-ssh -l USER [-p PORT] --known-hosts FILE HOST`.
 """
@@ -86,7 +95,7 @@ def _quiet() -> None:
     It is printed on stderr, which is the session unicon reads: a warning
     line in the middle of a login dialog is noise to the reader and a
     pattern risk to the state machine. The fact itself is in this module's
-    documentation and in OPERATING.md.
+    documentation: the legacy key exchange it offers is finite-field DH.
     """
     warnings.filterwarnings("ignore", message=".*Diffie-Hellman over finite fields.*")
     warnings.filterwarnings("ignore", category=DeprecationWarning, module="asyncssh")

@@ -15,8 +15,15 @@ probe and nothing else (`netstate.inventory`).
 The login check counts password refusals. Every device of a new testbed logs
 in with the same account, and an account refused on device after device is
 an account being locked out by its AAA server: after
-:data:`MAX_PASSWORD_REFUSALS` refusals in a row for one credential, no
-further device is tried with it, and that is said.
+:data:`MAX_PASSWORD_REFUSALS` refusals in a row for one account (counted per
+credential and per username, as the collection counts them), no further
+device is tried with it, and that is said. A failed login is read with the
+collection's own verdict (:func:`netstate.collector.login_verdict`).
+
+It is not the collection's access order: no legacy-SSH retry, the
+Collector's own ssh client only for a short host key, no telnet fallback, and
+an unpinned host key asked about at the terminal or refused. The login is
+made with `mit=True`, so not even `enable` follows it.
 
 Moved here from DiscoNet (`disconet/wizard.py`: `check_logins`,
 `apply_login_fixes`, `connect_jump_host`), where the check ran over a sample

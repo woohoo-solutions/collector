@@ -27,6 +27,9 @@ account:
   every check was made on wherever the testbed names it (`cli` or
   `connections: defaults: via:`); where it names none, any Telnet
   connection refuses the device.
+- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` a literal `command:`, the device's or a hop's, is accepted only as a plain `ssh [options] [user@]host`: the program `ssh`, the options `-l`, `-p`, `-i`, `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, and `-o` with a key from a short list (Port, User, IdentityFile, ConnectTimeout, the host-key and algorithm keys, and the like), one destination and nothing after it. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. A connection's `ssh_options` are held to the same list. Without `--no-telnet` none of this applies.
+  0.5.1's earlier cuts tried to recognise Telnet by its spellings, and each
+  left a way past (a quoted remote command among them).
 - **Other ways to Telnet are closed**: an address whose SSH host key is
   pinned is never logged into over Telnet (a reset or closed SSH port there
   may be someone in the way), behind a jump host too. A host key whose signature does not verify
@@ -119,8 +122,10 @@ account:
   nobody to ask, `--no-telnet`, an internal error, an interrupt, an unusable
   block) is left as it is.
 - **A retry reports what is still missing.** A device added to the testbed
-  after the whole run is named in the merged result as `never-collected`,
-  counted as not collected, and collected by the next retry. A retry exits
+  after the whole run is collected by the next retry straight away and
+  named; where that retry was limited by `--devices`, the merged result
+  names it `never-collected` and counts it as not collected. One removed
+  from the testbed since is no gap any more. A retry exits
   0 only when the merged result is the whole estate: `--retry-failed
   --devices` that leaves nothing to retry names the devices that still need
   one and exits 1; a run whose only gaps are privilege gaps is partial
@@ -154,26 +159,29 @@ account:
   naming one) is logged into as pyATS chooses, as in 0.5.0: the login is
   made with `via=` only where `cli` or `connections: defaults: via:` names
   the connection.
-- **A retry collects devices added to the testbed** since the run it goes
-  back to, and names them; a never-collected device removed from the
-  testbed since is not asked for.
 - **`collect --crawl-scope`** refuses an address with its mask wider than
   a /16, as `init --subnet` does.
-- **Keyboard-interactive in two rounds** (the password, then a passcode or
-  token) works through the Collector's own client; only a second password
-  round is refused.
-- **Logins with one credential** wait for each other's verdict: at most
-  two of them await one at a time (one after a refusal), however slowly the
-  devices ask, where the server has shown it is there (its SSH banner, which
-  the TCP probe now reads on the SSH port: one read, then the connection is
-  closed; or any word). A login that has shown nothing
-  gives its place up after the hold, so silent addresses do not stall the
-  rest.
-- **A sheet's name column**: a column different on every row beats one that
-  repeats, whatever the headers say (`Site name`, `Device type`, `Switch
-  model` and `Host group` are not names); headers are read word by word
-  (`ssh_password`, `pwd1`, `api_key`), and a header in no list is not
-  trusted to be the name where another candidate is.
+- **Keyboard-interactive through the Collector's own client**: the first
+  round, in any words, gets the one credential. A second round is answered
+  only after a first that asked for a password, only where it is a different
+  question, and only where it asks for a second factor (passcode, OTP,
+  token, code, verification, PIN, authenticator, Duo). Never more than two
+  rounds in one login; a re-ask, in the same words or others, is refused.
+- **Logins with one credential**: a login that has reached a password
+  prompt holds its place until its verdict; one that has not gives it up
+  after the hold, as before, so silent addresses do not stall the rest. The
+  accepted gap: a device or jump host that takes longer than the hold (20 s,
+  the new `collect --login-hold`) to show its password prompt can let a
+  third login, or more, reach the prompt before the first refusal is
+  counted; raise `--login-hold` for such estates.
+- **A sheet's name column, or a refusal**: the column whose whole header is
+  a name header (`name`, `hostname`, `router`, `switch`, `naziv`, `gerät`
+  ...), and no credential word; failing that, the one column whose cells
+  are all hostname-like and all different, under no credential header.
+  Two of either are refused, and `init` writes nothing and asks for a
+  header named `name`. A row whose name cell is empty is named by its
+  address, and no other cell of a row is ever its name. A row left out is
+  printed with its line, its addresses and the column titles only.
 - **`-o HostKeyAlgorithms=-ssh-rsa`** and other options that take
   algorithms away, or add modern ones, are not counted as legacy and are
   not taken out under `--no-legacy-ssh`; `-o RequiredRSASize` under 2048
@@ -198,13 +206,14 @@ account:
   name a device differently (by address, where 0.5.0 took another cell).
 - **Exit codes**: the values are unchanged; `collect --retry-failed` exits
   1 in the three cases above where 0.5.0 exited 0 (or 3).
-- **Flags**: `init --yes` is new (sweep more than a /16 without asking).
-  None removed.
+- **Flags**: `init --yes` (sweep more than a /16 without asking) and
+  `collect --login-hold SEC` are new. None removed.
 - **State files**: `known_hosts`, `testbed.settings.yaml` and the estate
   database are unchanged.
 - **For programs that use the engine**: `login_dialog()` takes
   `known_hosts=`; `LoginGovernor.gate()` and `admit()` take the jump hosts'
-  own account keys; `merge_runs()` takes `testbed_names=`; every
+  own account keys; `plain_ssh_command()` and `plain_ssh_options()` say
+  what `--no-telnet` accepts; `merge_runs()` takes `testbed_names=`; every
   `device.connect()` is made with `via=` where the testbed names the
   connection. Defaults are as before.
 

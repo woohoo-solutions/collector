@@ -86,6 +86,22 @@ class ADeviceAddedAfterACleanRunIsRetried(OperatorCase):
         self.assertEqual(self.collected, ["R2"])
 
 
+class ARemovedNeverCollectedDeviceIsNoGap(OperatorCase):
+    """Round 4, item 5: R2 recovered first, then R5 removed: the retry has nothing to do and the run is complete."""
+
+    def test_in_this_order(self):
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        self.collect()
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        self.behaviour = {}
+        self.collect("--retry-failed", "--devices", "R2")       # R2 recovered; R5 never collected
+        self.assertEqual(self.manifest(self.runs()[-1])["devices_never_collected"], ["R5"])
+        self.write_testbed(self.DEVICES)                         # R5 removed
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(code, cli.EXIT_COMPLETE, said)
+        self.assertEqual(self.collected, [])
+
+
 class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):
     def test_a_device_filter_that_leaves_nothing_names_what_does_need_a_retry(self):
         self.fail_some()

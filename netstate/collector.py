@@ -69,7 +69,6 @@ from netstate.crawl import (
 from netstate.inheritance import effective_lines
 from netstate.ledger import ConfigLine, numbered_lines
 from netstate.naming import hostname_key, is_interface_name, normalise_interface
-from netstate.probe import OPEN as PROBE_OPEN
 from netstate.probe import REFUSED as PROBE_REFUSED
 from netstate.probe import TELNET, TELNET_PORT, ProbeError, probe_address, probe_outcome
 from netstate.probe import UNREACHABLE as PROBE_UNREACHABLE
@@ -4705,19 +4704,6 @@ SSH_FAILURE_LABELS = {
 }
 
 
-def far_side_spoke(dialog: str) -> bool:
-    """Has the device, or an ssh client on the way to it, said anything at all in this login?
-
-    The lines unicon writes itself and a hop's own command echoed back do not
-    count: they are this side's.
-    """
-    for line in device_words(dialog).splitlines():
-        text = line.strip()
-        if text and not text.startswith(("ssh ", "telnet ", "+++")):
-            return True
-    return False
-
-
 def credentials_reached(words: str) -> bool:
     """Did the dialog get as far as asking for, or refusing, a credential?"""
     lowered = words.lower()
@@ -5651,7 +5637,6 @@ SSH_DETOUR_OPTION = re.compile(r"(?i)(?:^|\s)-[JFW](?:\s|$)|proxyjump|proxycomma
 
 def no_listener(
     device, telnet_allowed: bool, timeout: float, known: bool = False,
-    alive: Callable[[], None] | None = None,
 ) -> tuple[str, bool] | None:
     """Is a login at this device's address refused before it starts? (what to report, refused?) or None.
 
@@ -5691,16 +5676,10 @@ def no_listener(
         ports.append(TELNET_PORT)
     states: dict[int, str] = {}
     for number in ports:
-        # On the SSH port the server's banner is read where it is asked who
-        # is there (`alive`): a server that sends one holds its place among
-        # the logins awaiting a verdict (resilience.LoginGovernor._counts).
-        read_banner = alive is not None and number == port and protocol == "ssh"
         try:
-            state, said = probe_outcome(address, number, timeout, banner=read_banner)
+            state, _said = probe_outcome(address, number, timeout, banner=False)
         except ProbeError:
             return None
-        if read_banner and state == PROBE_OPEN and said.startswith("SSH-") and alive is not None:
-            alive()
         if state not in (PROBE_REFUSED, PROBE_UNREACHABLE):
             return None
         states[number] = state
@@ -5931,6 +5910,105 @@ def is_clear_text_command(command: str) -> bool:
                 return True
             previous = word
     return False
+
+
+# --no-telnet is deny-by-default for a literal command: only a plain
+# `ssh [options] [user@]host` with options from these lists, and nothing
+# after the destination. Three rounds of matching telnet's spellings each
+# left a way past; a short list of what is allowed leaves none.
+PLAIN_SSH_FLAGS = frozenset({"-4", "-6", "-q", "-C", "-A", "-a", "-x", "-X", "-Y", "-k", "-K", "-T"})
+PLAIN_SSH_VALUE_FLAGS = frozenset({"-l", "-p", "-i"})
+PLAIN_SSH_OPTIONS = frozenset({
+    "port", "user", "identityfile", "identitiesonly", "connecttimeout", "serveraliveinterval",
+    "serveralivecountmax", "stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile",
+    "hostkeyalias", "checkhostip", "kexalgorithms", "ciphers", "macs", "hostkeyalgorithms",
+    "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes", "requiredrsasize", "preferredauthentications",
+    "passwordauthentication", "kbdinteractiveauthentication", "numberofpasswordprompts", "loglevel",
+    "batchmode", "addressfamily", "compression",
+})
+NOT_PLAIN_SSH = (
+    "under --no-telnet only a plain `ssh [options] host` command is accepted; write a jump host "
+    "as `proxy:` instead"
+)
+
+
+def _plain_ssh_words(words: list[str], destinations: int) -> bool:
+    """Do these words hold only allowlisted ssh options, and exactly ``destinations`` destination(s) last?"""
+    index = 0
+    found = 0
+    while index < len(words):
+        word = words[index]
+        if found:
+            # Nothing after the destination: no remote command.
+            return False
+        if word in PLAIN_SSH_FLAGS or re.fullmatch(r"-v{1,3}", word):
+            index += 1
+            continue
+        if word in PLAIN_SSH_VALUE_FLAGS:
+            if index + 1 >= len(words):
+                return False
+            index += 2
+            continue
+        if re.fullmatch(r"-[lpi]\S+", word):
+            index += 1
+            continue
+        if word == "-o" or word.startswith("-o"):
+            value = words[index + 1] if word == "-o" and index + 1 < len(words) else word[2:]
+            index += 2 if word == "-o" else 1
+            key = _option_pair(value)[0].lower() if value else ""
+            if key not in PLAIN_SSH_OPTIONS:
+                return False
+            continue
+        if word.startswith("-"):
+            return False
+        found += 1
+        index += 1
+    return found == destinations
+
+
+def plain_ssh_command(command: str) -> bool:
+    """Is this literal command a plain `ssh [options] [user@]host`, and nothing else?"""
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        return False
+    if not words or words[0].rsplit("/", 1)[-1] != "ssh" or (words[0] != "ssh" and not words[0].endswith("/ssh")):
+        return False
+    return _plain_ssh_words(words[1:], 1)
+
+
+def plain_ssh_options(options: str) -> bool:
+    """Do these `ssh_options` hold only options a plain ssh command may carry (and no destination)?"""
+    try:
+        words = shlex.split(options or "")
+    except ValueError:
+        return False
+    return _plain_ssh_words(words, 0)
+
+
+def not_plain_ssh(device) -> str | None:
+    """Under --no-telnet: where on the way to this device a command or ssh_options is not plain ssh, or None."""
+    holders = [(device, "its")]
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    if hasattr(devices, "get"):
+        holders += [
+            (hop, f"the jump host {name}'s") for name in proxy_names(device) if (hop := devices.get(name)) is not None
+        ]
+    for holder, whose in holders:
+        for connection in _connections(holder).values():
+            if not hasattr(connection, "get"):
+                continue
+            command = connection.get("command")
+            if command and not plain_ssh_command(str(command)):
+                return f"{whose} connection command is not a plain ssh command"
+            options = connection.get("ssh_options")
+            if options and not plain_ssh_options(str(options)):
+                return f"{whose} ssh_options hold an option a plain ssh command does not take"
+    for entry in _connection_proxies(device):
+        command = entry.get("command") if hasattr(entry, "get") else None
+        if command and not plain_ssh_command(str(command)):
+            return "a hop's command in the testbed is not a plain ssh command"
+    return None
 
 
 def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
@@ -6308,6 +6386,13 @@ def _run_device(
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
         return outcome
+    if no_telnet:
+        unplain = not_plain_ssh(device)
+        if unplain is not None:
+            outcome.error = f"not logged into: {unplain}: {NOT_PLAIN_SSH}. Nothing was sent to it"
+            outcome.failure_cause = CAUSE_TELNET_OFF
+            log.warning("%s: %s", device.name, outcome.error)
+            return outcome
     # The run's never covers a testbed that names telnet itself, not only the
     # fallback: refused here, before a probe or a login, so nothing is sent.
     clear = declared_telnet(device) if no_telnet else None
@@ -6510,10 +6595,9 @@ def _run_device(
             if watch is not None:
                 # Asked by the gate while others wait behind this login: has
                 # it got as far as a credential prompt yet?
-                def dialog_now() -> str:
-                    return connect_dialog_tail(str(transcript_path), dialog_start, limit=None)
-
-                watch(lambda: credentials_reached(dialog_now()), lambda: far_side_spoke(dialog_now()))
+                watch(lambda: credentials_reached(
+                    connect_dialog_tail(str(transcript_path), dialog_start, limit=None)
+                ))
             session["logins"] = session.get("logins", 0) + 1
             try:
                 device.connect(
@@ -7152,7 +7236,6 @@ def _run_device(
         silent = no_listener(
             device, telnet_allowed, resilience.tcp_probe,
             known=bool(port_answered is not None and port_answered()),
-            alive=getattr(login_gate, "note_life", None),
         )
         if silent is not None:
             outcome.error, refused = silent

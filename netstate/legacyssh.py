@@ -71,10 +71,21 @@ DEFAULT_ROWS = 24
 # asyncssh opened a second keyboard-interactive request before unicon had
 # even seen the second prompt, so each wrong password counted twice.
 MAX_PASSWORD_PROMPTS = 1
-# A keyboard-interactive round that asks for the password, not a passcode,
-# a token or a new password ("Enter new password" is a round of its own
-# after an accepted one).
-PASSWORD_ROUND = re.compile(r"(?i)(?<!new )(?<!confirm )password(?!\s*again)")
+# A keyboard-interactive round that asks for a password, in the languages
+# the estates are in, and one that asks for a second factor after it.
+PASSWORD_WORD = re.compile(
+    r"(?i)password|passwort|kennwort|lozinka|šifra|sifra|geslo|hasło|haslo|parola|contrase[ñn]a|senha|mot de passe"
+)
+SECOND_FACTOR_WORD = re.compile(r"(?i)passcode|\botp\b|token|code|verification|\bpin\b|authenticator|\bduo\b")
+
+
+def _normalised_round(prompts: Sequence[tuple[str, bool]]) -> str:
+    """A round's question, for comparing rounds: the last line of each prompt, lowercased, blanks folded."""
+    lines = []
+    for prompt, _echo in prompts:
+        last = [line for line in (prompt or "").splitlines() if line.strip()]
+        lines.append(" ".join((last[-1] if last else "").lower().split()))
+    return "\n".join(lines)
 
 # Offered after asyncssh's defaults, in this order: what classic IOS, early
 # NX-OS and ASA images, and old Junos speak. GSS key exchange is left out:
@@ -314,7 +325,8 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
             self.prompts = 0
             self.passed_rounds = 0
             self.said_refused = False
-            self.first_round: tuple[str, ...] = ()
+            self.first_round = ""
+            self.first_was_password = False
 
         def validate_host_public_key(self, host: str, addr: str, port_: int, key: Any) -> bool:
             self.refusal = _host_key_refusal(known_hosts, address, port, key)
@@ -346,24 +358,23 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
         ) -> list[str] | None:
             if not prompts:
                 return []
-            asked = tuple(prompt for prompt, _echo in prompts)
+            asked = _normalised_round(prompts)
             if self.prompts == 0:
-                # The first credential round, in any words ("Password:",
-                # "Enter PASSCODE:", "Lozinka:", "Token:"): the one answer
-                # this login gives. 0.5.1's second cut counted only rounds
-                # that said "password", and sent a passcode again and again.
+                # The first round, in any words ("Password:", "Enter PASSCODE:",
+                # "Lozinka:", "Token:"): the one credential this login gives.
                 self.prompts = 1
                 self.first_round = asked
-            elif asked == self.first_round or any(
-                PASSWORD_ROUND.search(prompt or "Password: ") for prompt in asked
+                self.first_was_password = bool(PASSWORD_WORD.search(asked))
+            elif not (
+                self.passed_rounds == 0 and self.first_was_password and asked != self.first_round
+                and SECOND_FACTOR_WORD.search(asked)
             ):
-                # The same question again, or a password once more, in the
-                # same conversation: a second attempt, refused.
+                # Only one further round, and only a second factor after a
+                # password: a passcode, an OTP, a token, a code. A re-ask of
+                # the password in other words ("Pogresna lozinka. Lozinka:"),
+                # or of the same factor, is a second attempt and is refused.
                 return None
             else:
-                # A further round the server asks only after the first was
-                # accepted: a second factor, or a new password. It goes to
-                # the terminal, as the device's declared prompts answer it.
                 self.passed_rounds += 1
             if instructions:
                 _write(instructions.rstrip("\n") + "\n")

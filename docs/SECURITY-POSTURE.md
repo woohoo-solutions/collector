@@ -180,18 +180,22 @@ neither the Collector's own client nor Telnet is tried after it.
 Telnet is never tried after a password was asked for, a login was
 refused, a host key was refused or its signature did not verify, for an
 address whose SSH host key is pinned, nor after a failure the Collector does
-not recognise, so a credential is not sent in clear to a device that had
+not recognise (with one exception that predates 0.5.1: in a run without
+`--no-legacy-ssh`, a login through the Collector's own client that failed
+before a password for a reason it does not name may still be followed by
+Telnet), so a credential is not sent in clear to a device that had
 already been offered it over SSH. A reviewer should read the rule as it is:
 a device whose SSH could not be used, and that has no key pinned, can still
 be logged into over Telnet when its TCP/23 is open. `--no-telnet` rules that
 out, and also refuses, before anything is sent, a device the testbed itself
 reaches over Telnet: by the connection the login is made over (the login is
 made with `via=` the connection `connections: defaults: via:` or `cli` names;
-where neither names one, any Telnet connection refuses the device), by a
-literal command with a Telnet, rlogin, rsh or raw-TCP program anywhere in
-it, a command quoted inside it included, or by a jump host on the way whose
-`connections: defaults: via:` names a Telnet connection, or that names none
-and has any Telnet one.
+where neither names one, any Telnet connection refuses the device), or by a
+jump host on the way whose `connections: defaults: via:` names a Telnet
+connection, or that names none and has any Telnet one.
+
+Under `--no-telnet` a literal `command:`, the device's or a hop's, is accepted only as a plain `ssh [options] [user@]host`: the program `ssh`, the options `-l`, `-p`, `-i`, `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, and `-o` with a key from a short list (Port, User, IdentityFile, ConnectTimeout, the host-key and algorithm keys, and the like), one destination and nothing after it. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. A connection's `ssh_options` are held to the same list. Without `--no-telnet` none of this applies. This replaces 0.5.1's earlier attempts to recognise Telnet in a command by
+its spellings, each of which left a way past.
 
 In 0.5.0 two of these promises were not kept: with `--no-legacy-ssh`, a
 device refused for a group-exchange modulus under 2048 was logged into over
@@ -344,14 +348,7 @@ with its own account, whose refusals also count against a username the
 devices share. One login is one attempt: the Collector's own SSH client
 sends one password per login, whichever method the device asks for it by
 (a passcode or token round after it is answered as the device's prompts
-say). A login whose server has shown it is there (its SSH banner, read by
-the probe, or anything the device said) holds its place until its verdict
-or its end, however slowly the server asks, so a credential that stopped
-working meets no more devices than the count allows. A login that has shown
-nothing at all gives its place up after the hold (20 seconds), so two silent
-addresses do not stop every other login for the connect timeout; what that
-leaves open is a server that sends nothing, not even its banner, and asks
-for the password after the hold. Usernames are compared without regard to case.
+say). A login that has reached a password prompt holds its place until its verdict; one that has not gives it up after the hold, so silent addresses do not stall the rest. A device or jump host that takes longer than the hold (20 s, `--login-hold`) to show its password prompt can let a third login, or more, reach the prompt before the first refusal is counted; raise `--login-hold` for such estates. Usernames are compared without regard to case.
 A refused login is never repeated within a run; only a transient connect
 failure (refused, closed before a prompt, timed out) is tried again. A login
 that only timed out is not counted as a refused password: a refusal is read

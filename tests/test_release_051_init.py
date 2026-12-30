@@ -62,7 +62,9 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
         hosts = inventory.read_hosts(path)
         self.assertEqual([host.address for host in hosts], ["192.0.2.11", "192.0.2.12"])
         self.assertNoPassword(hosts)
-        self.assertEqual([host.name for host in hosts], ["", ""])
+        # `Router` is a name header: its cells are the names, spaces and all
+        # (testbedgen.safe_name makes keys of them).
+        self.assertEqual([host.name for host in hosts], ["PE Zagreb 1", "PE Rijeka 1"])
 
     def test_an_empty_name_cell_is_named_by_its_address(self):
         path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,pe-zagreb-1,Zg7pass01\n192.0.2.12,,Ri8pass02\n")
@@ -100,10 +102,14 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
         path = self.write("c.csv", "Mgmt IP,Node (SNMP sysName),Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
 
-    def test_a_header_in_no_list_is_not_trusted_where_another_candidate_is(self):
-        # `Tajna` (a secret) is in no list; `Code` is known to hold no credential.
+    def test_two_certain_columns_under_no_name_header_are_refused(self):
+        # `Tajna` (a secret) is in no list: either column could be the name.
         path = self.write("c.csv", "Mgmt IP,Code,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
-        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+        with self.assertRaises(inventory.InventoryError) as raised:
+            inventory.read_hosts(path)
+        self.assertIn("header named `name`", str(raised.exception))
+        self.assertIn("'Code'", str(raised.exception))
+        self.assertNotIn("Zg7pass01", str(raised.exception))
 
     def test_two_unique_columns_under_headers_in_no_list_are_refused(self):
         path = self.write("c.csv", "Mgmt IP,Xyz,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
@@ -141,6 +147,78 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
     def test_a_named_header_settles_it(self):
         path = self.write("c.csv", "IP,name,x\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
+
+class RefuseWhenUnsure(SheetTestCase):
+    """The owner's rule for a sheet's name column: an exact name header, or the one certain column, or refuse.
+
+    Every sheet of rounds 1 to 3: each gets the right names or is refused,
+    and none ever names a device with a password, a site or a model.
+    """
+
+    NAMES = ["zg-core-01", "zg-core-02", "bg-edge-01", "bg-edge-02"]
+    WRONG = {"zagreb", "beograd", "c9300", "core", "Zg7pass01", "Ri8pass02", "Bg1pass03", "Bg2pass04",
+             "c9300-48p", "router"}
+
+    def sheet(self, first, second, second_values):
+        rows = "".join(f"240.10.0.{n},{name},{value}\n"
+                       for n, (name, value) in enumerate(zip(self.NAMES, second_values, strict=True), 1))
+        return self.write("s.csv", f"Mgmt IP,{first},{second}\n{rows}")
+
+    def assertRightOrRefused(self, path):
+        try:
+            hosts = inventory.read_hosts(path)
+        except inventory.InventoryError:
+            return "refused"
+        names = [host.name for host in hosts]
+        self.assertFalse({name.lower() for name in names} & {value.lower() for value in self.WRONG}, names)
+        self.assertTrue(all(name in self.NAMES or name == "" for name in names), names)
+        return names
+
+    def test_the_grid(self):
+        values = {
+            "Site": ["Zagreb", "Zagreb", "Beograd", "Beograd"],
+            "Location": ["Zagreb", "Zagreb", "Beograd", "Beograd"],
+            "Model": ["c9300-48p", "c9300-48p", "c9300-48p", "c9300-48p"],
+            "Type": ["router", "router", "core", "core"],
+            "Site name": ["Zagreb", "Zagreb", "Beograd", "Beograd"],
+            "Device type": ["router", "router", "core", "core"],
+            "Switch model": ["c9300-48p"] * 4,
+            "Host group": ["core", "core", "core", "core"],
+        }
+        for first in ("Label", "Element", "CI", "System", "FQDN", "Equipment"):
+            for second, cells in values.items():
+                with self.subTest(first=first, second=second):
+                    self.assertEqual(self.assertRightOrRefused(self.sheet(first, second, cells)), self.NAMES)
+
+    def test_passwords_beside_a_name_column_in_every_spelling(self):
+        passwords = ["Zg7pass01", "Ri8pass02", "Bg1pass03", "Bg2pass04"]
+        for first in ("Router", "Hostname", "Label", "Name"):
+            for second in ("Password", "PW", "Passwort", "Kennwort", "Lozinka", "Šifra", "Sifra", "TACACS",
+                           "AuthKey", "Korisnik", "ssh_password", "enable_secret", "snmp_community",
+                           "Device_Password", "pwd1", "api_key", "Geslo", "Hasło", "Lozinka_SSH", "PW_SSH",
+                           "Access code", "Kod pristupa", "Tajna"):
+                with self.subTest(first=first, second=second):
+                    self.assertRightOrRefused(self.sheet(first, second, passwords))
+
+    def test_an_exact_name_header_is_never_beside_another(self):
+        path = self.write("s.csv", "Mgmt IP,Hostname,Name\n240.10.0.1,a-1,b-1\n240.10.0.2,a-2,b-2\n")
+        with self.assertRaises(inventory.InventoryError):
+            inventory.read_hosts(path)
+
+    def test_ordinary_sheets_still_work(self):
+        path = self.write("s.csv", "Hostname,Mgmt IP,Site\npe-1,240.10.0.1,zg\npe-2,240.10.0.2,zg\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+        path = self.write("s.csv", "pe-1,240.10.0.1\npe-2,240.10.0.2\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+        path = self.write("s.csv", "Mgmt IP,Name\n240.10.0.1,PE Zagreb 1\n240.10.0.2,PE Rijeka 1\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["PE Zagreb 1", "PE Rijeka 1"])
+        path = self.write("s.csv", "Mgmt IP,Site\n240.10.0.1,zg\n240.10.0.2,zg\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", ""])
+
+    def test_an_empty_name_cell_takes_no_other_cell(self):
+        path = self.write("s.csv", "Mgmt IP,Hostname,Site\n240.10.0.1,pe-1,zg\n240.10.0.2,,zg-dc\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", ""])
 
 
 class ARowLeftOutIsNotPrintedWhole(SheetTestCase):

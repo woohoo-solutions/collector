@@ -10,8 +10,9 @@ Two sessions `disconet-collector init` opens, and the only two:
   out. A login that is going to fail fails here, in under a minute, and the
   prompt of one that works says what the device runs.
 
-No command is sent to a device by either. The jump host is sent the sweep's
-probe and nothing else (`netstate.inventory`).
+No command is sent to a device by either, but, where pyATS lands at a
+privileged prompt, one `enable` with no password. The jump host is sent the
+sweep's probe and nothing else (`netstate.inventory`).
 
 The login check counts password refusals. Every device of a new testbed logs
 in with the same account, and an account refused on device after device is

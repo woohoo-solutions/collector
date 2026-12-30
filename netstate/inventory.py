@@ -250,7 +250,8 @@ _NOT_THE_DEVICE = re.compile(
 # "Site name" column is not one.
 _NAME_HEADERS = frozenset({
     "hostname", "host name", "host", "name", "device", "device name", "node",
-    "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet",
+    "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet", "gerätename", "geraetename",
+    "router", "switch",
 })
 
 
@@ -273,44 +274,8 @@ _CREDENTIAL_WORD = re.compile(
     r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|authentication|"
     r"geslo|hasło|haslo|parola|lösenord|losenord|wachtwoord|contraseña|contrasena|senha|mot"
 )
-# A word that says the column holds the devices' names.
-_NAME_WORD = re.compile(
-    r"\w*name|hostname|host|device|router|switch|node|naziv|ime|ure[đd]aj|ger(?:ä|ae)t|label|equipment|oprema"
-)
-# A word that says the column is about the device, not its name: `Site name`,
-# `Device type`, `Switch model` and `Host group` are not names.
-_QUALIFIER_WORD = re.compile(
-    r"site|location|lokacija|mjesto|mesto|type|tip|model|group|grupa|vendor|role|class|region|city|grad|"
-    r"status|serial|description|opis|platform|os|version|domain|zone"
-)
-# Headers known to hold something other than a credential: a candidate under
-# one of these may be the name; under a header in no list, where another
-# candidate exists, it is not trusted to be (`Geslo`, `PW_SSH`, an unlisted word).
-_KNOWN_OTHER_WORD = re.compile(
-    r"site|location|lokacija|mjesto|mesto|type|tip|model|group|grupa|vendor|role|region|city|grad|"
-    r"status|serial|description|opis|comment|notes?|napomena|asset|tag|rack|room|floor|building|id|"
-    r"code|kod"
-)
-
-
 def _names_a_credential(title: str) -> bool:
     return any(_CREDENTIAL_WORD.fullmatch(word) for word in _header_words(title))
-
-
-def _names_a_name(title: str) -> bool:
-    """Does the header say its column is the devices' name, and not a property of them?"""
-    if not title:
-        return False
-    if title.lower() in _NAME_HEADERS:
-        return True
-    words = _header_words(title)
-    return any(_NAME_WORD.fullmatch(word) for word in words) and not any(
-        _QUALIFIER_WORD.fullmatch(word) for word in words
-    )
-
-
-def _known_other(title: str) -> bool:
-    return any(_KNOWN_OTHER_WORD.fullmatch(word) for word in _header_words(title))
 
 
 class AmbiguousNameColumn(InventoryError):
@@ -402,6 +367,8 @@ class _Columns:
     # A column the header calls the name is the name on every row, even a
     # row that leaves it empty and has a site or a status beside it.
     name_by_header: bool = False
+    # A hand-kept list whose rows put their one name in any of these columns.
+    ragged: tuple[int, ...] = ()
     address_title: str = ""
     # The header's cells, so each row can tell the gateway's column from the device's.
     titles: tuple[str, ...] = ()
@@ -440,8 +407,9 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     addresses: dict[int, set[str]] = {}
     unheaded: dict[int, set[str]] = {}
     names: dict[int, set[str]] = {}
-    # How many rows give each column a name-like cell at all.
+    # How many rows give each column a name-like cell at all, and any text.
     filled: dict[int, int] = {}
+    texts: dict[int, int] = {}
     for row in rows:
         cells = _cells(row)
         if not _addresses_in(cells):
@@ -456,17 +424,16 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
         for index, text in _names_in(cells).items():
             names.setdefault(index, set()).add(text.lower())
             filled[index] = filled.get(index, 0) + 1
+        for index, text in enumerate(cells):
+            # Any text but an address, a subnet, an OS or a protocol, which
+            # are read for what they are.
+            if text and not _valid_address(text) and _valid_network(text) is None \
+                    and not _os_of(text) and not _protocol_of(text):
+                texts[index] = texts.get(index, 0) + 1
 
     def title(index: int) -> str:
         return header[index] if index < len(header) else ""
 
-    names = {index: found for index, found in names.items() if not _names_a_credential(title(index))}
-    if header and len(names) > 1:
-        # Where there is a choice, only a header known to say name, or known
-        # to hold something other than a credential, is trusted to be it.
-        trusted = {index: found for index, found in names.items()
-                   if _names_a_name(title(index)) or _known_other(title(index))}
-        names = trusted if trusted else names
     columns = _Columns(titles=tuple(header))
     if not addresses and unheaded:
         addresses = unheaded
@@ -480,43 +447,75 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     if addresses:
         columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
         columns.address_title = title(columns.address)
-    if names:
-        # A header that is the name decides, as in 0.5.0; otherwise what is
-        # different on every row, and a header that says name only breaks a
-        # tie: `Site name` that repeats never beats a column that does not.
-        columns.name = max(
-            names,
-            key=lambda index: (
-                title(index).lower() in _NAME_HEADERS, len(names[index]), _names_a_name(title(index)), -index,
-            ),
-        )
-        columns.name_by_header = title(columns.name).lower() in _NAME_HEADERS
-        if not any(_names_a_name(title(index)) for index in names):
-            # No header says name over any candidate. Where two columns are
-            # each different on every row, either could be the name, and one
-            # of them may be a password under a header in a word this does
-            # not know: not guessed.
-            rows_read = sum(1 for row in rows if _addresses_in(_cells(row)))
-            # A column that never repeats a value and fills most rows: a
-            # name, or a password. One cell left empty does not make it
-            # either less.
-            distinct = [
-                index for index, found in names.items()
-                if len(found) == filled.get(index, 0) and 2 * len(found) > rows_read > 1
-            ]
-            if len(distinct) > 1:
-                raise AmbiguousNameColumn(
-                    f"{source or 'the inventory'}: columns "
-                    + " and ".join(str(index + 1) for index in sorted(distinct))
-                    + " could each be the devices' names, and no header says which. Give the "
-                    "name column the header `name` (or `hostname`), and nothing is guessed"
+    _choose_name_column(columns, rows, header, names, filled, texts, source)
+    return columns
+
+
+def _refuse_names(source: str, header: Sequence[str], why: str) -> AmbiguousNameColumn:
+    titles = ", ".join(repr(title) for title in header if title) or "no header row"
+    return AmbiguousNameColumn(
+        f"{source or 'the inventory'}: {why}, so no name is guessed and nothing is written "
+        f"(columns: {titles}). Add a header named `name` above the device-name column"
+    )
+
+
+def _choose_name_column(
+    columns: _Columns, rows: Sequence[Sequence[str]], header: Sequence[str],
+    names: dict[int, set[str]], filled: dict[int, int], texts: dict[int, int], source: str,
+) -> None:
+    """The column the devices' names are read from, or none; refused where it is not certain.
+
+    (a) A column whose whole header is a name header (`name`, `hostname`,
+    `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
+    refused.
+    (b) Failing that, the one column whose filled cells are all hostname-like
+    and all different, under no credential header. Two or more are refused,
+    unless no row holds a name in more than one of them (a hand-kept list
+    whose rows put their one name anywhere). None: no names; every device is
+    named by its address.
+
+    0.5.0 chose by counting, then fell back to another cell of the row, and
+    a password column became the devices' names; each heuristic added since
+    opened another way. When unsure, this refuses.
+    """
+    def title(index: int) -> str:
+        return header[index] if index < len(header) else ""
+
+    exact = [
+        index for index, text in enumerate(header)
+        if text.strip().casefold() in _NAME_HEADERS and not _names_a_credential(text)
+    ]
+    if len(exact) > 1:
+        raise _refuse_names(source, header, "more than one column is headed as the devices' name")
+    if exact:
+        columns.name = exact[0]
+        columns.name_by_header = True
+    else:
+        qualified = [
+            index for index, found in names.items()
+            if not _names_a_credential(title(index))
+            and filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+        ]
+        if len(qualified) > 1:
+            several = any(
+                sum(1 for index in qualified if index in _names_in(_cells(row))) > 1
+                for row in rows if _addresses_in(_cells(row))
+            )
+            if several:
+                raise _refuse_names(
+                    source, header,
+                    "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
+                    + " could each be the devices' names",
                 )
+            columns.ragged = tuple(qualified)
+        elif qualified:
+            columns.name = qualified[0]
+    if columns.name is not None:
         log.info(
             "%s: the devices' names are read from column %d%s",
             source or "the inventory", columns.name + 1,
             f" ({title(columns.name)})" if title(columns.name) else "",
         )
-    return columns
 
 
 def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = None) -> Host | None:
@@ -542,19 +541,19 @@ def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = N
         address = next(iter(addresses.values()))
     else:
         return None
-    names = {
-        index: text for index, text in _names_in(cells).items()
-        if not _names_a_credential(columns.titles[index] if index < len(columns.titles) else "")
-    }
-    if columns.name in names:
-        name = names[columns.name]
-    elif not columns.name_by_header and len(names) == 1:
-        # A hand-kept list whose rows put their one name anywhere.
-        name = next(iter(names.values()))
+    if columns.name_by_header and columns.name is not None:
+        # The column headed as the name: its cell, whatever it holds but an
+        # address; testbedgen.safe_name makes a key of it.
+        text = cells[columns.name] if columns.name < len(cells) else ""
+        name = text if text and not _valid_address(text) else ""
+    elif columns.name is not None:
+        name = _names_in(cells).get(columns.name, "")
+    elif columns.ragged:
+        candidates = [text for index, text in _names_in(cells).items() if index in columns.ragged]
+        name = candidates[0] if len(candidates) == 1 else ""
     else:
-        # A row whose name cell is empty is named by its address. 0.5.0 took
-        # the leftmost name-like cell of the row instead, which could be the
-        # username or the password.
+        # No name column: every device is named by its address. A row's other
+        # cells are never taken for its name (0.5.0 took the password).
         name = ""
     os_name = next((found for text in cells if text and (found := _os_of(text))), "")
     listed = next((found for text in cells if text and (found := _protocol_of(text))), "")
@@ -624,15 +623,13 @@ def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Column
     # password, a community or a key, and `init` has no secret registered to
     # take out of its log (0.5.0 printed the row whole).
     row = _cells(cells)
-    shown = [
-        text if (_valid_address(text) or _valid_network(text) is not None or index == columns.name)
-        else "..."
-        for index, text in enumerate(row) if text or index == columns.address
-    ]
+    shown = [text for text in row if text and (_valid_address(text) or _valid_network(text) is not None)]
+    titles = [title for title in columns.titles if title]
     log.warning(
         "%s, line %d: %s (a mask, a network or broadcast address, or a gateway is not one), "
-        "so the row is left out: %s",
-        source, line, where, " | ".join(shown),
+        "so the row is left out. Its addresses: %s%s",
+        source, line, where, ", ".join(shown) or "none",
+        f"; the columns: {', '.join(titles)}" if titles else "",
     )
 
 

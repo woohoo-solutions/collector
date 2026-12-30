@@ -342,8 +342,10 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         self.assertEqual([(h.address, h.name) for h in hosts], [("192.0.2.11", "R1")])
         skipped = [line for line in logged.output if "left out" in line and "line 3" in line]
         self.assertEqual(len(skipped), 1, logged.output)
+        # 0.5.1: the line, its addresses and the column titles, no other cell.
+        self.assertIn("255.255.255.0", skipped[0])
+        self.assertNotIn("R2", skipped[0].replace("Hostname", ""))
         self.assertIn(str(path), skipped[0])
-        self.assertIn("R2", skipped[0])
 
     def test_an_empty_device_cell_does_not_fall_back_to_the_network_address(self):
         path = self.write("ipam.csv", (

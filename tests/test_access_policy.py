@@ -283,7 +283,9 @@ class TheTestbedCanSwitchAWayInOffForOneDevice(LadderTestCase):
                 self.assertFalse(outcome.connected)
                 self.assertEqual(device.commands, [])
                 self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
-                self.assertIn("--no-telnet rules telnet out", outcome.error)
+                # A literal command is refused as not plain ssh (0.5.1), a
+                # telnet block as telnet; both name the flag.
+                self.assertIn("--no-telnet", outcome.error)
                 self.patched["port_answers"].assert_not_called()
 
     def test_a_declared_telnet_device_is_still_reached_where_the_run_did_not_say_never(self):

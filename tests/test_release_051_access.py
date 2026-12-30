@@ -217,6 +217,60 @@ class AShortKeyUnderNoLegacySshIsNeverSentToTelnet(LadderTestCase):
                 self.patched["port_answers"].assert_not_called()
 
 
+class NoTelnetAcceptsOnlyAPlainSshCommand(LadderTestCase):
+    """--no-telnet is deny-by-default: a literal command is accepted only as `ssh [options] host`."""
+
+    PLAIN = (
+        "ssh -l nc r1", "ssh -l admin rsh", "ssh -p 23 host", "ssh -o Port=22 host", "ssh admin@2001:db8::23",
+        "/usr/bin/ssh -i key -o 'ConnectTimeout 5' -vv 192.0.2.12", "ssh -oUser=netops 192.0.2.12",
+    )
+    NOT_PLAIN = EverySpellingOfTelnetIsTelnet.CLEAR + (
+        "ssh -W 127.0.0.6:23 bastion", "ssh -J bastion 192.0.2.12", "ssh -o ProxyJump=bastion 192.0.2.12",
+        "ssh -o ProxyCommand='nc %h %p' 192.0.2.12", "ssh -o RemoteCommand='telnet x' 192.0.2.12",
+        "ssh -o LocalCommand=id 192.0.2.12", "ssh -o PermitLocalCommand=yes 192.0.2.12", "ssh -F cfg 192.0.2.12",
+        "ssh -t bastion uptime", "sshpass -p x ssh 192.0.2.12", "ssh 'unbalanced", "ssh",
+    )
+
+    def test_the_plain_forms_are_accepted(self):
+        for command in self.PLAIN:
+            with self.subTest(command=command):
+                self.assertTrue(collector.plain_ssh_command(command))
+
+    def test_everything_else_is_refused_with_nothing_sent(self):
+        for command in self.NOT_PLAIN:
+            with self.subTest(command=command):
+                self.assertFalse(collector.plain_ssh_command(command))
+                device = self.device("sw-1#\n", connection={"command": command})
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+                self.assertIn("only a plain `ssh [options] host` command is accepted", outcome.error)
+
+    def test_the_same_allowlist_holds_for_ssh_options(self):
+        for options in ("-o RemoteCommand='telnet x'", "-o LocalCommand=id", "-o ProxyCommand='nc %h %p'",
+                        "-J bastion", "-W 192.0.2.1:23", "-F cfg", "-o ProxyJump=bastion"):
+            with self.subTest(options=options):
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        device = self.device("sw-1#\n", connection={
+            "protocol": "ssh", "ip": ADDRESS, "ssh_options": "-o ConnectTimeout=5 -o StrictHostKeyChecking=yes",
+        })
+        self.assertTrue(self.collect(device, no_telnet=True).connected)
+
+    def test_a_hops_command_is_held_to_it_too(self):
+        device = self.device("sw-1#\n", connection={
+            "protocol": "ssh", "ip": ADDRESS, "proxy": [{"device": "jh", "command": f"ssh -t jh 'telnet {ADDRESS}'"}],
+        })
+        outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+
+    def test_without_the_flag_nothing_changes(self):
+        device = self.device("sw-1#\n", connection={"command": "ssh -o ProxyCommand='nc %h %p' 192.0.2.12"})
+        self.assertTrue(self.collect(device).connected)
+
+
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
     """A host key whose signature does not verify is refused like a changed key: no relay, no telnet.
 
@@ -333,6 +387,14 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         self.assertFalse(any("telnet" in command for command in spawned), spawned)
         self.assertEqual(self.accepted, [])
 
+    def test_a_literal_ssh_W_to_port_23_spawns_nothing(self):
+        # The review's round-4 case: `ssh -W <telnet port> bastion` forwards a
+        # raw stream; under --no-telnet it is refused, and nothing reaches the port.
+        telnet_port = self.telnet.getsockname()[1]
+        spawned = self.run_with("", command=f"ssh -W 127.0.0.1:{telnet_port} 127.0.0.1")
+        self.assertEqual(spawned, [])
+        self.assertEqual(self.accepted, [])
+
     def test_defaults_that_name_the_telnet_entry_spawn_nothing(self):
         # The review's reproduction: 0.5.0 spawned `telnet 127.0.0.1 <port>`
         # and the fake server received the username and the password.
@@ -340,9 +402,10 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         self.assertFalse(any("telnet" in command for command in spawned), spawned)
         self.assertEqual(self.accepted, [])
 
-    def run_with(self, defaults: str) -> list[str]:
+    def run_with(self, defaults: str, command: str = "") -> list[str]:
         ssh_port = self.ssh.getsockname()[1]
         telnet_port = self.telnet.getsockname()[1]
+        cli = f'{{command: "{command}"}}' if command else f"{{protocol: ssh, ip: 127.0.0.1, port: {ssh_port}}}"
         path = self.tmp / "testbed.yaml"
         path.write_text(textwrap.dedent(f"""
             testbed:
@@ -354,7 +417,7 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
                 type: router
                 connections:
                   defaults: {{class: unicon.Unicon{defaults}}}
-                  cli: {{protocol: ssh, ip: 127.0.0.1, port: {ssh_port}}}
+                  cli: {cli}
                   a: {{protocol: telnet, ip: 127.0.0.1, port: {telnet_port}}}
         """))
         spawned: list[str] = []
@@ -381,8 +444,14 @@ def _mock_device_cli() -> str | None:
 
 
 @unittest.skipUnless(HAVE_UNICON and _mock_device_cli(), "needs unicon and its mock devices")
-class TwoRouteProcessorsUnderNoTelnet(unittest.TestCase):
-    """A standard pyATS HA testbed (`a:` and `b:`, both ssh, nothing naming one) under --no-telnet."""
+class TwoRouteProcessorsAreBothSpawned(unittest.TestCase):
+    """A standard pyATS HA testbed (`a:` and `b:`, nothing naming one), with unicon's own route processors.
+
+    unicon's mock route processors are literal commands, which --no-telnet
+    refuses as not plain ssh; the same testbed with ssh addresses under
+    --no-telnet is NoTelnetHoldsWhateverTheDefaultsNameAsVia's
+    test_two_route_processors_are_left_to_pyats_as_in_0_5_0.
+    """
 
     def test_no_via_is_passed_and_both_route_processors_are_spawned(self):
         from unittest import mock
@@ -422,7 +491,7 @@ class TwoRouteProcessorsUnderNoTelnet(unittest.TestCase):
         with mock.patch.object(pty_backend.Spawn, "__init__", recording_init):
             outcome = collector._collect_device(
                 device, POLICY, root, connect_timeout=30, command_timeout=20,
-                allow_telnet=False, no_telnet=True, tolerate_unprivileged=True,
+                allow_telnet=False, tolerate_unprivileged=True,
             )
         self.assertTrue(passed)
         self.assertTrue(all("via" not in kwargs for kwargs in passed), passed)

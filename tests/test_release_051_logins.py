@@ -481,6 +481,116 @@ class ASecondChallengeThatIsNoPasswordGoesThrough(OneWrongPasswordIsOneAttempt):
     test_a_second_credential_typed_after_it_reaches_no_server = None  # type: ignore[assignment] - not this server's case
 
 
+@unittest.skipUnless(legacyssh.available(), "needs asyncssh")
+class ScriptedKeyboardInteractive(unittest.TestCase):
+    """A local server that asks its rounds in one keyboard-interactive conversation, and what the relay answers."""
+
+    def start(self, rounds: list[str], accept: bool):
+        import asyncssh
+
+        legacyssh._quiet()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+        host_key = asyncssh.generate_private_key("ssh-ed25519")
+        answers: list[str] = []
+        self.answers = answers
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        class Server(asyncssh.SSHServer):
+            step = 0
+
+            def begin_auth(self, username):
+                return True
+
+            def kbdint_auth_supported(self):
+                return True
+
+            def get_kbdint_challenge(self, username, lang, submethods):
+                Server.step = 0
+                return "", "", "", [(rounds[0], False)]
+
+            def validate_kbdint_response(self, username, responses):
+                answers.extend(responses)
+                Server.step += 1
+                if Server.step < len(rounds):
+                    return "", "", "", [(rounds[Server.step], False)]
+                return accept
+
+        async def shell(process):
+            process.stdout.write("\r\nR1#")
+            await process.stdin.readline()
+            process.exit(0)
+
+        async def begin():
+            self.server = await asyncssh.create_server(
+                Server, "127.0.0.1", 0, server_host_keys=[host_key], process_factory=shell,
+            )
+            self.port = self.server.sockets[0].getsockname()[1]
+            ready.set()
+
+        def run():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(begin())
+            self.loop.run_forever()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(10))
+
+        def stop():
+            self.loop.call_soon_threadsafe(self.server.close)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            thread.join(5)
+            self.loop.close()
+
+        self.addCleanup(stop)
+        public = host_key.export_public_key("openssh").decode().split()
+        self.pins = self.dir / "known_hosts"
+        self.pins.write_text(f"[127.0.0.1]:{self.port} {public[0]} {public[1]}\n")
+
+    def login(self, typed: list[tuple[str, bytes]]) -> str:
+        controller, terminal = pty.openpty()
+        command = legacyssh.relay_command("127.0.0.1", self.port, "netops", self.pins)
+        process = subprocess.Popen(
+            shlex.split(command), stdin=terminal, stdout=terminal, stderr=terminal,
+            cwd=Path(__file__).resolve().parents[1], close_fds=True,
+        )
+        os.close(terminal)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), os.close(controller)))
+        said = ""
+        for prompt, answer in typed:
+            said += OneWrongPasswordIsOneAttempt.read(self, controller, prompt, timeout=4.0)
+            with contextlib.suppress(OSError):
+                os.write(controller, answer)
+        said += OneWrongPasswordIsOneAttempt.read(self, controller, "R1#", timeout=3.0)
+        return said
+
+    def test_a_reworded_re_ask_of_the_password_gets_one_answer(self):
+        self.start(["Lozinka: "] + ["Pogresna lozinka. Lozinka: "] * 4, accept=False)
+        self.login([("Lozinka:", b"wrong0\r"), ("Lozinka:", b"wrong1\r"), ("Lozinka:", b"wrong2\r")])
+        self.assertEqual(self.answers, ["wrong0"])
+
+    def test_password_then_passcode_works(self):
+        self.start(["Password: ", "Enter PASSCODE: "], accept=True)
+        said = self.login([("Password:", b"right-pw\r"), ("PASSCODE:", b"48291377\r")])
+        self.assertEqual(self.answers, ["right-pw", "48291377"])
+        self.assertIn("R1#", said)
+
+    def test_password_then_an_otp_password_works(self):
+        self.start(["Password: ", "OTP password: "], accept=True)
+        said = self.login([("Password:", b"right-pw\r"), ("OTP password:", b"482913\r")])
+        self.assertEqual(self.answers, ["right-pw", "482913"])
+        self.assertIn("R1#", said)
+
+    def test_a_re_ask_of_the_same_second_factor_gets_one_answer(self):
+        # pam_duo style: the factor is asked again in the same conversation.
+        self.start(["Password: ", "Duo passcode: ", "Duo passcode: ", "Duo passcode: "], accept=False)
+        self.login([("Password:", b"right-pw\r"), ("passcode:", b"111111\r"), ("passcode:", b"222222\r")])
+        self.assertEqual(self.answers, ["right-pw", "111111"])
+
+
 class TheLoginCheckCountsAsTheCollectionDoes(unittest.TestCase):
     """`init --check`: the same verdict, the same keys, and nothing after the login."""
 
@@ -595,20 +705,22 @@ class AJumpHostIsSentNoMorePasswordsThanTheLimit(unittest.TestCase):
         self.assertEqual(len(typed), 2, typed)
 
 
-class APromptAfterTheHoldDoesNotLetAThirdLoginIn(unittest.TestCase):
-    """The review's timing: the prompt at 0.6 s, the hold 0.5 s, the refusal 0.8 s later."""
+class APromptAfterTheHoldIsTheDocumentedGap(unittest.TestCase):
+    """The owner chose speed: a prompt that comes after the hold may let a third login reach its prompt.
 
-    def test_no_more_than_the_limit_are_sent_the_password(self):
-        governor = resilience.LoginGovernor(Resilience.collector(login_hold=0.5, login_interval=0.0))
+    The review's timing: the prompt at 0.6 s, the refusal 0.8 s after it. With
+    a hold of 0.5 s that is the documented gap; raising the hold past the
+    prompt's delay closes it, which is the advice the documents give.
+    """
+
+    def passwords_sent(self, hold: float) -> list[str]:
+        governor = resilience.LoginGovernor(Resilience.collector(login_hold=hold, login_interval=0.0))
         typed: list[str] = []
         lock = threading.Lock()
 
         def login(name):
             try:
-                gate = governor.gate("set-1", (), name, account="user:admin")
-                # The probe read the server's SSH banner: it is there, and slow to ask.
-                gate.note_life()
-                with gate:
+                with governor.gate("set-1", (), name, account="user:admin") as gate:
                     asked = time.monotonic() + 0.6
                     gate.watch(lambda: time.monotonic() >= asked)
                     time.sleep(0.6)
@@ -624,7 +736,14 @@ class APromptAfterTheHoldDoesNotLetAThirdLoginIn(unittest.TestCase):
             worker.start()
         for worker in workers:
             worker.join(15)
-        self.assertEqual(len(typed), 2, typed)
+        return typed
+
+    def test_a_prompt_later_than_the_hold_can_let_a_third_login_in(self):
+        # A third, or more: the gap the documents name.
+        self.assertGreater(len(self.passwords_sent(0.5)), 2)
+
+    def test_a_hold_longer_than_the_prompt_takes_keeps_it_to_two(self):
+        self.assertEqual(len(self.passwords_sent(1.0)), 2)
 
 
 class TwoSilentLoginsDoNotStallTheCredential(unittest.TestCase):
@@ -638,7 +757,7 @@ class TwoSilentLoginsDoNotStallTheCredential(unittest.TestCase):
 
         def silent(name):
             with governor.gate("set-1", (), name) as gate:
-                gate.watch(lambda: False, lambda: False)
+                gate.watch(lambda: False)
                 time.sleep(6.0)  # the connect timeout, nothing said
 
         def ordinary(name):

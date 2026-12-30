@@ -126,13 +126,14 @@ Things to know:
   both readings are named: `240.20.30.1/8` is an address with its mask, not
   a request to sweep sixteen million addresses.
 - From a `.csv` or `.xlsx` sheet, a device's name is taken from the column
-  headed `name` or `hostname` (or `host`, `device`, `node`, `sysname`), and
-  otherwise from the column whose values differ on every row. A column whose
-  header names a credential (password, secret, key, community, SNMP, user,
-  login, PSK, enable, token, OTP) is never read as a name. A row whose name
-  cell is empty is named after its address. A sheet with no header row in
-  which two columns could each be the name is refused until one is headed
-  `name`.
+  whose whole header is a name header (`name`, `hostname`, `host`, `device`,
+  `router`, `switch`, `node`, `sysname`, `naziv`, `ime`, `uređaj`, `gerät`),
+  and otherwise from the one column whose cells are all hostname-like and
+  all different. Where two columns qualify, `init` refuses and writes
+  nothing: add a header named `name` above the device-name column. A column
+  whose header names a credential (in English, German or Serbian) is never
+  read as a name. A row whose name cell is empty is named after its address;
+  no other cell of a row is ever its name.
 - An address the file lists as telnet is asked on TCP/22 first like every
   other, and is written as ssh where SSH answers; the difference is
   printed.
@@ -235,8 +236,9 @@ that failed or were never sent, or were not reached before an interrupt. The
 result is merged with the earlier run into one new snapshot that holds every
 device. An answer the retry did not get is kept from the earlier run. A
 device added to the testbed after the whole run is named in the merged
-result as never collected (`never-collected`), and the next retry collects
-it. A retry exits 0 only when the merged result holds the whole estate: one
+result as never collected (`never-collected`) where the retry was limited by
+`--devices`; a retry without it collects such a device straight away, and
+names it. A retry exits 0 only when the merged result holds the whole estate: one
 whose merge failed exits 1 and prints the retry to run again, and one whose
 `--devices` left nothing to retry names the devices that still need one.
 
@@ -382,7 +384,10 @@ For each device the Collector tries, in this fixed order:
    here before; behind a jump host too), and never after a failure the
    Collector does not recognise. An address with no key pinned whose SSH
    failed in the key exchange for a reason the Collector does not name
-   (`ssh_dispatch_run_fatal` with another reason) may still go to Telnet.
+   (`ssh_dispatch_run_fatal` with another reason) may still go to Telnet,
+   and so may one, in a run without `--no-legacy-ssh`, whose login through
+   the Collector's own client failed before a password for a reason it does
+   not name; that is as in 0.5.0.
    Telnet sends the login in clear.
 
 A device the testbed declares as `protocol: telnet` is logged into over
@@ -394,7 +399,7 @@ summary's `Reached` column. Three flags narrow this for a run:
 | Flag | Effect |
 |---|---|
 | `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program, and not a short RSA host key: under `--no-legacy-ssh` only the Collector's own client may take one, and where it cannot be used or fails the device is reported. `-o RequiredRSASize` under 2048 counts as legacy. An `ssh -F <file>` configuration is the testbed's own and is not read. The options are taken out on every connection on the way, the jump hosts' included, in any form (`=+`, `=^`, a list that names a weak algorithm, `-c`, `-m`); a literal command, the device's or a hop's, that names one refuses the device with nothing sent. Because a key is pinned on first use, and Telnet is never tried for a pinned address, that leaves Telnet only for an address contacted for the first time; and a Telnet fallback no longer becomes permanent (`finalize` leaves the block on ssh). |
-| `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet is reported as `telnet-off` with nothing sent to it: the connection the login is made over says `protocol: telnet` (the one `connections: defaults: via:` names, else `cli`, else the only one; the login is made with `via=` that connection where the testbed names it, and where it names none, as for `a:` and `b:` route processors, any Telnet connection refuses the device), its literal command has a Telnet client (`telnet`, `inetutils-telnet`, `telnet.netkit`, `busybox telnet`, `krb5-telnet`), `rlogin`, `rsh` or a raw TCP client (`nc`, `ncat`, `netcat`, `socat`) anywhere in it, a command quoted inside it (`sh -c '...'`, a bastion's remote command, an ssh `RemoteCommand`) included, or a port argument of 23 (`ssh -p 23` excepted, being SSH), or a jump host on the way is reached over Telnet: by the connection its `connections: defaults: via:` names, or, where it names none, by any of its connections. |
+| `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet is reported as `telnet-off` with nothing sent to it: the connection the login is made over says `protocol: telnet` (the one `connections: defaults: via:` names, else `cli`, else the only one; where the testbed names none, as for `a:` and `b:` route processors, any Telnet connection refuses the device), or a jump host on the way is reached over Telnet (by the connection its `connections: defaults: via:` names, or, where it names none, by any of its connections). Under `--no-telnet` a literal `command:`, the device's or a hop's, is accepted only as a plain `ssh [options] [user@]host`: the program `ssh`, the options `-l`, `-p`, `-i`, `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, and `-o` with a key from a short list (Port, User, IdentityFile, ConnectTimeout, the host-key and algorithm keys, and the like), one destination and nothing after it. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. A connection's `ssh_options` are held to the same list. Without `--no-telnet` nothing of this applies. |
 | `--strict-host-keys` | Each new host key is shown at the terminal and pinned only when you type `y`; where nobody is there to ask, it is refused. |
 
 These flags are not remembered: give them again on every run, a
@@ -487,12 +492,15 @@ built so that a wrong password meets at most two devices:
 
 `init --check` counts the same way.
 
+The one gap, accepted for speed: a device or jump host that takes longer than the hold (20 s, `--login-hold`) to show its password prompt can let a third login, or more, reach the prompt before the first refusal is counted; raise `--login-hold` for such estates.
+
 ## Retries, pacing and timeouts
 
 | What | Default | Flag |
 |---|---|---|
 | Devices collected in parallel | 5 | `--workers` |
 | Least time between two login starts | 1 s | `--login-interval` |
+| How long a login with no password prompt yet holds back the next with its credential | 20 s | `--login-hold` |
 | Further attempts after a transient connect failure | 2 | `--connect-retries` |
 | Sessions open through one jump host | 3 | `--jump-host-sessions` |
 | Time to establish a session | 90 s | `--connect-timeout` |

@@ -55,6 +55,7 @@ from netstate.resilience import Resilience
 DEFAULT_BASE_DIR = "snapshots"
 # What `collect` runs with where a flag does not say otherwise.
 DEFAULT_LOGIN_INTERVAL = Resilience.collector().login_interval
+DEFAULT_LOGIN_HOLD = Resilience.collector().login_hold
 DEFAULT_CONNECT_RETRIES = Resilience.collector().connect_retries
 DEFAULT_JUMP_HOST_SESSIONS = Resilience.collector().jump_host_sessions
 STATUSES = ("parsed", "empty", "unparsed", "raw", "failed")
@@ -274,6 +275,10 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--login-interval", type=_pause, default=DEFAULT_LOGIN_INTERVAL, metavar="SEC",
                          help="least time between two login starts, across all workers "
                               f"(default: {DEFAULT_LOGIN_INTERVAL:g}; 0 starts them as workers are free)")
+    collect.add_argument("--login-hold", type=_pause, default=DEFAULT_LOGIN_HOLD, metavar="SEC",
+                         help="how long a login that has not yet shown a password prompt keeps the next "
+                              "one with its credential waiting; raise it for devices slow to ask "
+                              f"(default: {DEFAULT_LOGIN_HOLD:g})")
     collect.add_argument("--connect-retries", type=int, default=DEFAULT_CONNECT_RETRIES, metavar="N",
                          help="further attempts at a device whose connect failed in a transient way "
                               "(refused, closed before a prompt, timed out), made after the others; "
@@ -1125,12 +1130,19 @@ def _collect(args: argparse.Namespace) -> int:
             _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', *_access_flags(args), _base_flag(args))}")
             return EXIT_PARTIAL
         if not wanted:
-            state = runreport.exit_state(base.manifest)
+            judged = dict(base.manifest)
+            if testbed.devices and judged.get("devices_never_collected"):
+                # A device no run collected that has left the testbed since
+                # is no gap of the estate any more.
+                judged["devices_never_collected"] = [
+                    name for name in judged["devices_never_collected"] if name in testbed.devices
+                ]
+            state = runreport.exit_state(judged)
             if state == "partial":
                 # Nothing a retry can cure, but not complete: privilege gaps,
                 # or a configuration the account may not read.
-                _out(f"Nothing to retry: every device of {base.snapshot_id} was logged in to, and what "
-                     f"is missing a retry would miss again (see {base.root / runreport.FAILURES_NAME}).")
+                _out(f"Nothing to retry in {base.snapshot_id}: what is missing there a retry would miss "
+                     f"again (see {base.root / runreport.FAILURES_NAME}).")
                 _out(f"Next: {_command_line('export', _base_flag(args))}")
                 return EXIT_PARTIAL
             _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
@@ -1256,6 +1268,7 @@ def _collect(args: argparse.Namespace) -> int:
 
     resilience = Resilience.collector(
         login_interval=max(0.0, args.login_interval),
+        login_hold=max(0.0, args.login_hold),
         connect_retries=max(0, args.connect_retries),
         jump_host_sessions=args.jump_host_sessions,
     )

@@ -8,6 +8,7 @@ failed on 0.5.0.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pty
@@ -156,12 +157,49 @@ class EveryPromptUniconAnswersEndsTheLadder(LadderTestCase):
         self.assertFalse(collector.credentials_reached("Last login: Tue Dec 29 10:00:00 2026 from 192.0.2.9\n"))
 
 
+@unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
+class EveryPromptFormUniconAnswersIsACredentialPrompt(unittest.TestCase):
+    """A table from unicon's own patterns: each form it answers counts as a credential asked for."""
+
+    FORMS = {
+        "username": ("Username:", "Username: ", "username:", "login:", "Router login: ", "User Name Username:"),
+        "password": ("Password:", "Password: ", "password:", "Password for admin@192.0.2.1:",
+                     "Password for admin:", "netops@192.0.2.1's password: "),
+        "passphrase_prompt": ("Enter passphrase for key '/home/netops/.ssh/id_ed25519':",),
+    }
+
+    def test_each_form(self):
+        import re
+
+        from unicon.plugins.generic.patterns import GenericPatterns
+        patterns = GenericPatterns()
+        for name, forms in self.FORMS.items():
+            for form in forms:
+                with self.subTest(form=form):
+                    self.assertTrue(re.search(getattr(patterns, name), form, re.M), f"unicon does not answer {form!r}")
+                    dialog = f"+++ connection to spawn: ssh -l netops 192.0.2.1 +++\n{form}\n"
+                    self.assertTrue(collector.credentials_reached(collector.device_words(dialog)))
+                    self.assertIsNone(collector.ssh_failure_kind(dialog))
+
+    def test_last_login_is_not_one(self):
+        import re
+
+        from unicon.plugins.generic.patterns import GenericPatterns
+        form = "Last login: Tue Dec 29 10:00:00 2026 from 192.0.2.9"
+        self.assertIsNone(re.search(GenericPatterns().username, form, re.M))
+        self.assertFalse(collector.credentials_reached(form))
+
+
 @unittest.skipUnless(legacyssh.available(), "needs asyncssh")
 class OneWrongPasswordIsOneAttempt(unittest.TestCase):
     """The Collector's own ssh client sends one password per login, by whichever method is asked."""
 
+    METHODS = ("kbdint", "password")
+
     def setUp(self):
         import asyncssh
+
+        methods = self.METHODS
 
         legacyssh._quiet()
         directory = tempfile.TemporaryDirectory()
@@ -178,14 +216,14 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
                 return True
 
             def password_auth_supported(self):
-                return True
+                return "password" in methods
 
             def validate_password(self, username, password):
                 attempts.append(f"password {password}")
                 return False
 
             def kbdint_auth_supported(self):
-                return True
+                return "kbdint" in methods
 
             def get_kbdint_challenge(self, username, lang, submethods):
                 attempts.append("kbdint request")
@@ -240,7 +278,7 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
             seen += chunk
         return seen.decode(errors="replace")
 
-    def test_one_wrong_password_reaches_the_server_once(self):
+    def login(self, *typed: bytes) -> str:
         controller, terminal = pty.openpty()
         command = legacyssh.relay_command("127.0.0.1", self.port, "netops", self.pins)
         process = subprocess.Popen(
@@ -250,15 +288,42 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
         os.close(terminal)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), os.close(controller)))
         self.assertIn("Password:", self.read(controller, "Password:"))
-        os.write(controller, b"wrongpw\r")
-        # The second prompt is left unanswered, as unicon leaves it.
-        after = self.read(controller, timeout=4.0)
-        self.assertEqual(self.attempts, ["kbdint request", "kbdint response ['wrongpw']"], after)
-        self.assertNotIn("Password:", after)
-        self.assertIn("Permission denied", after)
+        os.write(controller, typed[0])
+        after = self.read(controller, timeout=3.0)
+        # A second credential (unicon's login_creds) typed all the same: it
+        # must reach no server, because no second prompt is opened for it.
+        for more in typed[1:]:
+            with contextlib.suppress(OSError):
+                os.write(controller, more)
+            after += self.read(controller, timeout=1.5)
         process.wait(10)
         self.assertNotEqual(process.returncode, 0)
+        self.assertIn("Permission denied", after)
+        return after
 
+    def test_one_wrong_password_reaches_the_server_once(self):
+        after = self.login(b"wrongpw\r")
+        self.assertEqual(self.attempts, self.expected("wrongpw"), after)
+        self.assertNotIn("Password:", after)
+
+    def test_a_second_credential_typed_after_it_reaches_no_server(self):
+        after = self.login(b"wrongpw\r", b"secondpw\r")
+        self.assertEqual(self.attempts, self.expected("wrongpw"), after)
+
+    def expected(self, password: str) -> list[str]:
+        if "kbdint" in self.METHODS:
+            return ["kbdint request", f"kbdint response ['{password}']"]
+        return [f"password {password}"]
+
+
+@unittest.skipUnless(legacyssh.available(), "needs asyncssh")
+class OneWrongPasswordIsOneAttemptOnAKbdintOnlyServer(OneWrongPasswordIsOneAttempt):
+    METHODS = ("kbdint",)
+
+
+@unittest.skipUnless(legacyssh.available(), "needs asyncssh")
+class OneWrongPasswordIsOneAttemptOnAPasswordOnlyServer(OneWrongPasswordIsOneAttempt):
+    METHODS = ("password",)
 
 class TheLoginCheckCountsAsTheCollectionDoes(unittest.TestCase):
     """`init --check`: the same verdict, the same keys, and nothing after the login."""

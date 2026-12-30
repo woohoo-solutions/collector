@@ -471,6 +471,9 @@ def _add_testbed_commands(sub: Any) -> None:
                            "Stops after 2 password refusals in a row, so the account is not locked out")
     init.add_argument("--check-limit", type=int, default=0, metavar="N",
                       help="with --check, log in to only the first N devices (default: all)")
+    init.add_argument("--yes", action="store_true",
+                      help="sweep more than a /16 (65,534 addresses) without asking; without it, a sweep "
+                           "that large is asked about at a terminal and refused without one")
     init.add_argument("-v", "--verbose", action="store_true", help="log the sweep to the terminal")
     init.set_defaults(func=cmd_init)
 
@@ -542,6 +545,7 @@ def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
         no_telnet=args.no_telnet,
         check=args.check,
         check_limit=args.check_limit,
+        large_sweep=args.yes,
     )
     if not request.subnets and not request.addresses_file:
         if not interactive:

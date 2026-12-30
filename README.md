@@ -117,8 +117,9 @@ Probing 4 address(es) on TCP/22, then TCP/23 where 22 is silent, from this machi
 
 Things to know:
 
-- There is no limit on the size of a range. The number of addresses is
-  printed first. A large sweep looks like a scan of two ports to whatever
+- The number of addresses is printed first. More than a /16 (65,534
+  addresses) is asked about at a terminal and refused without one unless
+  `--yes` is given. A large sweep looks like a scan of two ports to whatever
   watches your network; announce it if that matters. A subnet written with
   host bits set is read as the subnet it is in up to a /16
   (`240.15.1.33/24` is `240.15.1.0/24`); wider than that it is refused, and
@@ -373,7 +374,8 @@ For each device the Collector tries, in this fixed order:
      jump host).
 
    Never after a password prompt, a refused login or a refused host key,
-   never after a host key whose signature did not verify, never for an
+   never after a host key whose signature did not verify (that is refused
+   like a changed key: no relay, no Telnet), never for an
    address with an SSH host key pinned in `known_hosts` (it has spoken SSH
    here before), and never after a failure the Collector does not recognise.
    Telnet sends the login in clear.
@@ -386,7 +388,7 @@ summary's `Reached` column. Three flags narrow this for a run:
 
 | Flag | Effect |
 |---|---|
-| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program. |
+| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program. Because a key is pinned on first use, and Telnet is never tried for a pinned address, that leaves Telnet only for an address contacted for the first time; and a Telnet fallback no longer becomes permanent (`finalize` leaves the block on ssh). |
 | `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet is reported as `telnet-off` with nothing sent to it: the connection the login is made over says `protocol: telnet` (that is the one `connections: defaults: via:` names, else `cli`, else the only one; every login is made with `via=` that connection), its literal command is a Telnet client (`telnet`, `inetutils-telnet`, `telnet.netkit`, `busybox telnet`), a raw TCP client (`nc`, `ncat`, `netcat`, `socat`) or names TCP/23, or any connection of a jump host on the way is Telnet. |
 | `--strict-host-keys` | Each new host key is shown at the terminal and pinned only when you type `y`; where nobody is there to ask, it is refused. |
 

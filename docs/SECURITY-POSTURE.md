@@ -172,7 +172,11 @@ algorithm options the testbed itself carries, and a device that legacy SSH
 or the Collector's own client would have reached is reported, not sent to
 Telnet; Telnet then remains only for the cases no algorithm settles (nothing
 on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh`
-program). Telnet is never tried after a password was asked for, a login was
+program); with first-use pinning that leaves Telnet only for an address
+contacted for the first time, and a fallback no longer becomes permanent.
+A host key whose signature does not verify is refused like a changed key:
+neither the Collector's own client nor Telnet is tried after it.
+Telnet is never tried after a password was asked for, a login was
 refused, a host key was refused or its signature did not verify, for an
 address whose SSH host key is pinned, nor after a failure the Collector does
 not recognise, so a credential is not sent in clear to a device that had
@@ -266,10 +270,12 @@ Builds the testbed file, and contacts only what it is pointed at:
 - **The sweep.** For every host address of each `--subnet`, and every
   address in the `--addresses` file, one TCP connect to port 22 and, where
   22 did not answer, one to port 23. Nothing is sent on either; one banner
-  line is read from an SSH listener. There is no limit on the size of a
-  range: the number of addresses is printed before the first is tried. A
-  sweep of a large range is a port scan of two ports to anything watching
-  the network, and is the operator's to announce.
+  line is read from an SSH listener. The number of addresses is printed
+  before the first is tried; more than a /16 (65,534 addresses) is asked
+  about at a terminal and refused without one unless `--yes` is given
+  (0.5.0 swept any size without a question). A sweep of a large range is a
+  port scan of two ports to anything watching the network, and is the
+  operator's to announce.
 - **With `--jump-host`**, the sweep is run from that host instead: one SSH
   session to it, with the account in `--jump-user` or
   `DISCONET_JUMP_USERNAME` and the password in `DISCONET_JUMP_PASSWORD`,

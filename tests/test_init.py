@@ -240,8 +240,9 @@ class NoEstateIsTooLarge(unittest.TestCase):
             said: list[str] = []
             with mock.patch.object(inventory, "LocalProber", lambda **kwargs: self.EveryHundredth()):
                 result = run_init(
+                    # More than a /16: made only when asked for (0.5.1).
                     InitRequest(subnets=["240.20.0.0/16", "240.40.0.0/20", "240.41.0.0/20", "240.42.0.0/20",
-                                         "240.43.0.0/20"], output=str(output)),
+                                         "240.43.0.0/20"], output=str(output), large_sweep=True),
                     Terminal(say=said.append),
                 )
             total = 65534 + 4 * 4094

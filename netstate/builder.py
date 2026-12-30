@@ -74,6 +74,10 @@ class InitRefused(RuntimeError):
     """Nothing was written, and this is why: one line, for the operator."""
 
 
+# The most addresses `init` sweeps without being asked: the hosts of one /16.
+LARGE_SWEEP = 65534
+
+
 @dataclass
 class InitRequest:
     """Everything `init` was told, by flag or by answer."""
@@ -97,6 +101,8 @@ class InitRequest:
     no_telnet: bool = False
     check: bool = False
     check_limit: int = 0
+    # A sweep wider than a /16 is made only when asked for (--yes) or confirmed.
+    large_sweep: bool = False
 
 
 @dataclass
@@ -306,6 +312,24 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
     origin = f"the jump host {jump.address}" if via_jump and jump else "this machine"
     say(f"Probing {total} address(es) on TCP/{SSH_PORT}, then TCP/{TELNET_PORT} where {SSH_PORT} is "
         f"silent, from {origin}: {' and '.join(parts)}.")
+    if total > LARGE_SWEEP and not request.large_sweep:
+        # More than a /16. A port scan of that size from a customer's machine
+        # sets off whatever watches the network, and a count printed first
+        # is read by nobody in a script (0.5.0 went ahead without a word).
+        what = f"{total:,} addresses is more than a /16 ({LARGE_SWEEP:,})"
+        if terminal.interactive:
+            ask = terminal.ask or input
+            try:
+                answer = ask(f"  {what}. Sweep them all? (y/N) ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer not in ("y", "yes"):
+                raise InitRefused(f"{what}; nothing was probed")
+        else:
+            raise InitRefused(
+                f"{what}, and there is no terminal to confirm it at; nothing was probed. "
+                f"Give --yes to sweep them all, or narrower subnets"
+            )
 
     check_refused = ""
     if request.check:

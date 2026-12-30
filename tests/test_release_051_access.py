@@ -69,10 +69,14 @@ class NoLegacySshCoversTheTestbedsOwnOptions(LadderTestCase):
             "protocol": "ssh", "ip": ADDRESS,
             "ssh_options": "-o KexAlgorithms=+diffie-hellman-group1-sha1 -o ConnectTimeout=5",
         })
-        self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+        outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
         offered = " ".join(str(step["ssh_options"] or "") for step in device.steps)
         self.assertNotIn("diffie-hellman-group1-sha1", offered)
         self.assertIn("ConnectTimeout=5", offered)
+        # Recorded for the report and for DiscoNet, algorithm names only.
+        self.assertEqual(outcome.as_dict()["testbed_legacy_ssh_removed"],
+                         "-o KexAlgorithms=+diffie-hellman-group1-sha1")
+        self.assertNotIn("ConnectTimeout", outcome.as_dict()["testbed_legacy_ssh_removed"])
 
     def test_without_the_flag_they_are_offered_as_before(self):
         device = self.device("sw-1#\n", connection={
@@ -127,23 +131,34 @@ class ABannerThatQuotesARefusalIsNoSecondLogin(LadderTestCase):
 
 
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
-    """A refused host-key signature may be someone between here and the device: never telnet."""
+    """A host key whose signature does not verify is refused like a changed key: no relay, no telnet.
 
-    SIGNATURE = f"ssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: incorrect signature\n"
+    It may be an old image's bug, or somebody in the way who holds the public
+    key and not the private one. Under any flags, with TCP/23 answering.
+    """
 
-    def test_telnet_is_not_tried_after_an_incorrect_signature(self):
-        device = self.device(self.SIGNATURE, "sw-1#\n", errors=[CONNECT_FAILED, None])
-        outcome = self.collect(device)
-        self.assertFalse(outcome.connected)
-        self.assertNotIn("telnet", [step["protocol"] for step in device.steps])
-        self.assertIn("host key signature did not verify", outcome.error)
+    def dialogs(self):
+        return [
+            f"ssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: incorrect signature\n",
+            f"ssh_rsa_verify: RSA_verify failed: error:00000000\nssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: incorrect signature\n",
+            f"key_verify failed for server_host_key\nssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: error in libcrypto\n",
+        ]
 
-    def test_the_collectors_own_client_still_may_take_it(self):
-        # It is held to the same pin and checks the signature itself.
-        device = self.device(self.SIGNATURE, "sw-1#\n", errors=[CONNECT_FAILED, None])
-        self.relay(device)
-        self.assertEqual(self.collect(device).ssh_client, legacyssh.CLIENT_NAME)
-
+    def test_neither_the_relay_nor_telnet_is_tried(self):
+        for dialog in self.dialogs():
+            for flags in ({}, {"allow_legacy_ssh": False, "no_legacy_ssh": True}, {"no_telnet": True}):
+                with self.subTest(dialog=dialog, flags=flags):
+                    device = self.device(dialog, "sw-1#\n", errors=[CONNECT_FAILED, None])
+                    self.relay(device)
+                    self.patched["port_answers"].return_value = True
+                    outcome = self.collect(device, **flags)
+                    self.assertFalse(outcome.connected)
+                    self.assertEqual(len(device.steps), 1, device.steps)
+                    self.assertIsNone(outcome.ssh_client)
+                    self.assertEqual(outcome.failure_cause, collector.CAUSE_HOST_KEY_CHANGED)
+                    self.assertIn("did not sign the key exchange", outcome.error)
+                    self.patched["port_answers"].assert_not_called()
+                    self.patched["port_answers"].reset_mock()
 
 class APinnedAddressIsNeverDowngradedToTelnet(LadderTestCase):
     """An address with an SSH key pinned has spoken SSH: a closed or reset port is no way to telnet."""
@@ -167,6 +182,109 @@ class APinnedAddressIsNeverDowngradedToTelnet(LadderTestCase):
         device = self.device(self.CLOSED, "sw-1#\n", errors=[CONNECT_FAILED, None])
         outcome = self.collect(device, known_hosts=self.pins("192.0.2.99"))
         self.assertEqual(outcome.protocol, "telnet")
+
+
+@unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
+class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
+    """End to end with unicon: a telnet entry beside the ssh connection gets no process and no byte."""
+
+    def setUp(self):
+        import socket
+        import threading
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.accepted: list[bytes] = []
+        self.sockets = []
+        for _ in range(2):
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(5)
+            listener.settimeout(0.2)
+            self.sockets.append(listener)
+        self.ssh, self.telnet = self.sockets
+        self.stop = threading.Event()
+
+        def watch_telnet():
+            while not self.stop.is_set():
+                try:
+                    connection, _ = self.telnet.accept()
+                except OSError:
+                    continue
+                connection.settimeout(1)
+                try:
+                    self.accepted.append(connection.recv(1024) or b"<connected>")
+                except OSError:
+                    self.accepted.append(b"<connected>")
+                connection.close()
+
+        def silent_ssh():
+            held = []
+            while not self.stop.is_set():
+                try:
+                    held.append(self.ssh.accept()[0])
+                except OSError:
+                    continue
+            for connection in held:
+                connection.close()
+
+        self.threads = [threading.Thread(target=watch_telnet, daemon=True),
+                        threading.Thread(target=silent_ssh, daemon=True)]
+        for thread in self.threads:
+            thread.start()
+        self.addCleanup(self.close)
+
+    def close(self):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(2)
+        for listener in self.sockets:
+            listener.close()
+
+    def test_no_telnet_process_and_nothing_on_the_telnet_port(self):
+        spawned = self.run_with("")
+        self.assertTrue(any(command.startswith("ssh") for command in spawned), spawned)
+        self.assertFalse(any("telnet" in command for command in spawned), spawned)
+        self.assertEqual(self.accepted, [])
+
+    def test_defaults_that_name_the_telnet_entry_spawn_nothing(self):
+        # The review's reproduction: 0.5.0 spawned `telnet 127.0.0.1 <port>`
+        # and the fake server received the username and the password.
+        spawned = self.run_with(", via: a")
+        self.assertFalse(any("telnet" in command for command in spawned), spawned)
+        self.assertEqual(self.accepted, [])
+
+    def run_with(self, defaults: str) -> list[str]:
+        ssh_port = self.ssh.getsockname()[1]
+        telnet_port = self.telnet.getsockname()[1]
+        path = self.tmp / "testbed.yaml"
+        path.write_text(textwrap.dedent(f"""
+            testbed:
+              name: lab
+              credentials: {{default: {{username: netops, password: Secr3tPw}}}}
+            devices:
+              r1:
+                os: iosxe
+                type: router
+                connections:
+                  defaults: {{class: unicon.Unicon{defaults}}}
+                  cli: {{protocol: ssh, ip: 127.0.0.1, port: {ssh_port}}}
+                  a: {{protocol: telnet, ip: 127.0.0.1, port: {telnet_port}}}
+        """))
+        spawned: list[str] = []
+        from unicon.eal.backend import pty_backend
+        real_init = pty_backend.Spawn.__init__
+
+        def recording_init(spawn, command, *args, **kwargs):
+            spawned.append(str(command))
+            return real_init(spawn, command, *args, **kwargs)
+
+        from unittest import mock
+        with mock.patch.object(pty_backend.Spawn, "__init__", recording_init):
+            collector.run_collect(
+                path, base_dir=self.tmp / "snapshots", connect_timeout=3, host_keys="accept-new",
+                allow_telnet=True, no_telnet=True,
+            )
+        return spawned
 
 
 class AParserCannotWriteThroughTheSpawnsOwnSend(unittest.TestCase):
@@ -334,6 +452,53 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
         outcome = self.collect(self.device("nowhere"), no_telnet=True)
         self.assertEqual(OPENED, [])
         self.assertEqual(outcome.failure_cause, collector.CAUSE_TESTBED)
+
+    def load(self, text: str):
+        path = self.tmp / "testbed.yaml"
+        path.write_text(textwrap.dedent(text))
+        return loader.load(str(path))
+
+    def test_the_connection_used_decides_the_reverse_case(self):
+        # `cli` says telnet, the defaults send the login over ssh: under
+        # --no-telnet the login goes ahead, over ssh, and telnet is never opened.
+        devices = self.load("""
+            devices:
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: netops, password: login-secret}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection, via: s}
+                  cli: {protocol: telnet, ip: 127.0.0.1, port: 2323}
+                  s: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+        """).devices
+        outcome = self.collect(devices["r1"], allow_telnet=False, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        self.assertTrue(OPENED)
+        self.assertEqual({(via, protocol) for via, protocol in OPENED}, {("s", "ssh")})
+
+    def test_a_jump_host_with_any_telnet_connection_is_refused(self):
+        devices = self.load("""
+            devices:
+              jh1:
+                os: linux
+                type: linux
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection, via: cli}
+                  cli: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+                  console: {protocol: telnet, ip: 127.0.0.1, port: 2323}
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: netops, password: login-secret}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  cli: {protocol: ssh, ip: 192.0.2.12, proxy: jh1}
+        """).devices
+        outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
+        self.assertEqual(OPENED, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        self.assertIn("jump host jh1", outcome.error)
 
     def test_the_defaults_block_is_never_taken_for_a_connection(self):
         device = self.device("a")

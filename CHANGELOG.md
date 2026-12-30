@@ -27,8 +27,12 @@ account:
   connection every check was made on.
 - **Other ways to Telnet are closed**: an address whose SSH host key is
   pinned is never logged into over Telnet (a reset or closed SSH port there
-  may be someone in the way), and neither is one whose host key signature
-  did not verify. `--no-telnet` now also recognises `inetutils-telnet`,
+  may be someone in the way). A host key whose signature does not verify
+  is refused like a changed key (cause `host-key-changed`): neither the
+  Collector's own client nor Telnet is tried after it. With first-use
+  pinning, Telnet under `--no-legacy-ssh` is thereby left only for an
+  address contacted for the first time, and a Telnet fallback no longer
+  becomes permanent (see `finalize` below). `--no-telnet` now also recognises `inetutils-telnet`,
   `telnet.netkit`, `busybox telnet`, raw TCP clients (`nc`, `ncat`,
   `netcat`, `socat`) and any command that names TCP/23, and a jump host any
   of whose connections is Telnet. `--no-legacy-ssh` now also leaves out the
@@ -100,14 +104,18 @@ account:
   (exit 1); a retry whose merge failed exits 1 (it could exit 0 or 3) and
   prints the retry to run again, not `export`.
 - **The retry command a run prints carries `--double-enable`.**
+- **`init` asks before a sweep of more than a /16** (65,534 addresses), and
+  without a terminal refuses it unless the new `init --yes` is given. 0.5.0
+  swept a `/8` from the collecting machine without a question.
 - **`init`**: an address the file lists as telnet is asked on TCP/22 first
   and written as ssh where SSH answers; a `--subnet` written with host bits
   set wider than a /16 (`240.20.30.1/8`) is refused, both readings named; a
   sheet's row whose name cell is empty is named after its address.
 - **`init --check` logs in and sends nothing**, not even `enable`, and its
   description now says what it is: not `collect`'s access order.
-- **A `Password for user@host:` prompt**, which unicon answers, now ends
-  the access order like any other credential prompt.
+- **A `Password for user@host:` prompt** and `Enter passphrase for key
+  ...:`, which unicon answers, now end the access order like any other
+  credential prompt.
 - **A legacy-SSH retry** is made only from the ssh client's own refusal
   line, never from a banner that quotes one, and never once a credential
   was asked for.
@@ -127,7 +135,10 @@ account:
   `double_enable`, `connection_policy`, `mode`, `connect_timeout`); and each
   `merged_from` entry now records that run's own values of those four. The
   top-level keys keep their names, types and the earlier run's values, as
-  in 0.5.0.
+  in 0.5.0. A device entry may carry `testbed_legacy_ssh_removed` (the
+  legacy algorithm options `--no-legacy-ssh` took out of its testbed
+  options for the run, algorithm names only). No key changes type or
+  disappears.
 - **Failure code**, new: `never-collected`, in `failures.txt` and the
   summary.
 - **Testbed written by `finalize`**: no `protocol: telnet`/`port: 23`
@@ -135,7 +146,8 @@ account:
   name a device differently (by address, where 0.5.0 took another cell).
 - **Exit codes**: the values are unchanged; `collect --retry-failed` exits
   1 in the three cases above where 0.5.0 exited 0 (or 3).
-- **Flags**: none added or removed.
+- **Flags**: `init --yes` is new (sweep more than a /16 without asking).
+  None removed.
 - **State files**: `known_hosts`, `testbed.settings.yaml` and the estate
   database are unchanged.
 - **For programs that use the engine**: `login_dialog()` takes

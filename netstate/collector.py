@@ -2283,6 +2283,9 @@ class DeviceResult:
     # Whether those name legacy algorithms, as `finalize` writes them after a
     # first run that needed them.
     testbed_legacy_ssh: bool = False
+    # The testbed's own legacy algorithm options left out for this run,
+    # under --no-legacy-ssh. Algorithm names only, as the run's own are.
+    testbed_legacy_ssh_removed: str | None = None
     host_key_trust: str | None = None
     jump_hosts: tuple[str, ...] = ()
     privilege: str | None = None
@@ -2376,6 +2379,10 @@ class DeviceResult:
             entry["host_key_bits"] = self.host_key_bits
         if self.connected and self.access_protocol:
             entry["access"] = self.access()
+        if self.testbed_legacy_ssh_removed:
+            # Whether the device logged in or not: what --no-legacy-ssh took
+            # out of its testbed options for this run.
+            entry["testbed_legacy_ssh_removed"] = self.testbed_legacy_ssh_removed
         if self.vrfs_not_read:
             entry["vrfs_not_read"] = dict(self.vrfs_not_read)
         if self.attempts > 1:
@@ -4656,7 +4663,7 @@ SPAWN_MISSING = re.compile(r"'(?P<program>ssh|telnet)' command not available")
 # answered with the password, and 0.5.0, which missed it, then tried the
 # relay and telnet after a password had gone out.
 CREDENTIAL_PROMPT = re.compile(
-    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase|username|(?<!last )login)"
+    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase(?:[ \t]+for[ \t]+key[ \t]+\S+)?|username|(?<!last )login)"
     r"[ \t]*:[ \t]*\S*[ \t]*$"
 )
 # unicon's own line once a login has been accepted and it starts on the
@@ -4714,7 +4721,7 @@ def host_key_refused(transcript: str) -> bool:
     answers at that address without asking who it is.
     """
     lowered = transcript.lower()
-    return "host key verification failed" in lowered or any(
+    return "host key verification failed" in lowered or bad_host_key_signature(transcript) or any(
         marker in lowered for marker in HOST_KEY_CHANGED_MARKERS
     )
 
@@ -5230,7 +5237,7 @@ def connect_failure_cause(
     """
     evidence = f"{exc}\n{dialog}"
     message = evidence.lower()
-    if any(marker in message for marker in HOST_KEY_CHANGED_MARKERS):
+    if any(marker in message for marker in HOST_KEY_CHANGED_MARKERS) or bad_host_key_signature(evidence):
         return CAUSE_HOST_KEY_CHANGED
     if _stopped_at_host_key(evidence):
         if via_jump_host:
@@ -5276,6 +5283,13 @@ def connect_failure_hint(
     # Before the unknown-key case: a changed key says "Host key verification
     # failed" too, and the two want opposite advice.
     pins = str(known_hosts) if known_hosts else "the estate's known_hosts"
+    if bad_host_key_signature(evidence):
+        return (
+            "the device's host key did not sign the key exchange. That may be an old image's "
+            "bug or somebody between here and the device who has its public key and not its "
+            "private one; it is refused like a changed key, and no other way in is tried "
+            "(not the Collector's own ssh client, not telnet). Check the device"
+        )
     if any(marker in message for marker in HOST_KEY_CHANGED_MARKERS):
         where = "on the jump host, in its known_hosts" if via_jump_host else f"in {pins}"
         return (
@@ -5550,7 +5564,7 @@ TELNET_CLOSED_LINE = re.compile(_CLIENT_LINE + r"connection closed by foreign ho
 # The device's own prompt for a password (a bare `Username:` is not one),
 # and the lines that say a session was closed under it.
 PASSWORD_PROMPT = re.compile(
-    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase)[ \t]*:[ \t]*\S*[ \t]*$"
+    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase(?:[ \t]+for[ \t]+key[ \t]+\S+)?)[ \t]*:[ \t]*\S*[ \t]*$"
 )
 CLOSED_AFTER_PASSWORD = re.compile(
     r"(?im)^[ \t]*(?:connection (?:to \S+ )?closed\b|connection reset by\b|received disconnect\b|"
@@ -6125,6 +6139,7 @@ def _run_device(
             # the device is then reached with modern SSH or reported.
             kept = " ".join(RUN_ADDED_SSH_OPTION.sub(" ", declared_options).split())
             removed = " ".join(RUN_ADDED_SSH_OPTION.findall(declared_options))
+            outcome.testbed_legacy_ssh_removed = removed
             if kept:
                 declared_connection["ssh_options"] = kept
             else:

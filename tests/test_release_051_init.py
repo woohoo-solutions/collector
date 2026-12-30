@@ -66,8 +66,12 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
 
     def test_an_empty_name_cell_is_named_by_its_address(self):
         path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,pe-zagreb-1,Zg7pass01\n192.0.2.12,,Ri8pass02\n")
-        hosts = inventory.read_hosts(path)
+        with self.assertLogs("netstate.inventory", logging.INFO) as logged:
+            hosts = inventory.read_hosts(path)
         self.assertEqual([host.name for host in hosts], ["pe-zagreb-1", ""])
+        # The log names the column the names were taken from.
+        self.assertTrue(any("read from column 2 (Router)" in line for line in logged.output), logged.output)
+        self.assertFalse(any("Zg7pass01" in line or "Ri8pass02" in line for line in logged.output))
 
     def test_the_same_from_a_workbook(self):
         path = self.xlsx("c.xlsx", [
@@ -117,6 +121,41 @@ class AnAddressWithItsMaskIsNotASubnetToSweep(unittest.TestCase):
     def test_a_subnet_written_as_one_is_read(self):
         self.assertEqual([str(n) for n in inventory.parse_subnets("192.0.2.0/24 198.51.100.7/32")],
                          ["192.0.2.0/24", "198.51.100.7/32"])
+
+
+class ASweepWiderThanASlash16IsAskedFor(unittest.TestCase):
+    """`init --subnet 240.0.0.0/8` swept 16.7 million addresses with no question in 0.5.0."""
+
+    def run_init(self, subnets, **kwargs):
+        from netstate.builder import InitRequest, Terminal, run_init
+        terminal_kwargs = {key: kwargs.pop(key) for key in ("interactive", "ask") if key in kwargs}
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        return run_init(InitRequest(subnets=subnets, output=str(directory / "t.yaml"), **kwargs),
+                        Terminal(say=lambda line: None, **terminal_kwargs))
+
+    def test_without_a_terminal_it_is_refused_and_nothing_is_probed(self):
+        from netstate.builder import InitRefused
+        with mock.patch.object(inventory, "probe_outcome", side_effect=AssertionError("probed")):
+            with self.assertRaises(InitRefused) as raised:
+                self.run_init(["240.0.0.0/15"])
+        self.assertIn("--yes", str(raised.exception))
+        self.assertIn("131,070", str(raised.exception))
+
+    def test_at_a_terminal_no_is_no(self):
+        from netstate.builder import InitRefused
+        with mock.patch.object(inventory, "probe_outcome", side_effect=AssertionError("probed")):
+            with self.assertRaises(InitRefused):
+                self.run_init(["240.0.0.0/15"], interactive=True, ask=lambda prompt: "n")
+
+    def test_a_slash_16_needs_no_question(self):
+        from netstate.builder import LARGE_SWEEP
+        self.assertEqual(LARGE_SWEEP, 65534)
+
+    def test_the_flag_is_on_the_command_line(self):
+        from netstate import cli
+        args = cli.build_parser().parse_args(["init", "--subnet", "240.0.0.0/15", "--yes"])
+        self.assertTrue(cli._init_request(args, False).large_sweep)
 
 
 class EveryVariableButAUsernameIsTypedUnseen(unittest.TestCase):

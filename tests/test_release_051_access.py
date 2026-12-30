@@ -334,6 +334,64 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         return spawned
 
 
+def _mock_device_cli() -> str | None:
+    import shutil
+    beside = Path(sys.executable).parent / "mock_device_cli"
+    return str(beside) if beside.exists() else shutil.which("mock_device_cli")
+
+
+@unittest.skipUnless(HAVE_UNICON and _mock_device_cli(), "needs unicon and its mock devices")
+class TwoRouteProcessorsUnderNoTelnet(unittest.TestCase):
+    """A standard pyATS HA testbed (`a:` and `b:`, both ssh, nothing naming one) under --no-telnet."""
+
+    def test_no_via_is_passed_and_both_route_processors_are_spawned(self):
+        from unittest import mock
+
+        from genie.testbed import load
+        from unicon.eal.backend import pty_backend
+
+        from tests.test_collector_enable import POLICY
+        cli = _mock_device_cli()
+        testbed = load({"devices": {"R1": {
+            "os": "iosxe", "type": "router",
+            "credentials": {"default": {"username": "cisco", "password": "cisco"}},
+            "connections": {
+                "defaults": {"class": "unicon.Unicon"},
+                "a": {"protocol": "ssh", "command": f"{cli} --os iosxe --state general_enable --hostname R1"},
+                "b": {"protocol": "ssh", "command": f"{cli} --os iosxe --state standby_exec --hostname R1"},
+            },
+        }}})
+        device = testbed.devices["R1"]
+        self.assertEqual(collector.connect_via(device), {})
+        spawned: list[str] = []
+        passed: list[dict] = []
+        real_init = pty_backend.Spawn.__init__
+        real_connect = device.connect
+
+        def recording_init(spawn, command, *args, **kwargs):
+            spawned.append(str(command))
+            return real_init(spawn, command, *args, **kwargs)
+
+        def recording_connect(*args, **kwargs):
+            passed.append(dict(kwargs))
+            return real_connect(*args, **kwargs)
+
+        root = Path(tempfile.mkdtemp())
+        device.connect = recording_connect
+        self.addCleanup(lambda: device.__dict__.pop("connect", None))
+        with mock.patch.object(pty_backend.Spawn, "__init__", recording_init):
+            outcome = collector._collect_device(
+                device, POLICY, root, connect_timeout=30, command_timeout=20,
+                allow_telnet=False, no_telnet=True, tolerate_unprivileged=True,
+            )
+        self.assertTrue(passed)
+        self.assertTrue(all("via" not in kwargs for kwargs in passed), passed)
+        self.assertTrue(any("general_enable" in command for command in spawned), spawned)
+        self.assertTrue(any("standby_exec" in command for command in spawned), spawned)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        self.assertIn("DualRP", type(device.default).__name__)
+
+
 class AParserCannotWriteThroughTheSpawnsOwnSend(unittest.TestCase):
     """The parse guard: unicon's pty spawn writes through `_send`, which 0.5.0 left open."""
 

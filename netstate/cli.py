@@ -896,6 +896,9 @@ def _access_flags(args: argparse.Namespace) -> list[str]:
         ("--no-legacy-ssh", args.no_legacy_ssh),
         ("--no-telnet", args.no_telnet),
         ("--strict-host-keys", args.strict_host_keys),
+        # How the devices were logged in to, so the retry logs in the same
+        # way (0.5.0 left it out, and a retry after --double-enable sent one).
+        ("--double-enable", getattr(args, "double_enable", False)),
     ) if given]
 
 
@@ -1065,10 +1068,24 @@ def _collect(args: argparse.Namespace) -> int:
     same_device: dict[str, str] = {}
     devices = args.devices
     if base is not None:
-        wanted = runreport.retry_names(base.manifest)
-        if args.devices:
-            wanted = [name for name in wanted if name in args.devices]
+        needed = runreport.retry_names(base.manifest)
+        wanted = [name for name in needed if name in args.devices] if args.devices else list(needed)
+        if not wanted and needed:
+            # Only the --devices filter left nothing: the run itself still has
+            # devices to retry, and is not complete (0.5.0 said it was, exit 0).
+            _out(f"Nothing to retry among {', '.join(args.devices)}: none of them failed in "
+                 f"{base.snapshot_id}. These do: {', '.join(needed)}.")
+            _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', *_access_flags(args), _base_flag(args))}")
+            return EXIT_PARTIAL
         if not wanted:
+            state = runreport.exit_state(base.manifest)
+            if state == "partial":
+                # Nothing a retry can cure, but not complete: privilege gaps,
+                # or a configuration the account may not read.
+                _out(f"Nothing to retry: every device of {base.snapshot_id} was logged in to, and what "
+                     f"is missing a retry would miss again (see {base.root / runreport.FAILURES_NAME}).")
+                _out(f"Next: {_command_line('export', _base_flag(args))}")
+                return EXIT_PARTIAL
             _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
             return EXIT_COMPLETE
@@ -1283,9 +1300,15 @@ def _collect(args: argparse.Namespace) -> int:
     # A retry and the run it went back to become one result.
     result_root, result = root, manifest
     merged_note = ""
+    merge_failed = False
     if base is not None:
         try:
-            merged = merge.merge_runs(base.root, root, args.base_dir, same_device=same_device)
+            held_now, _gone = merge.current_names(
+                [str(name) for name in base.manifest.get("devices") or {}], set(testbed.devices), testbed.text,
+            ) if testbed.devices else ({}, [])
+            merged = merge.merge_runs(
+                base.root, root, args.base_dir, same_device=same_device, testbed_names=held_now,
+            )
             result_root, result = merged.root, merged.manifest
             answers = sum(len(commands) for commands in merged.commands_kept.values())
             merged_note = (
@@ -1298,6 +1321,7 @@ def _collect(args: argparse.Namespace) -> int:
         except (merge.MergeError, OSError) as exc:
             merged_note = (f"  Not merged: {exc}. The retry stands alone in {root}; "
                            f"the earlier run is {base.root}")
+            merge_failed = True
     with contextlib.suppress(OSError):
         runreport.write_failures(result_root, result)
 
@@ -1376,6 +1400,15 @@ def _collect(args: argparse.Namespace) -> int:
              f"and merged with it:")
         _out(f"Next: {retry}")
         return _leave(EXIT_INTERRUPTED, progress)
+    if merge_failed:
+        # The retry alone is not the estate, and export would pick the older
+        # whole run without the devices retried here: never complete, never
+        # "nothing" (0.5.0 said either). The merge is asked for again.
+        assert base is not None
+        _out(f"The retry was not merged into {base.snapshot_id}, so neither run holds the whole estate. "
+             f"Free the space or fix the cause above, then merge them by retrying again:")
+        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', f'--snapshot {base.root}', *_access_flags(args), _base_flag(args))}")
+        return EXIT_PARTIAL
     if state == "nothing":
         _out("No device was reached; nothing was collected. Fix the cause above, then:")
         _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', *_access_flags(args), _base_flag(args))}")

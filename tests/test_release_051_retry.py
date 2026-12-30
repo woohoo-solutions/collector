@@ -1,0 +1,163 @@
+"""0.5.1: what a retry, a merge and finalize report.
+
+Each class is one defect of 0.5.0, reproduced with the command line over
+stand-in devices (tests/test_operator_ux.py); its test failed on 0.5.0.
+"""
+
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from netstate import cli, collector, merge
+from tests.test_operator_ux import AUTH_REFUSED, OperatorCase, unreached
+
+
+class ADeviceNoRunCollectedIsNotForgotten(OperatorCase):
+    """A device added to the testbed after the whole run is named, and the retry is not complete."""
+
+    def test_the_merge_names_it_and_the_retry_exits_1(self):
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(self.collected, ["R2"])
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertIn("4 of 5 device(s) collected", said)
+        self.assertIn("R5", said)
+        merged = self.runs()[-1]
+        manifest = self.manifest(merged)
+        self.assertEqual(manifest["devices_never_collected"], ["R5"])
+        self.assertEqual(
+            collector.Snapshot.load(merged).gaps()[-1], "R5: in the testbed, never collected by any run",
+        )
+        # And the next retry collects it.
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(self.collected, ["R5"])
+        self.assertEqual(code, cli.EXIT_COMPLETE, said)
+        self.assertNotIn("devices_never_collected", self.manifest(self.runs()[-1]))
+
+
+class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):
+    def test_a_device_filter_that_leaves_nothing_names_what_does_need_a_retry(self):
+        self.fail_some()
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        code, said = self.collect("--retry-failed", "--devices", "R1")
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertNotIn("every device of", said)
+        self.assertIn("R2, R3, R4", said)
+
+    def test_a_run_whose_only_gaps_are_privilege_is_partial(self):
+        def unprivileged(name, root):
+            from tests.test_operator_ux import answered
+            result = answered(name)
+            result.commands[0].privilege_gap = True
+            result.commands[0].status = "unsupported"
+            return result
+
+        self.behaviour = {"R1": unprivileged}
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        code, said = self.collect("--retry-failed")
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+
+
+class ARetryThatCouldNotBeMergedIsNotComplete(OperatorCase):
+    def test_a_failed_merge_never_exits_0_or_points_at_export(self):
+        self.fail_some()
+        self.collect()
+        self.behaviour = {}
+        with mock.patch.object(merge, "merge_runs", side_effect=OSError(28, "No space left on device")):
+            code, said = self.collect("--retry-failed")
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertIn("Not merged", said)
+        self.assertNotIn("Next: disconet-collector export", said)
+        self.assertIn("--retry-failed", said.rstrip().splitlines()[-1])
+
+    def test_a_retry_that_reached_nobody_does_not_say_nothing_was_collected(self):
+        self.fail_some()
+        self.collect()
+        self.behaviour = {name: (lambda name, root: unreached(name, AUTH_REFUSED)) for name in ("R2", "R3", "R4")}
+        with mock.patch.object(merge, "merge_runs", side_effect=OSError(28, "No space left on device")):
+            code, said = self.collect("--retry-failed")
+        self.assertEqual(code, cli.EXIT_PARTIAL, said)
+        self.assertNotIn("No device was reached", said)
+
+
+class FinalizeDisablesOnlyWhatTheDeviceItselfFailed(unittest.TestCase):
+    """Standalone finalize comments out a device for its own failure, not this machine's or the run's."""
+
+    def snapshot(self, cause):
+        from tests.test_testbedgen import FakeSnapshot
+        snapshot = FakeSnapshot(devices={
+            "dev_192_0_2_11": {"os": "iosxe", "connected": True},
+            "dev_192_0_2_16": {"os": "iosxr", "connected": False, "error": "not logged in", "failure_cause": cause},
+        }, raws={("dev_192_0_2_11", "show running-config"): "hostname core-pe-1\n"})
+        snapshot.manifest = {}
+        return snapshot
+
+    def test_a_machine_or_run_cause_leaves_the_block_live(self):
+        import tempfile
+        from pathlib import Path
+
+        from netstate.testbedgen import finalize, learn_outcomes, write
+        from tests.test_testbedgen import simple_plan
+        for cause in ("no-client", "no-credential", "host-key", "telnet-off", "internal", "interrupted", "testbed"):
+            with self.subTest(cause=cause):
+                path = Path(tempfile.mkdtemp()) / "testbed.yaml"
+                write(simple_plan(), path)
+                self.assertNotIn("dev_192_0_2_16", learn_outcomes(self.snapshot(cause)))
+                report = finalize(path, self.snapshot(cause))
+                self.assertNotIn("dev_192_0_2_16", report.disabled)
+
+    def test_a_device_that_did_not_answer_is_still_disabled(self):
+        import tempfile
+        from pathlib import Path
+
+        from netstate.testbedgen import finalize, write
+        from tests.test_testbedgen import simple_plan
+        path = Path(tempfile.mkdtemp()) / "testbed.yaml"
+        write(simple_plan(), path)
+        self.assertIn("dev_192_0_2_16", finalize(path, self.snapshot("no-answer")).disabled)
+
+
+class AMergeSaysWhichRunReadEachDeviceHow(unittest.TestCase):
+    def test_double_enable_is_read_from_the_run_that_read_the_device(self):
+        from netstate.testbedgen import _read_with
+        manifest = {
+            "double_enable": True,
+            "device_sources": {"R1": "run-1", "R2": "run-2"},
+            "merged_from": [
+                {"snapshot_id": "run-1", "double_enable": True},
+                {"snapshot_id": "run-2", "double_enable": False},
+            ],
+        }
+        self.assertTrue(_read_with(manifest, "R1", "double_enable"))
+        self.assertFalse(_read_with(manifest, "R2", "double_enable"))
+
+    def test_the_retry_command_carries_double_enable(self):
+        import argparse
+        args = argparse.Namespace(no_legacy_ssh=False, no_telnet=False, strict_host_keys=False, double_enable=True)
+        self.assertIn("--double-enable", cli._access_flags(args))
+
+
+class AMergeOfRunsUnderOtherSettingsNamesThem(OperatorCase):
+    def test_settings_differ_and_each_source_keeps_its_own(self):
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        _code, said = self.collect("--double-enable")
+        # The retry it prints logs in the same way.
+        self.assertIn("--retry-failed --double-enable", said.rstrip().splitlines()[-1])
+        self.behaviour = {}
+        # Run without it all the same: the merge says the two runs differ.
+        self.collect("--retry-failed")
+        manifest = self.manifest(self.runs()[-1])
+        self.assertEqual([source.get("double_enable") for source in manifest["merged_from"]], [True, False])
+        self.assertIn("double_enable", manifest["settings_differ"])
+        self.assertTrue(manifest["double_enable"])  # the type and the key are as in 0.5.0
+
+
+if __name__ == "__main__":
+    unittest.main()

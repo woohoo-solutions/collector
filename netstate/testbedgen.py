@@ -891,6 +891,24 @@ def _detected_os(entry: dict[str, Any], root: Path | None = None) -> str:
     return detect_os(connect_dialog_tail(path))
 
 
+# The failures that say nothing about the device: this machine (no ssh or
+# telnet program), the run's own settings (telnet ruled out, a host key it
+# would not accept with nobody to ask, no credential loaded), a defect of the
+# Collector, or a run stopped before the device's turn.
+NO_EVIDENCE_CAUSES = frozenset({
+    "no-client", "no-credential", "host-key", "telnet-off", "internal", "interrupted", "testbed",
+})
+
+
+def _read_with(manifest: dict[str, Any], name: str, key: str) -> Any:
+    """A run setting as it was for the run that read this device: in a merge, that run's own."""
+    source_id = (manifest.get("device_sources") or {}).get(name)
+    for source in manifest.get("merged_from") or []:
+        if isinstance(source, dict) and source_id and source.get("snapshot_id") == source_id and key in source:
+            return source[key]
+    return manifest.get(key)
+
+
 def learn_outcomes(snapshot: Any) -> dict[str, Outcome]:
     """Read a finished snapshot for everything the testbed got wrong.
 
@@ -899,12 +917,15 @@ def learn_outcomes(snapshot: Any) -> dict[str, Outcome]:
     which.
     """
     outcomes: dict[str, Outcome] = {}
+    manifest = getattr(snapshot, "manifest", None) or {}
     for name, entry in (snapshot.devices or {}).items():
-        if entry.get("failure_kind") == NOT_ATTEMPTED:
+        if entry.get("failure_kind") == NOT_ATTEMPTED or entry.get("failure_cause") in NO_EVIDENCE_CAUSES:
             # The run stopped logging in before this device's turn (its
-            # credential had been refused elsewhere). Nothing was asked of
-            # it, so the run is no evidence about it: its block is left as
-            # it is, like that of a device the run did not name.
+            # credential had been refused elsewhere), or what stopped it was
+            # this machine or the run's own settings. Nothing is known of the
+            # device, so its block is left as it is, like that of a device
+            # the run did not name. 0.5.0 commented out a device that only
+            # this machine's missing ssh client had failed.
             continue
         # What the testbed declared, and what the device was collected as. They
         # differ only where the collector logged in again as the OS the login
@@ -943,7 +964,7 @@ def learn_outcomes(snapshot: Any) -> dict[str, Outcome]:
         # the declaration, the declaration is what gets corrected.
         outcome.os = collected_os
         outcome.double_enable = bool(
-            (getattr(snapshot, "manifest", None) or {}).get("double_enable")
+            _read_with(manifest, name, "double_enable")
             and platform is not None and platform.has_enable
         )
         if collected_os != declared_os:

@@ -128,9 +128,11 @@ Things to know:
 - From a `.csv` or `.xlsx` sheet, a device's name is taken from the column
   whose whole header is a name header (`name`, `hostname`, `host`, `device`,
   `router`, `switch`, `node`, `sysname`, `naziv`, `ime`, `uređaj`, `gerät`),
-  and otherwise from the one column whose cells are all hostname-like and
-  all different. Where two columns qualify, `init` refuses and writes
-  nothing: add a header named `name` above the device-name column. A column
+  and, in a sheet with no header row (or a hand-kept list), from the one
+  column whose cells are all hostname-like and all different. A headed
+  column that is not headed as the name never names the devices: they are
+  named by their addresses, and `init` says to add a header named `name`.
+  Where two columns qualify, `init` refuses and writes nothing. A column
   whose header names a credential (in English, German or Serbian) is never
   read as a name. A row whose name cell is empty is named after its address;
   no other cell of a row is ever its name.

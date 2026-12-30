@@ -491,11 +491,20 @@ def _choose_name_column(
         columns.name = exact[0]
         columns.name_by_header = True
     else:
+        # (b) only for a column with no header: a sheet with no header row,
+        # or a hand-kept list. A headed column that is not headed as the name
+        # never names the devices, whatever it holds: under an unlisted word
+        # (`Geslo`, `Access code`) it may be a password.
         qualified = [
             index for index, found in names.items()
-            if not _names_a_credential(title(index))
+            if not title(index)
             and filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
         ]
+        if any(title(index) for index in names) and not qualified:
+            log.warning(
+                "%s: no column is headed as the device name; add a header named `name` to use the "
+                "names in this sheet", source or "the inventory",
+            )
         if len(qualified) > 1:
             several = any(
                 sum(1 for index in qualified if index in _names_in(_cells(row))) > 1

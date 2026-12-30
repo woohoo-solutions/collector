@@ -176,8 +176,11 @@ account:
   counted; raise `--login-hold` for such estates.
 - **A sheet's name column, or a refusal**: the column whose whole header is
   a name header (`name`, `hostname`, `router`, `switch`, `naziv`, `gerät`
-  ...), and no credential word; failing that, the one column whose cells
-  are all hostname-like and all different, under no credential header.
+  ...), and no credential word; failing that, in a sheet with no header
+  row or a hand-kept list, the one column whose cells are all hostname-like
+  and all different. A headed column that is not headed as the name never
+  names the devices; they are named by their addresses, and `init` says to
+  add a header named `name`.
   Two of either are refused, and `init` writes nothing and asks for a
   header named `name`. A row whose name cell is empty is named by its
   address, and no other cell of a row is ever its name. A row left out is

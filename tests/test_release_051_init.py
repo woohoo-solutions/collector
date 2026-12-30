@@ -99,22 +99,30 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
                 self.assertNoPassword(inventory.read_hosts(path))
 
     def test_a_name_header_that_mentions_snmp_is_still_a_name(self):
+        # Round 4: not a whole name header, so it names nothing; `Node` does.
         path = self.write("c.csv", "Mgmt IP,Node (SNMP sysName),Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["", ""])
+        path = self.write("c.csv", "Mgmt IP,Node,Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
 
-    def test_two_certain_columns_under_no_name_header_are_refused(self):
-        # `Tajna` (a secret) is in no list: either column could be the name.
+    def test_columns_under_no_name_header_name_nothing_and_it_is_said(self):
         path = self.write("c.csv", "Mgmt IP,Code,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
-        with self.assertRaises(inventory.InventoryError) as raised:
-            inventory.read_hosts(path)
-        self.assertIn("header named `name`", str(raised.exception))
-        self.assertIn("'Code'", str(raised.exception))
-        self.assertNotIn("Zg7pass01", str(raised.exception))
+        with self.assertLogs("netstate.inventory", logging.WARNING) as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual([host.name for host in hosts], ["", ""])
+        self.assertTrue(any("add a header named `name`" in line for line in logged.output), logged.output)
 
-    def test_two_unique_columns_under_headers_in_no_list_are_refused(self):
+    def test_round_4_unlisted_headers_beside_a_router_column_with_spaces(self):
+        for title in ("Geslo", "Hasło", "Lozinka_SSH", "PW_SSH", "Access code", "Kod pristupa", "Xyz"):
+            for first in ("Router", "Label", "Xyz2"):
+                with self.subTest(first=first, title=title):
+                    path = self.write("c.csv", f"Mgmt IP,{first},{title}\n192.0.2.11,PE Zagreb 1,Zg7pass01\n"
+                                               "192.0.2.12,PE Rijeka 1,Ri8pass02\n")
+                    self.assertNoPassword(inventory.read_hosts(path))
+
+    def test_two_unique_columns_under_headers_in_no_list_name_nothing(self):
         path = self.write("c.csv", "Mgmt IP,Xyz,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
-        with self.assertRaises(inventory.InventoryError):
-            inventory.read_hosts(path)
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["", ""])
 
     def test_round_3_underscore_digit_and_unlisted_credential_headers(self):
         for title in ("ssh_password", "enable_secret", "snmp_community", "Device_Password", "pwd1", "api_key",
@@ -134,8 +142,8 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
                     path = self.write("c.csv", f"Mgmt IP,{first},{other}\n"
                                                "240.10.0.1,zg-core-01,Zagreb\n240.10.0.2,zg-core-02,Zagreb\n"
                                                "240.10.0.3,bg-edge-01,Beograd\n240.10.0.4,bg-edge-02,Beograd\n")
-                    self.assertEqual([host.name for host in inventory.read_hosts(path)],
-                                     ["zg-core-01", "zg-core-02", "bg-edge-01", "bg-edge-02"])
+                    # Round 4: no whole name header, so no names, and never the site's.
+                    self.assertEqual([host.name for host in inventory.read_hosts(path)], [""] * 4)
 
     def test_a_headerless_sheet_with_two_unique_columns_is_refused(self):
         path = self.write("c.csv", "192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n192.0.2.13,pe-3,Pu9pass03\n")
@@ -189,7 +197,10 @@ class RefuseWhenUnsure(SheetTestCase):
         for first in ("Label", "Element", "CI", "System", "FQDN", "Equipment"):
             for second, cells in values.items():
                 with self.subTest(first=first, second=second):
-                    self.assertEqual(self.assertRightOrRefused(self.sheet(first, second, cells)), self.NAMES)
+                    # Neither header is a name header: every device is named
+                    # by its address (round 4: a headed column that is not
+                    # headed as the name never names devices).
+                    self.assertEqual(self.assertRightOrRefused(self.sheet(first, second, cells)), [""] * 4)
 
     def test_passwords_beside_a_name_column_in_every_spelling(self):
         passwords = ["Zg7pass01", "Ri8pass02", "Bg1pass03", "Bg2pass04"]

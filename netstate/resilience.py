@@ -24,7 +24,7 @@ import contextlib
 import random
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -64,6 +64,37 @@ def password_refused(error: str, dialog: str = "") -> bool:
     return any(marker in said for marker in PASSWORD_REFUSAL_IN_DIALOG) or any(
         marker in raised for marker in PASSWORD_REFUSAL_IN_ERROR + PASSWORD_REFUSAL_IN_DIALOG
     )
+
+
+# What unicon itself raises once a device refused the login password: the
+# exception's type, or its own message. Not a marker searched for in the
+# whole exception text: unicon's TimeoutError lists every pattern its login
+# dialog was waiting for, the refusals among them ("Login incorrect",
+# "Authentication failed"), so in 0.5.0 a login that only timed out was
+# counted as a refused password and stopped the run.
+REFUSAL_EXCEPTIONS = ("CredentialsExhaustedError",)
+REFUSAL_MESSAGES = ("bad password sent to device", "too many password retries")
+
+
+def refusal_raised(exc: BaseException | None) -> bool:
+    """Did unicon raise, anywhere in this exception's chain, its own refusal of the login password?
+
+    A refused `enable` is not one: that login was accepted.
+    """
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in REFUSAL_EXCEPTIONS:
+            return True
+        message = str(current).lower()
+        if any(marker in message for marker in REFUSAL_MESSAGES):
+            return True
+        # Only `raise ... from`, as collector._chain_text reads it: a login
+        # made again inside the handler of the one before carries that one
+        # as its context, and its refusal is not this one's.
+        current = current.__cause__
+    return False
 
 
 class RefusalCount:
@@ -310,6 +341,8 @@ class _Flight:
         self.since = since
         self.probe: Callable[[], bool] | None = None
         self.at_prompt = False
+        # The keys it is in flight under (LoginGovernor.admit).
+        self.keys: tuple[str, ...] = ()
 
 
 class LoginGate:
@@ -329,6 +362,7 @@ class LoginGate:
     def __init__(
         self, governor: LoginGovernor, credential: str, jump: tuple[str, ...], device: str,
         account: str | None = None, alone: bool = False,
+        hop_keys: dict[str, tuple[str | None, ...]] | None = None,
     ):
         self.governor = governor
         self.credential = credential
@@ -336,6 +370,10 @@ class LoginGate:
         self.device = device
         self.account = account
         self.alone = alone
+        # Each jump host's own credential and username keys: a refusal at
+        # the hop is a refusal of that account too, which the devices behind
+        # it, or reached directly, may share.
+        self.hop_keys = hop_keys or {}
         self._held: list[tuple[TimedGate, object]] = []
         self._flight: _Flight | None = None
 
@@ -344,10 +382,10 @@ class LoginGate:
         try:
             for gate in governor.gates_for(self.credential, self.jump):
                 self._held.append((gate, gate.enter(governor.check_interrupt)))
-            self._flight = governor.admit(self.credential, self.account)
+            self._flight = governor.admit(self.credential, self.account, self.jump, self._hop_accounts())
             governor.pace()
             governor.check_interrupt()
-            reason = governor.blocked(self.credential, self.jump, self.account)
+            reason = governor.blocked(self.credential, self.jump, self.account, self._hop_accounts())
             if reason:
                 raise LoginsStopped(reason)
         except BaseException:
@@ -365,19 +403,33 @@ class LoginGate:
         if refused is True:
             if hop:
                 governor.refused(jump_key(hop), self.device, where, at_once=self.alone)
+                # The jump host's own account was refused: counted under it as
+                # well, so a directory account the devices share is not sent a
+                # third wrong password directly (0.5.0 counted the hop alone).
+                for key in self.hop_keys.get(hop, ()):
+                    if key:
+                        governor.refused(key, self.device, where, at_once=self.alone, quiet=True)
                 return
             governor.refused(self.credential, self.device, where, at_once=self.alone)
             if self.account:
                 # Said once: where the credential was just stopped, the
-                # username is stopped with it and not announced again.
+                # username is stopped with it and not announced again. Not at
+                # once where another password of this username has been
+                # accepted in this run: then the refusal is this password's,
+                # and stopping the username would leave the proven one's
+                # devices untried; it counts towards the limit in a row.
                 governor.refused(
-                    self.account, self.device, where, at_once=self.alone,
+                    self.account, self.device, where,
+                    at_once=self.alone and not governor.proven(self.account),
                     quiet=governor.stopped(self.credential) is not None,
                 )
         elif refused is False:
             governor.accepted(self.credential)
             if self.account:
                 governor.accepted(self.account)
+
+    def _hop_accounts(self) -> tuple[str, ...]:
+        return tuple(key for keys in self.hop_keys.values() for key in keys if key)
 
     def port_answered(self) -> bool:
         """Has this device's port answered before in this run?"""
@@ -456,10 +508,12 @@ class LoginGovernor:
             return self._stopped.get(credential)
 
     def blocked(
-        self, credential: str, jump: tuple[str, ...] = (), account: str | None = None
+        self, credential: str, jump: tuple[str, ...] = (), account: str | None = None,
+        others: Iterable[str] = (),
     ) -> str | None:
-        """Why this device is not logged in to: its credential, its username or a jump host on its way was stopped."""
-        for key in (credential, account, *(jump_key(hop) for hop in jump)):
+        """Why this device is not logged in to: its credential, its username, a jump host on its
+        way, or that jump host's own account was stopped."""
+        for key in (credential, account, *(jump_key(hop) for hop in jump), *others):
             reason = self.stopped(key)
             if reason:
                 return reason
@@ -484,7 +538,10 @@ class LoginGovernor:
         hold = self.resilience.login_hold
         return hold <= 0 or self.resilience.clock() - flight.since < hold
 
-    def admit(self, credential: str, account: str | None = None) -> _Flight:
+    def admit(
+        self, credential: str, account: str | None = None, jump: tuple[str, ...] = (),
+        others: Iterable[str] = (),
+    ) -> _Flight:
         """Wait for this login's turn with its credential.
 
         Logins under way without a verdict, plus the refusals in a row so
@@ -497,25 +554,38 @@ class LoginGovernor:
         """
         limit = self.resilience.refusal_limit
         flight = _Flight(self.resilience.clock())
+        # Every account this login types a password for: its own credential
+        # and username, each jump host on the way (counted under jump:<hop>)
+        # and that jump host's own account. Each is held to the limit, so a
+        # jump host that is slow to refuse is not sent a third password
+        # after the gate's hold has let the next login through (0.5.0).
+        keys = list(dict.fromkeys(
+            key for key in (credential, account, *(jump_key(hop) for hop in jump), *others) if key
+        ))
         with self._news:
             while limit > 0:
                 self.check_interrupt()
-                if self.blocked(credential, (), account):
+                if self.blocked(credential, jump, account, others):
                     break
-                refusals = max(self.refusals(credential), self.refusals(account) if account else 0)
-                waiting = sum(1 for other in self._in_flight.get(credential, ()) if self._counts(other))
-                if waiting < max(1, limit - refusals):
+                if all(
+                    sum(1 for other in self._in_flight.get(key, ()) if self._counts(other))
+                    < max(1, limit - self.refusals(key))
+                    for key in keys
+                ):
                     break
                 self._news.wait(GATE_POLL)
             flight.since = self.resilience.clock()
-            self._in_flight.setdefault(credential, []).append(flight)
+            flight.keys = tuple(keys)
+            for key in keys:
+                self._in_flight.setdefault(key, []).append(flight)
         return flight
 
     def dismiss(self, credential: str, flight: _Flight) -> None:
         with self._news:
-            flights = self._in_flight.get(credential, [])
-            if flight in flights:
-                flights.remove(flight)
+            for key in flight.keys or (credential,):
+                flights = self._in_flight.get(key, [])
+                if flight in flights:
+                    flights.remove(flight)
             self._news.notify_all()
 
     def proven(self, credential: str) -> bool:
@@ -609,8 +679,9 @@ class LoginGovernor:
     def gate(
         self, credential: str, jump: tuple[str, ...], device: str,
         account: str | None = None, alone: bool = False,
+        hop_keys: dict[str, tuple[str | None, ...]] | None = None,
     ) -> LoginGate:
-        return LoginGate(self, credential, jump, device, account, alone)
+        return LoginGate(self, credential, jump, device, account, alone, hop_keys)
 
     def pace(self) -> None:
         """Wait until this login's turn: no two start within ``login_interval`` seconds."""

@@ -167,13 +167,20 @@ def check_logins(
         _unicon_log_path,
         connect_dialog_tail,
         connect_failure_hint,
+        credential_key,
         detect_os,
         is_short_host_key,
+        known_secrets,
+        login_accepted,
         login_dialog,
         login_prompts,
+        login_username,
+        login_verdict,
         relay_connection,
         summarise_error,
+        testbed_secrets,
     )
+    from netstate.resilience import account_key
 
     testbed = _load_testbed(genie_load, testbed_path)
     skipped = set(skip)
@@ -207,13 +214,19 @@ def check_logins(
 
     report = LoginReport()
     refusals = RefusalCount(MAX_PASSWORD_REFUSALS)
-    with tempfile.TemporaryDirectory(prefix="disconet-login-") as workdir:
+    # Every credential of the testbed is taken out of what the check prints,
+    # as the collection does: an error that repeats a typed passcode or a
+    # password the host echoed lost it only by pattern in 0.5.0.
+    with known_secrets(testbed_secrets(testbed)), tempfile.TemporaryDirectory(prefix="disconet-login-") as workdir:
         for name in names:
             credential = sets.get(name, "1")
-            if refusals.reached(credential):
+            device = testbed.devices[name]
+            # Counted as the collection counts them: per account, so two sets
+            # that name one account are one count, and per username.
+            keys = [key for key in (credential_key(device, credential), account_key(login_username(device))) if key]
+            if any(refusals.reached(key) for key in keys):
                 report.not_tried.setdefault(credential, []).append(name)
                 continue
-            device = testbed.devices[name]
             cli = collector._cli_connection(device) or {}
             # pyATS gives the connection as an object that is also a mapping.
             address = str(getattr(cli, "ip", "") or (cli.get("ip") if hasattr(cli, "get") else "") or "")
@@ -233,6 +246,11 @@ def check_logins(
                     init_config_commands=[],
                     log_stdout=False,
                     logfile=str(logfile),
+                    # The login and nothing after it: no `enable`, which unicon
+                    # sends on IOS, IOS-XE and ASA unless told to keep the
+                    # session where the login left it. 0.5.0 sent it, and the
+                    # enable password with it.
+                    mit=True,
                     **QUIET_CONNECT_ARGUMENTS,
                     **collector.connect_via(device),
                     **extra,
@@ -262,10 +280,27 @@ def check_logins(
                     start = _dialog_size(_unicon_log_path(device, logfile))
                     connect()
             except Exception as exc:  # noqa: BLE001 - diagnosing is the job here
-                check.error = summarise_error(exc, 400)
                 transcript = connect_dialog_tail(_unicon_log_path(device, logfile), start)
+                whole = connect_dialog_tail(_unicon_log_path(device, logfile), start, limit=None)
                 check.detected_os = detect_os(transcript)
-                check.refused = password_refused(f"{type(exc).__name__}: {exc}", transcript)
+                if login_accepted(whole):
+                    # The login was accepted; what failed after it is not the
+                    # credential, as the collection reads it.
+                    check.ok = True
+                    _disconnect(device, name)
+                    for key in keys:
+                        refusals.accepted(key)
+                    report.checks.append(check)
+                    if progress:
+                        progress(check)
+                    continue
+                check.error = summarise_error(exc, 400)
+                # The collection's own reading: unicon's own refusal, or a
+                # refusal after a prompt, or a connection closed after the
+                # password (0.5.0 missed that last one here).
+                check.refused = login_verdict(exc, whole, len(collector.proxy_names(device))) in (
+                    collector.VERDICT_REFUSED, collector.VERDICT_CLOSED,
+                )
                 hint = connect_failure_hint(
                     exc, False, transcript, timeout, known_hosts=pins,
                     via_jump_host=bool(plan.jump),
@@ -279,18 +314,24 @@ def check_logins(
                 # session just wrote, and it is the only evidence of what the
                 # device runs that costs no command.
                 check.detected_os = detect_os(connect_dialog_tail(_unicon_log_path(device, logfile)))
-                try:
-                    device.disconnect()
-                except Exception:  # noqa: BLE001 - cosmetic
-                    log.debug("disconnect from %s failed", name, exc_info=True)
+                _disconnect(device, name)
             if check.ok:
-                refusals.accepted(credential)
+                for key in keys:
+                    refusals.accepted(key)
             elif check.refused:
-                refusals.refused(credential, name)
+                for key in keys:
+                    refusals.refused(key, name)
             report.checks.append(check)
             if progress:
                 progress(check)
     return report
+
+
+def _disconnect(device: Any, name: str) -> None:
+    try:
+        device.disconnect()
+    except Exception:  # noqa: BLE001 - cosmetic
+        log.debug("disconnect from %s failed", name, exc_info=True)
 
 
 def apply_login_fixes(

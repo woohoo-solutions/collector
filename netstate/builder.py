@@ -347,11 +347,20 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
         except ImportError:
             raise
         except Exception as exc:  # noqa: BLE001 - whatever stopped the login is the reason
-            from netstate.collector import summarise_error
+            from netstate.collector import known_secrets, summarise_error
 
+            # What the jump host's own prompts were answered with can be a
+            # one-time code it echoes; the password variables are taken out
+            # wherever a message stands (collector.environment_secrets).
+            answers = [
+                str(entry.get("response") or "") for entry in jump.login_prompts
+                if hasattr(entry, "get") and len(str(entry.get("response") or "")) >= 4
+            ]
+            with known_secrets(answers):
+                said = summarise_error(exc, 300)
             raise InitRefused(
                 f"the sweep from the jump host is unavailable: could not log in to "
-                f"{jump.address} ({summarise_error(exc, 300)}). {unavailable}"
+                f"{jump.address} ({said}). {unavailable}"
             ) from None
         reason = inventory.jump_cannot_sweep(session)
         if reason:

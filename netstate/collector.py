@@ -86,6 +86,7 @@ from netstate.resilience import (
     Resilience,
     account_key,
     password_refused,
+    refusal_raised,
 )
 from netstate.testbed import ENV_USERNAME, credential_sets, disabled_devices
 
@@ -1811,11 +1812,27 @@ def known_secrets(secrets: Iterable[str]):
             _KNOWN_SECRETS.remove(entry)
 
 
+def environment_secrets() -> list[str]:
+    """The values of the Collector's own secret variables set in this process.
+
+    Taken out of every message whether a run is open or not: `init`, its
+    login check and the jump host's sweep log in outside a run, and in 0.5.0
+    what they printed lost a typed password only by pattern.
+    """
+    from netstate.credentials import is_secret
+
+    return [
+        value for name, value in os.environ.items()
+        if name.startswith("DISCONET_") and is_secret(name) and len(value) >= 4
+    ]
+
+
 def _without_known_secrets(text: str, secrets: Iterable[str] = ()) -> str:
     """The text with the credentials of the runs under way, and any given here, replaced."""
     with _KNOWN_SECRETS_LOCK:
         spellings = {spelling for entry in _KNOWN_SECRETS for spelling in entry}
     spellings.update(_secret_spellings(secrets))
+    spellings.update(_secret_spellings(environment_secrets()))
     for spelling in sorted(spellings, key=len, reverse=True):
         text = text.replace(spelling, REDACTION_MARKER)
     return text
@@ -4570,8 +4587,13 @@ SPAWN_MISSING = re.compile(r"'(?P<program>ssh|telnet)' command not available")
 # credential may have been sent, and no other way in is tried: a second
 # attempt would count toward a lockout, and over telnet it would repeat in
 # clear a login the device may just have refused.
+# As wide as what unicon answers: its own pattern is
+# `^.*[Pp]assword( for )?(\S+)?: ?$`, so `Password for admin@192.0.2.1:` is
+# answered with the password, and 0.5.0, which missed it, then tried the
+# relay and telnet after a password had gone out.
 CREDENTIAL_PROMPT = re.compile(
-    r"(?im)^[^\n]*\b(?:password|passcode|passphrase|username|login)\s*:[ \t]*\S*[ \t]*$"
+    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase|username|(?<!last )login)"
+    r"[ \t]*:[ \t]*\S*[ \t]*$"
 )
 # unicon's own line once a login has been accepted and it starts on the
 # session: nothing a device prints carries its stamp.
@@ -4787,6 +4809,39 @@ def _chain_text(exc: BaseException) -> str:
         parts.append(f"{type(current).__name__}: {current}")
         current = current.__cause__
     return "\n".join(parts)
+
+
+VERDICT_ACCEPTED = "accepted"
+VERDICT_REFUSED = "refused"
+VERDICT_CLOSED = "closed"
+
+
+def login_verdict(refusal: BaseException | None, whole: str, hops: int = 0) -> str | None:
+    """What one failed login came to, for the count of refused passwords; None for no verdict.
+
+    VERDICT_ACCEPTED where unicon got a session, whatever failed after it.
+    VERDICT_REFUSED where unicon raised its own refusal, or where a
+    credential was asked for and the device's words refuse it. VERDICT_CLOSED
+    where a password was answered and the connection was then closed. A
+    login that timed out, after a prompt or before one, is no verdict: a
+    slow device or an AAA server that cannot be reached is not a wrong
+    password. The refusal words are read from the dialog only, never from
+    the exception: unicon's TimeoutError lists the patterns it waited for.
+    Shared by the collection and `init --check`.
+    """
+    on_the_way = hop_not_typed(whole, hops)
+    said = whole if on_the_way else device_words(whole)
+    if login_accepted(whole):
+        return VERDICT_ACCEPTED
+    asked = credentials_reached(said)
+    if refusal_raised(refusal) or (asked and password_refused("", said)):
+        # The words of a refusal count only once a credential was asked
+        # for: a banner that quotes them above a login that never got that
+        # far is not one.
+        return VERDICT_REFUSED
+    if closed_after_password(said):
+        return VERDICT_CLOSED
+    return None
 
 
 def unprivileged_failure(exc: BaseException, session_setup: Sequence[str]) -> str | None:
@@ -5430,7 +5485,9 @@ TELNET_CLOSED_LINE = re.compile(_CLIENT_LINE + r"connection closed by foreign ho
 
 # The device's own prompt for a password (a bare `Username:` is not one),
 # and the lines that say a session was closed under it.
-PASSWORD_PROMPT = re.compile(r"(?im)^[^\n]*\b(?:password|passcode|passphrase)\s*:[ \t]*\S*[ \t]*$")
+PASSWORD_PROMPT = re.compile(
+    r"(?im)^[^\n]*\b(?:password(?:[ \t]+for[ \t]+\S+)?|passcode|passphrase)[ \t]*:[ \t]*\S*[ \t]*$"
+)
 CLOSED_AFTER_PASSWORD = re.compile(
     r"(?im)^[ \t]*(?:connection (?:to \S+ )?closed\b|connection reset by\b|received disconnect\b|"
     r"disconnected from\b|[^\n]*too many authentication failures)"
@@ -5458,7 +5515,7 @@ def transient_connect_failure(
     sshd's MaxStartups), or nothing within the timeout.
     """
     words = _chain_text(exc)
-    if credential_sent or host_key_refused(dialog) or password_refused(words, dialog):
+    if credential_sent or host_key_refused(dialog) or refusal_raised(exc):
         return None
     # Whether a credential was asked for is read from what the device and
     # its client said: the jump host's own password prompt is above the hop
@@ -6076,18 +6133,14 @@ def _run_device(
         on_the_way = hop_not_typed(whole, len(hops))
         # The hop that refused is the last one unicon named.
         hop = hops[min(len(HOP_MARKER.findall(whole)), len(hops)) - 1] if on_the_way else None
-        said = whole if on_the_way else device_words(whole)
-        asked = credentials_reached(said)
         where = f" on the way, at the jump host {hop}" if hop else ""
-        if login_accepted(whole):
+        read = login_verdict(refusal, whole, len(hops))
+        if read == VERDICT_ACCEPTED:
             verdict(False)
-        elif password_refused(_chain_text(refusal), "") or (asked and password_refused("", whole)):
-            # The words of a refusal count only once a credential was asked
-            # for: a banner that quotes them above a login that never got
-            # that far is not one.
+        elif read == VERDICT_REFUSED:
             session["refused_at"] = hop or ""
             verdict(True, where, hop)
-        elif closed_after_password(said):
+        elif read == VERDICT_CLOSED:
             session["refused_at"] = hop or ""
             # Some servers answer a wrong password with a closed connection
             # and no word: "Connection closed by", "Received disconnect ...
@@ -8235,9 +8288,19 @@ def run_collect(
                 credential_names.setdefault(key, f"the username of {credential_names.get(credential_of(name))}")
             return key
 
+        def hop_keys(name: str) -> dict[str, tuple[str | None, ...]]:
+            """Each jump host's own credential and username keys, for a device behind it."""
+            return {
+                hop: (credential_of(hop), account_of(hop))
+                for hop in proxy_names(testbed.devices[name]) if hop in testbed.devices
+            }
+
         def blocked(name: str) -> str | None:
             assert governor is not None
-            return governor.blocked(credential_of(name), proxy_names(testbed.devices[name]), account_of(name))
+            return governor.blocked(
+                credential_of(name), proxy_names(testbed.devices[name]), account_of(name),
+                [key for keys in hop_keys(name).values() for key in keys if key],
+            )
 
         def credential_of(name: str) -> str:
             number = credential_sets.get(name)
@@ -8282,7 +8345,7 @@ def run_collect(
                             device, policy, snapshot_root, log_stdout,
                             connect_timeout, command_timeout, verify_reachability,
                             probe_limit, chosen, logins[name],
-                            governor.gate(credential, jump, name, account_of(name), alone)
+                            governor.gate(credential, jump, name, account_of(name), alone, hop_keys(name))
                             if governor is not None else gates.get(jump),
                             double_enable, secrets, credential_sets.get(name),
                             allow_legacy_ssh=allow_legacy_ssh, allow_telnet=allow_telnet,

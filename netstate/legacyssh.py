@@ -56,7 +56,11 @@ CONNECT_TIMEOUT = 30
 # The terminal the device is asked for when the relay's own stdin is not one.
 DEFAULT_COLUMNS = 200
 DEFAULT_ROWS = 24
-MAX_PASSWORD_PROMPTS = 3
+# One login is one attempt against the account: one password, by whichever
+# method the server asks for it. 0.5.0 allowed three, and after a refusal
+# asyncssh opened a second keyboard-interactive request before unicon had
+# even seen the second prompt, so each wrong password counted twice.
+MAX_PASSWORD_PROMPTS = 1
 
 # Offered after asyncssh's defaults, in this order: what classic IOS, early
 # NX-OS and ASA images, and old Junos speak. GSS key exchange is left out:
@@ -300,13 +304,18 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
 
         def password_auth_requested(self) -> str | None:
             if self.prompts >= MAX_PASSWORD_PROMPTS:
-                return None
-            if self.prompts:
+                # Said as OpenSSH says it, so unicon reads the refusal.
                 _write(PERMISSION_RETRY + "\n")
+                return None
             self.prompts += 1
             return _read_line("Password: ", echo=False)
 
         def kbdint_auth_requested(self) -> str | None:
+            # Once a password has gone out, by either method, no further
+            # request is opened: the server's next USERAUTH is the refusal.
+            if self.prompts >= MAX_PASSWORD_PROMPTS:
+                _write(PERMISSION_RETRY + "\n")
+                return None
             return ""
 
         def kbdint_challenge_received(
@@ -316,8 +325,6 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
                 return []
             if self.prompts >= MAX_PASSWORD_PROMPTS:
                 return None
-            if self.prompts:
-                _write(PERMISSION_RETRY + "\n")
             self.prompts += 1
             if instructions:
                 _write(instructions.rstrip("\n") + "\n")

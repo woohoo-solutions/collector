@@ -184,7 +184,10 @@ class TheStartQuestion(OperatorCase):
         self.assertEqual(code, 0, said)
         self.assertIn("Press Enter to start, or type s and Enter for settings", said)
         self.assertEqual(sorted(engine.call_args.kwargs["features"]), sorted(ALL_FEATURES))
-        self.assertEqual(self.collected, ["R1", "R2", "R3", "R4"])
+        # Every device, in whatever order the workers took them up: the
+        # canary first, the rest at once (the order of those failed 1 run in 4).
+        self.assertEqual(sorted(self.collected), ["R1", "R2", "R3", "R4"])
+        self.assertEqual(self.collected[0], "R1")
 
     def test_what_will_happen_is_said_before_the_question(self):
         _, said = self.collect(typed="\n", tty=True)

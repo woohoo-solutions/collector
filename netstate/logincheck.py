@@ -23,7 +23,8 @@ collection's own verdict (:func:`netstate.collector.login_verdict`).
 It is not the collection's access order: no legacy-SSH retry, the
 Collector's own ssh client only for a short host key, no telnet fallback, and
 an unpinned host key asked about at the terminal or refused. The login is
-made with `mit=True`, so not even `enable` follows it.
+made with `mit=True`: nothing follows it but, where pyATS lands at a
+privileged prompt, one `enable` with no password.
 
 Moved here from DiscoNet (`disconet/wizard.py`: `check_logins`,
 `apply_login_fixes`, `connect_jump_host`), where the check ran over a sample

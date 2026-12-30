@@ -199,8 +199,9 @@ Before a login, a directly reached device is asked once over TCP on port 22
 and, where Telnet could be the way in, port 23: a connect, nothing sent,
 2.5 seconds at most. Nothing is asked behind a jump host.
 
-**Host keys.** Every SSH session this machine opens runs with strict host
-key checking against one `known_hosts` file beside the testbed. A key seen
+**Host keys.** Every SSH session `collect` opens runs with strict host
+key checking against one `known_hosts` file beside the testbed (`init
+--check` is described under `init`). A key seen
 for the first time is read with `ssh-keyscan` (with the Collector's own SSH
 client where that program is not installed) and pinned there by the login
 that first meets it, without a question, and the file records it as
@@ -293,8 +294,10 @@ Builds the testbed file, and contacts only what it is pointed at:
   it has no access order (no legacy-SSH retry, the Collector's own SSH
   client only for a short RSA host key, no Telnet fallback), and it asks at
   the terminal about a host key it has not seen and refuses it with nobody
-  there, rather than pinning it on first use. Nothing is sent after the
-  login, not even `enable` (0.5.0 sent `enable` on IOS, IOS-XE and ASA). A
+  there, rather than pinning it on first use; a jump host's first-use
+  question is answered no. Nothing is sent after the login but, where pyATS
+  lands at a privileged prompt, one `enable` with no password (0.5.0 sent
+  `enable`, and the enable password, on IOS, IOS-XE and ASA). A
   failed login is read as `collect` reads it, and after two refusals in a
   row of one account (one username, whichever password set) no further
   device is tried with it. What it prints is redacted with the testbed's
@@ -335,7 +338,12 @@ password meets at most two devices. The same holds for each account a login
 types a password for: the device's username, and each jump host on the way
 with its own account, whose refusals also count against a username the
 devices share. One login is one attempt: the Collector's own SSH client
-sends one password per login, whichever method the device asks for it by.
+sends one password per login, whichever method the device asks for it by
+(a passcode or token round after it is answered as the device's prompts
+say). A login that has started holds its place until its verdict or its end,
+however slowly the server asks: a place is not given up after a time, so a
+credential that stopped working meets no more devices than the count
+allows. Usernames are compared without regard to case.
 A refused login is never repeated within a run; only a transient connect
 failure (refused, closed before a prompt, timed out) is tried again. A login
 that only timed out is not counted as a refused password: a refusal is read

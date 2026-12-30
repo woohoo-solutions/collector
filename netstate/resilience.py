@@ -330,8 +330,11 @@ def jump_key(hop: str) -> str:
 
 
 def account_key(username: str | None) -> str | None:
-    """What refusals of one username are counted under, whichever password was tried."""
-    return f"user:{username}" if username else None
+    """What refusals of one username are counted under, whichever password was tried.
+
+    Casefolded: AD and TACACS+ take `Admin` and `admin` for one account.
+    """
+    return f"user:{username.casefold()}" if username else None
 
 
 class _Flight:
@@ -532,23 +535,21 @@ class LoginGovernor:
         return None
 
     def _counts(self, flight: _Flight) -> bool:
-        """Does this login still hold a place among those awaiting a verdict?
+        """Does this login still hold a place among those awaiting a verdict? Always, until it has one.
 
-        Once it has reached a credential prompt, until its verdict. Before
-        that, for the hold only: an address that says nothing for the whole
-        connect timeout must not keep every other login waiting for it.
+        0.5.0 let a login that had not reached a credential prompt within
+        the hold give its place up: a server slow to ask (UseDNS, GSSAPI)
+        then asked after the next login had started, and a credential that
+        stopped working met a third device. A place is now given up only by
+        a verdict or the end of the login; the TCP probe keeps silent
+        addresses out of the queue before they get one.
         """
-        if flight.at_prompt:
-            return True
-        if flight.probe is not None:
+        if flight.probe is not None and not flight.at_prompt:
             try:
                 flight.at_prompt = bool(flight.probe())
             except Exception:  # noqa: BLE001 - a transcript that cannot be read proves nothing
                 flight.at_prompt = False
-            if flight.at_prompt:
-                return True
-        hold = self.resilience.login_hold
-        return hold <= 0 or self.resilience.clock() - flight.since < hold
+        return True
 
     def admit(
         self, credential: str, account: str | None = None, jump: tuple[str, ...] = (),

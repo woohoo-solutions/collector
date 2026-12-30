@@ -880,21 +880,26 @@ class AJumpHostIsNeitherFloodedNorBlocked(unittest.TestCase):
         self.assertEqual(len(sent), 2, sent)
         self.assertIsNotNone(governor.stopped("account"))
 
-    def test_an_address_that_says_nothing_holds_a_place_for_the_hold_only(self):
+    def test_a_login_slow_to_ask_holds_its_place_until_it_ends(self):
+        # 0.5.1: past the hold it still holds it. A server that asks for the
+        # password after the hold (UseDNS, GSSAPI) would otherwise meet a
+        # third login with a credential that may have stopped working.
         governor = self.governor()
-        silent = [governor.gate("account", (), f"dead{n}") for n in range(2)]
+        silent = [governor.gate("account", (), f"slow{n}") for n in range(2)]
         for gate in silent:
             gate.__enter__()
-            gate.watch(lambda: False)  # no credential prompt, ever
+            gate.watch(lambda: False)  # no credential prompt yet
         entered = threading.Event()
         third = governor.gate("account", (), "R3")
         worker = threading.Thread(target=lambda: (third.__enter__(), entered.set()), daemon=True)
         worker.start()
         self.assertFalse(entered.wait(0.7), "a third login started beside two that may yet be refused")
-        self.time.now += 21  # past the hold: the pool is not stalled for the connect timeout
+        self.time.now += 21  # past the hold: still no place
+        self.assertFalse(entered.wait(0.7), "the hold gave a place up")
+        silent[0].__exit__(None, None, None)  # one login ends: its place is free
         self.assertTrue(entered.wait(5))
         worker.join(5)
-        for gate in (*silent, third):
+        for gate in (silent[1], third):
             gate.__exit__(None, None, None)
 
     def test_after_one_refusal_logins_with_that_credential_go_one_at_a_time(self):

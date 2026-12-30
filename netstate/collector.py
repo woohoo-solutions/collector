@@ -4064,6 +4064,7 @@ def login_dialog(
     accepted: Callable[[], None] | None = None,
     answers: int = 1,
     known_hosts: Path | str | None = None,
+    changed: Callable[[], None] | None = None,
 ):
     """The unicon connect dialog for one login: the host-key answer, then the declared prompts.
 
@@ -4110,6 +4111,8 @@ def login_dialog(
                 "an ssh client on the way showed a host key for an address the estate has pinned "
                 "with another key, or one it could not read; answered no"
             )
+            if changed is not None:
+                changed()
             spawn.sendline("no")
             return
         if answer == "new" and accepted is not None:
@@ -5817,22 +5820,54 @@ def opted_in(device, key: str, flag: bool = False, never: bool = False) -> bool:
 
 # `telnet` as a program in a command line: `telnet 192.0.2.1`, `/usr/bin/telnet ...`,
 # `ssh -t bastion telnet ...`. Not part of a longer word.
-# The Debian and Ubuntu spellings of the same program count too (0.5.0 missed
-# them), and so does any command that names TCP/23 itself.
-TELNET_COMMAND = re.compile(
-    r"(?:^|[\s/;|&'\"])(?:inetutils-telnet|telnet\.netkit|telnet-ssl|telnet)(?=[\s'\"]|$)"
-    r"|(?:^|[\s:,])23(?=[\s'\"]|$)"
-)
-# A raw TCP client as the program that is spawned: whatever it reaches, it
-# is no SSH client, and a login typed through it crosses the network as
-# typed. Only as the command itself, not inside an ssh ProxyCommand, where
-# it carries SSH.
-RAW_TCP_PROGRAM = re.compile(r"^\s*(?:\S*/)?(?:nc|ncat|netcat|socat)(?=\s|$)")
+# Programs that carry a login across the network as typed: the telnet family
+# under its Debian, Ubuntu and Kerberos names, rlogin and rsh, and a raw TCP
+# client. 0.5.0 knew only `telnet`; 0.5.1's first cut only a raw client that
+# was the command itself, so `env nc ...` slipped past.
+CLEAR_TEXT_PROGRAMS = frozenset({
+    "telnet", "inetutils-telnet", "telnet.netkit", "telnet-ssl", "krb5-telnet", "tkt-telnet",
+    "rlogin", "rsh", "nc", "ncat", "netcat", "nc.openbsd", "nc.traditional", "socat",
+})
+_IPV4_PORT_23 = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}:23$|^\[[0-9A-Fa-f:.]+\]:23$")
+_SOCAT_PORT_23 = re.compile(r"(?i)^(?:tcp[46]?|tcp-connect|openssl):[^:,]+:23(?:,|$)")
+# Options of ssh whose value is a command of its own that carries SSH.
+_SSH_PROXY_VALUE = re.compile(r"(?i)^(?:-o)?\s*(?:proxycommand|localcommand|remotecommand)\b")
 
 
 def is_clear_text_command(command: str) -> bool:
-    """Is this literal command a telnet login, or one that crosses the network as typed?"""
-    return bool(TELNET_COMMAND.search(command) or RAW_TCP_PROGRAM.search(command))
+    """Is this literal command a telnet login, or one that crosses the network as typed?
+
+    Any word of it that is such a program (after `env`, `sudo`, `busybox`
+    or on a bastion: `ssh -t bastion nc ...`), in any case, or a port
+    argument of 23. Not the value of an ssh ProxyCommand, which carries SSH.
+    """
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        words = (command or "").split()
+    previous = ""
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+            previous = word
+            continue
+        if word == "-o":
+            skip_next = True
+            previous = word
+            continue
+        if _SSH_PROXY_VALUE.match(word):
+            previous = word
+            continue
+        program = word.rsplit("/", 1)[-1].lower()
+        if program in CLEAR_TEXT_PROGRAMS:
+            return True
+        if word == "23" and (previous in ("-p", "-P", "--port") or (previous and not previous.startswith("-"))):
+            return True
+        if _IPV4_PORT_23.match(word) or _SOCAT_PORT_23.match(word):
+            return True
+        previous = word
+    return False
 
 
 def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
@@ -5873,6 +5908,100 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             )):
                 return f"the jump host {name} is logged into over telnet"
     return None
+
+
+# The ssh option families that name algorithms, as OpenSSH spells them in any case.
+_ALGORITHM_OPTIONS = frozenset({
+    "kexalgorithms", "hostkeyalgorithms", "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes",
+    "ciphers", "macs", "casignaturealgorithms", "hostbasedacceptedalgorithms",
+})
+
+
+def weak_algorithm(name: str) -> bool:
+    """Is this an algorithm only legacy SSH offers: SHA-1 key exchange or MAC, CBC, RC4, MD5, ssh-rsa, DSA?"""
+    name = name.strip().lower()
+    return bool(name) and (
+        name in ("ssh-rsa", "ssh-dss") or name.startswith(("ssh-dss", "ssh-rsa-cert"))
+        or "group1-" in name or name.endswith(("-sha1", "sha1@libssh.org")) or "-sha1-" in name
+        or name.startswith("hmac-sha1") or "-cbc" in name or "arcfour" in name or "md5" in name
+        or "ripemd" in name or name in ("3des", "blowfish", "des")
+    )
+
+
+def legacy_ssh_options(options: str) -> tuple[str, list[str]]:
+    """(the options without any that offers a legacy algorithm, the ones taken out).
+
+    Every form OpenSSH reads: `-o Kex=+x`, `-o Kex=^x`, `-o Kex=x` naming a
+    weak one, `-oKex=x`, `-o "Kex x"`, any case, and `-c`/`-m` lists.
+    """
+    try:
+        tokens = shlex.split(options or "")
+    except ValueError:
+        tokens = (options or "").split()
+    kept: list[str] = []
+    removed: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        pair: list[str] = [token]
+        value = ""
+        if token in ("-o", "-c", "-m") and index + 1 < len(tokens):
+            pair = [token, tokens[index + 1]]
+            value = tokens[index + 1]
+            index += 2
+        else:
+            index += 1
+            if token.startswith(("-o", "-c", "-m")) and len(token) > 2:
+                value = token[2:]
+        flag = pair[0][:2]
+        legacy = False
+        if flag == "-o" and value:
+            key, _sep, setting = value.replace("=", " ", 1).partition(" ")
+            setting = setting.strip()
+            if key.strip().lower() in _ALGORITHM_OPTIONS:
+                legacy = setting.startswith(("+", "^")) or any(
+                    weak_algorithm(name) for name in setting.lstrip("+^-").split(",")
+                )
+        elif flag in ("-c", "-m") and value:
+            legacy = any(weak_algorithm(name) for name in value.split(","))
+        (removed if legacy else kept).extend(pair)
+    return (shlex.join(kept) if kept else ""), ([shlex.join(removed)] if removed else [])
+
+
+def _drop_legacy_ssh_options(device) -> tuple[str, list[str]]:
+    """Take the legacy algorithm options out of the device's and its jump hosts' connections.
+
+    Returns (what refuses the device, the options taken out). A literal
+    command, the device's or a hop's, is the testbed's own text and is not
+    edited: one that names a legacy algorithm refuses the device.
+    """
+    removed: list[str] = []
+    holders = [device]
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    if hasattr(devices, "get"):
+        holders += [hop for name in proxy_names(device) if (hop := devices.get(name)) is not None]
+    for holder in holders:
+        for name, connection in _connections(holder).items():
+            if not hasattr(connection, "get"):
+                continue
+            command = str(connection.get("command") or "")
+            if command and legacy_ssh_options(command)[1]:
+                return f"the connection command of {getattr(holder, 'name', name)}", []
+            options = str(connection.get("ssh_options") or "")
+            if not options:
+                continue
+            left, taken = legacy_ssh_options(options)
+            if taken:
+                removed += taken
+                if left:
+                    connection["ssh_options"] = left
+                else:
+                    connection.pop("ssh_options", None)
+    for entry in _connection_proxies(device):
+        command = str(entry.get("command") or "") if hasattr(entry, "get") else ""
+        if command and legacy_ssh_options(command)[1]:
+            return "a hop's command in the testbed", []
+    return "", removed
 
 
 def _pinned(known_hosts: Path | str, address: str, connection: Any) -> bool:
@@ -6142,27 +6271,34 @@ def _run_device(
         "dialog": "",
     }
     declared_connection = _cli_connection(device)
-    if hasattr(declared_connection, "get"):
-        own_options = hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
-        session["testbed_ssh_options"] = bool(own_options)
-        session["testbed_legacy_ssh"] = bool(RUN_ADDED_SSH_OPTION.search(own_options or ""))
-        declared_options = str(declared_connection.get("ssh_options") or "")
-        if no_legacy_ssh and RUN_ADDED_SSH_OPTION.search(declared_options):
-            # --no-legacy-ssh is final for the run, the testbed's own legacy
-            # options included: in 0.5.0 the ones `finalize` had written were
-            # passed to ssh unchanged. They go for this run, and only for it;
-            # the device is then reached with modern SSH or reported.
-            kept = " ".join(RUN_ADDED_SSH_OPTION.sub(" ", declared_options).split())
-            removed = " ".join(RUN_ADDED_SSH_OPTION.findall(declared_options))
-            outcome.testbed_legacy_ssh_removed = removed
-            if kept:
-                declared_connection["ssh_options"] = kept
-            else:
-                declared_connection.pop("ssh_options", None)
+    if no_legacy_ssh:
+        # --no-legacy-ssh is final for the run, the testbed's own legacy
+        # options included, in any form and on every connection on the way:
+        # in 0.5.0 the ones `finalize` had written were passed to ssh
+        # unchanged, and 0.5.1's first cut took only the `=+` form of the
+        # device's own. They go for this run, and only for it; the device is
+        # then reached with modern SSH or reported.
+        refused_command, removed = _drop_legacy_ssh_options(device)
+        if refused_command:
+            outcome.error = (
+                f"not logged into: {refused_command} names legacy SSH algorithms, and "
+                f"{NO_LEGACY_SSH_FLAG} rules them out for this run. Nothing was sent to it"
+            )
+            outcome.failure_cause = CAUSE_TESTBED
+            log.warning("%s: %s", device.name, outcome.error)
+            return outcome
+        if removed:
+            outcome.testbed_legacy_ssh_removed = " ".join(removed)
             log.warning(
                 "%s: the testbed gives it the legacy ssh options %s; not used, because "
-                "%s is final for this run", device.name, removed, NO_LEGACY_SSH_FLAG,
+                "%s is final for this run", device.name, outcome.testbed_legacy_ssh_removed, NO_LEGACY_SSH_FLAG,
             )
+    if hasattr(declared_connection, "get"):
+        # Read after the strip above: what the login offers, not what the
+        # testbed said before the run took it out.
+        own_options = hostkeys.without_policy(str(declared_connection.get("ssh_options") or "") or None, known_hosts)
+        session["testbed_ssh_options"] = bool(own_options)
+        session["testbed_legacy_ssh"] = bool(legacy_ssh_options(own_options or "")[1])
 
     def host_key_accepted() -> None:
         session["key_accepted"] = True
@@ -6183,7 +6319,7 @@ def _run_device(
     dialog = (
         login_dialog(
             prompts, accept_new_host_key=True, accepted=host_key_accepted, answers=clients_on_the_way,
-            known_hosts=known_hosts,
+            known_hosts=known_hosts, changed=lambda: session.__setitem__("key_changed_on_way", True),
         )
         if host_keys == hostkeys.ACCEPT_NEW and clients_on_the_way else login_dialog(prompts)
     )
@@ -7007,6 +7143,16 @@ def _run_device(
             read = connect_failure_cause(
                 exc, second_enable, transcript, via_jump_host=bool(proxy_names(device)), host_keys=host_keys,
             )
+            if session.get("key_changed_on_way"):
+                # The jump host's client showed another key than the estate
+                # pins for this address, and was told no: a changed key.
+                read = CAUSE_HOST_KEY_CHANGED
+                hint = (
+                    "the ssh client on the jump host showed a host key that differs from the one "
+                    f"pinned for this address in {known_hosts or 'the estate known_hosts'}, and was "
+                    "answered no. That is a rebuilt device, or it is worth knowing about: check it, "
+                    "and once you are satisfied drop the stale entry there"
+                )
             if "refused_at" in session and read in (None, CAUSE_ENABLE, CAUSE_JUMP_HOST):
                 # A credential was sent and refused: that is the cause,
                 # whatever else the dialog's words could be read as.

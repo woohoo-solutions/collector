@@ -117,9 +117,24 @@ def parse_fence(texts: Iterable[str]) -> list[ipaddress.IPv4Network | ipaddress.
     fence = []
     for text in texts:
         for part in re.split(r"[,\s]+", str(text or "").strip()):
-            if part:
-                fence.append(ipaddress.ip_network(part, strict=False))
+            if not part:
+                continue
+            network = ipaddress.ip_network(part, strict=False)
+            if network.prefixlen < FENCE_HOST_BITS_TOLERATED_FROM and "/" in part \
+                    and ipaddress.ip_interface(part).ip != network.network_address:
+                # `240.20.30.1/8` is an address with its mask; read as the
+                # subnet it would open a /8 to the crawl, as 0.5.0 did silently.
+                raise ValueError(
+                    f"'{part}' is the address {ipaddress.ip_interface(part).ip} with its mask, not a "
+                    f"subnet: write {network} to crawl inside the subnet, or a narrower one"
+                )
+            fence.append(network)
     return fence
+
+
+# As for `init --subnet` (inventory.HOST_BITS_TOLERATED_FROM): host bits are
+# read as the subnet they are in up to a /16, refused wider.
+FENCE_HOST_BITS_TOLERATED_FROM = 16
 
 
 def in_fence(address: str, fence: Iterable[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> bool:

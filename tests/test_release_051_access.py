@@ -95,6 +95,11 @@ class EverySpellingOfTelnetIsTelnet(unittest.TestCase):
             "telnet.netkit 192.0.2.1 23", "busybox telnet 192.0.2.1", "nc 192.0.2.1 23",
             "/bin/nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:23", "ncat 192.0.2.1 23",
             "ssh -t bastion inetutils-telnet 192.0.2.1",
+            # Not as the first word (the review's C1), and other spellings.
+            "env nc 192.0.2.1 23", "sudo nc 192.0.2.1 2001", "busybox nc 192.0.2.1 2001",
+            "ssh -t bastion nc 192.0.2.1 2001", "socat - TCP:192.0.2.1:2003", "rlogin 192.0.2.1",
+            "rsh 192.0.2.1", "krb5-telnet 192.0.2.1", "TELNET 192.0.2.1", "ssh -p 23 192.0.2.1",
+            "ssh 192.0.2.1:23",
         ):
             with self.subTest(command=command):
                 self.assertTrue(collector.is_clear_text_command(command))
@@ -103,6 +108,9 @@ class EverySpellingOfTelnetIsTelnet(unittest.TestCase):
         for command in (
             "ssh -l netops 192.0.2.1", "ssh -o ProxyCommand='nc -X connect -x 192.0.2.9:3128 %h %p' 192.0.2.1",
             "ssh -o ConnectTimeout=23 192.0.2.23", "ssh pe-23", "ssh -p 2323 192.0.2.1",
+            # The review's C2: IPv6 ending in 23, a quoted option with 23 in it.
+            "ssh -l admin 2001:db8::23", "ssh -o 'ConnectTimeout 23' 192.0.2.1",
+            "ssh -oProxyCommand='nc %h %p' 192.0.2.1",
         ):
             with self.subTest(command=command):
                 self.assertFalse(collector.is_clear_text_command(command))
@@ -128,6 +136,45 @@ class ABannerThatQuotesARefusalIsNoSecondLogin(LadderTestCase):
         self.assertIsNone(collector.legacy_ssh_fix(
             "Welcome. Old clients say: no matching cipher found. Their offer: aes128-cbc\n", None,
         ))
+
+
+class NoLegacySshCoversEveryFormAndEveryHop(LadderTestCase):
+    """--no-legacy-ssh: every spelling of a legacy algorithm option, on the device and its jump hosts."""
+
+    def test_every_form_is_left_out(self):
+        for options in (
+            "-o KexAlgorithms=diffie-hellman-group1-sha1", "-o KexAlgorithms=^diffie-hellman-group14-sha1",
+            '-o "Ciphers aes128-cbc"', "-o ciphers=+aes128-cbc", "-oMACs=hmac-md5", "-c 3des-cbc",
+            "-m hmac-sha1", "-o HostKeyAlgorithms=+ssh-rsa", "-o PubkeyAcceptedKeyTypes=+ssh-dss",
+        ):
+            with self.subTest(options=options):
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
+                outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+                self.assertIn(device.steps[0]["ssh_options"] or "", ("", None))
+                self.assertTrue(outcome.as_dict().get("testbed_legacy_ssh_removed"))
+                self.assertNotIn("testbed_legacy_ssh", outcome.as_dict().get("access") or {})
+
+    def test_a_modern_option_stays(self):
+        options = "-o Ciphers=aes256-gcm@openssh.com -o ConnectTimeout=5"
+        device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "ssh_options": options})
+        self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+        self.assertIn("aes256-gcm@openssh.com", str(device.steps[0]["ssh_options"]))
+
+    def test_a_jump_hosts_options_and_a_hop_command(self):
+        from types import SimpleNamespace
+        hop = SimpleNamespace(name="jumphost", connections={"cli": {
+            "protocol": "ssh", "ip": "192.0.2.9", "ssh_options": "-o KexAlgorithms=+diffie-hellman-group1-sha1",
+        }})
+        device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"})
+        device.testbed = SimpleNamespace(devices={"jumphost": hop, device.name: device}, custom={})
+        outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+        self.assertNotIn("ssh_options", hop.connections["cli"])
+        self.assertIn("diffie-hellman-group1-sha1", outcome.as_dict()["testbed_legacy_ssh_removed"])
+        command = [{"device": "jumphost", "command": f"ssh -o KexAlgorithms=+diffie-hellman-group1-sha1 {ADDRESS}"}]
+        device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": command})
+        outcome = self.collect(device, allow_legacy_ssh=False, no_legacy_ssh=True)
+        self.assertEqual(device.steps, [])
+        self.assertIn("names legacy SSH algorithms", outcome.error)
 
 
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
@@ -336,6 +383,40 @@ class AJumpHostsKeyQuestionIsAnsweredByThePins(unittest.TestCase):
         self.assertEqual(collector.pinned_answer(self.question(hostkeys.fingerprint(self.KEY)), pins), "yes")
         self.assertEqual(collector.pinned_answer(self.question("SHA256:" + "A" * 43), pins), "no")
         self.assertEqual(collector.pinned_answer(self.question("SHA256:" + "A" * 43, "192.0.2.99"), pins), "new")
+
+    @unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
+    def test_a_changed_key_behind_a_jump_host_is_reported_as_changed(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from tests.test_access_policy import HOP_TYPED, SteppingDevice
+        from tests.test_collector_enable import POLICY
+        pins = self.pins()
+        question = self.question("SHA256:" + "A" * 43)
+
+        class AskingDevice(SteppingDevice):
+            def connect(self, **kwargs):
+                reply = kwargs.get("connect_reply")
+                spawn = mock.Mock()
+                spawn.match = SimpleNamespace(match_output=question)
+                reply.statements[0].action(spawn)
+                self.typed = [call.args[0] for call in spawn.sendline.call_args_list]
+                super().connect(**kwargs)
+
+        root = Path(tempfile.mkdtemp())
+        device = AskingDevice(
+            dialogs=[HOP_TYPED + question + "\nHost key verification failed.\njump$ \n"],
+            connect_errors=[RuntimeError("failed to connect to emo_mce_1")],
+            connections={"cli": {"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"}},
+            credentials={"default": {"username": "netops", "password": "login-secret"}},
+        )
+        device.default._logfile = str(root / "dialog.log")
+        outcome = collector._collect_device(
+            device, POLICY, root, known_hosts=pins, host_keys="accept-new", allow_telnet=True,
+        )
+        self.assertEqual(device.typed, ["no"])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_HOST_KEY_CHANGED)
+        self.assertIn("differs from the one pinned", outcome.error)
 
     @unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
     def test_unicon_is_never_left_to_answer_yes(self):

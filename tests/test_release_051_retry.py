@@ -22,7 +22,9 @@ class ADeviceNoRunCollectedIsNotForgotten(OperatorCase):
         self.assertEqual(code, cli.EXIT_PARTIAL, said)
         self.write_testbed((*self.DEVICES, ("R5", "ios")))
         self.behaviour = {}
-        code, said = self.collect("--retry-failed")
+        # Only R2 asked for: R5, added since, is collected by no run behind
+        # the merge. (A plain retry collects it as well; see below.)
+        code, said = self.collect("--retry-failed", "--devices", "R2")
         self.assertEqual(self.collected, ["R2"])
         self.assertEqual(code, cli.EXIT_PARTIAL, said)
         self.assertIn("4 of 5 device(s) collected", said)
@@ -38,6 +40,34 @@ class ADeviceNoRunCollectedIsNotForgotten(OperatorCase):
         self.assertEqual(self.collected, ["R5"])
         self.assertEqual(code, cli.EXIT_COMPLETE, said)
         self.assertNotIn("devices_never_collected", self.manifest(self.runs()[-1]))
+
+
+class ADeviceAddedAfterACleanRunIsRetried(OperatorCase):
+    """The review's C5: a complete run, then a device added: the retry names it and collects it."""
+
+    def test_it_is_named_collected_and_merged(self):
+        code, said = self.collect()
+        self.assertEqual(code, cli.EXIT_COMPLETE, said)
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        code, said = self.collect("--retry-failed")
+        self.assertNotIn("Nothing to retry", said)
+        self.assertIn("added to", said)
+        self.assertEqual(self.collected, ["R5"])
+        self.assertEqual(code, cli.EXIT_COMPLETE, said)
+        self.assertIn("R5", self.manifest(self.runs()[-1])["devices"])
+
+    def test_a_never_collected_device_removed_since_is_not_asked_for(self):
+        # The review's C4: it stayed in the record for ever, and the retry exited 2.
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        self.collect()
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED), "R5": lambda name, root: unreached(name, AUTH_REFUSED)}
+        self.collect("--retry-failed")
+        self.write_testbed(self.DEVICES)
+        self.behaviour = {}
+        code, said = self.collect("--retry-failed")
+        self.assertNotEqual(code, 2, said)
+        self.assertNotIn("R5", self.collected)
 
 
 class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):
@@ -105,7 +135,8 @@ class FinalizeDisablesOnlyWhatTheDeviceItselfFailed(unittest.TestCase):
 
         from netstate.testbedgen import finalize, learn_outcomes, write
         from tests.test_testbedgen import simple_plan
-        for cause in ("no-client", "no-credential", "host-key", "telnet-off", "internal", "interrupted", "testbed"):
+        for cause in ("no-client", "no-credential", "host-key", "telnet-off", "internal", "interrupted", "testbed",
+                      "host-key-unpinned", "host-key-jump", "jump-host"):
             with self.subTest(cause=cause):
                 path = Path(tempfile.mkdtemp()) / "testbed.yaml"
                 write(simple_plan(), path)

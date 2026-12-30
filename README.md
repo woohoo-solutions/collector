@@ -143,7 +143,9 @@ Things to know:
 - `init` does not replace an existing testbed without `--force`, and then
   keeps the old file as `testbed.yaml.bak`.
 - `--check` then logs in to each device once, one at a time, sends nothing
-  after the login (no `enable`), and writes the `os` each prompt proved. It
+  after the login (at most an `enable` with no password, which pyATS sends
+  where the login lands at a privileged prompt), and writes the `os` each
+  prompt proved. It
   reads a failed login as `collect` does, a connection closed after the
   password included, and stops after two refusals in a row of one account
   (one username, whichever password set it is tried with). It is not
@@ -377,7 +379,10 @@ For each device the Collector tries, in this fixed order:
    never after a host key whose signature did not verify (that is refused
    like a changed key: no relay, no Telnet), never for an
    address with an SSH host key pinned in `known_hosts` (it has spoken SSH
-   here before), and never after a failure the Collector does not recognise.
+   here before; behind a jump host too), and never after a failure the
+   Collector does not recognise. An address with no key pinned whose SSH
+   failed in the key exchange for a reason the Collector does not name
+   (`ssh_dispatch_run_fatal` with another reason) may still go to Telnet.
    Telnet sends the login in clear.
 
 A device the testbed declares as `protocol: telnet` is logged into over
@@ -388,7 +393,7 @@ summary's `Reached` column. Three flags narrow this for a run:
 
 | Flag | Effect |
 |---|---|
-| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program. Because a key is pinned on first use, and Telnet is never tried for a pinned address, that leaves Telnet only for an address contacted for the first time; and a Telnet fallback no longer becomes permanent (`finalize` leaves the block on ssh). |
+| `--no-legacy-ssh` | Rung 2 is not tried, and rung 3 only for a short RSA host key. Legacy algorithm options the testbed itself carries (`-o KexAlgorithms=+...` and the like, written by `finalize` or by hand) are left out for the run. A device that needs legacy algorithms, or that the Collector's own client would have reached (a group-exchange modulus under 2048, a key exchange OpenSSH refuses), is reported, and is not sent to Telnet instead. Rung 4 stays open only for its cases that no algorithm settles: nothing on TCP/22, SSH-1 only, a connection closed before the key exchange, no `ssh` program, and a short RSA host key where the Collector's own client cannot be used (behind a jump host, or without `asyncssh`). The options are taken out on every connection on the way, the jump hosts' included, in any form (`=+`, `=^`, a list that names a weak algorithm, `-c`, `-m`); a literal command, the device's or a hop's, that names one refuses the device with nothing sent. Because a key is pinned on first use, and Telnet is never tried for a pinned address, that leaves Telnet only for an address contacted for the first time; and a Telnet fallback no longer becomes permanent (`finalize` leaves the block on ssh). |
 | `--no-telnet` | Rung 4 is never tried, and a device the testbed itself reaches over Telnet is reported as `telnet-off` with nothing sent to it: the connection the login is made over says `protocol: telnet` (that is the one `connections: defaults: via:` names, else `cli`, else the only one; every login is made with `via=` that connection), its literal command is a Telnet client (`telnet`, `inetutils-telnet`, `telnet.netkit`, `busybox telnet`), a raw TCP client (`nc`, `ncat`, `netcat`, `socat`) or names TCP/23, or any connection of a jump host on the way is Telnet. |
 | `--strict-host-keys` | Each new host key is shown at the terminal and pinned only when you type `y`; where nobody is there to ask, it is refused. |
 
@@ -431,13 +436,17 @@ What the jump host needs, and what does not work through it:
   also needs `bash` and `timeout`. If it cannot run the sweep, `init` stops;
   it sweeps from your machine instead only with `--sweep-from local`.
 - A device's host key is checked by the jump host's SSH client against the
-  jump host's `known_hosts`, not by this machine. Its "continue connecting?"
-  question is answered yes on first use and that is recorded; under
-  `--strict-host-keys` it is answered no.
+  jump host's `known_hosts`. Its "continue connecting?" question is answered
+  from the estate's own `known_hosts`: yes where the key it shows is the one
+  pinned for that address, no (reported as `host-key-changed`) where the
+  address is pinned with another key or the question cannot be read, and yes
+  on first use only where nothing pins the address, which is recorded. Under
+  `--strict-host-keys` it is answered no. `init --check` answers it no.
 - Rung 3, the Collector's own SSH client, cannot run behind a jump host: the
   SSH client that talks to the device is the jump host's. A device there that
   the jump host's client refuses can only be reached over Telnet typed on the
-  jump host, where the device offers it.
+  jump host, where the device offers it and its address has no SSH key
+  pinned in the estate's `known_hosts`.
 - No TCP probe is made for devices behind a jump host, so a dead address
   there costs a login timeout.
 - At most three sessions are open through one jump host at a time
@@ -685,7 +694,10 @@ Exactly what it contains:
   session transcript, redacted. For a device that was never logged in to,
   that is the whole transcript. For a device that logged in and then failed
   a command, only the part up to the first show command; where that point
-  cannot be told, the file is left out and the command says so.
+  cannot be told, the file is left out and the command says so. A device
+  recorded as not logged in that answered a command all the same (`show
+  version` before a second `enable` that failed) has its transcript cut at
+  that command too.
 - `errors/`: up to five internal-error reports
   (`disconet-collector-error-*.log`) from the current directory, if any.
 

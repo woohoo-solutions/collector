@@ -351,7 +351,7 @@ def _not_collected(manifest: dict[str, Any]) -> list[str]:
     return [str(name) for name in interrupted.get("not_collected") or [] if name not in devices]
 
 
-def _never_collected(manifest: dict[str, Any]) -> list[str]:
+def never_collected(manifest: dict[str, Any]) -> list[str]:
     """Devices of the testbed a merged result names as collected by no run behind it."""
     devices = manifest.get("devices") or {}
     aliases = manifest.get("requested_aliases") or {}
@@ -371,7 +371,7 @@ def retry_names(manifest: dict[str, Any]) -> list[str]:
     """
     names = [str(name) for name, entry in (manifest.get("devices") or {}).items() if device_code(entry)]
     names += [name for name in _not_collected(manifest) if name not in names]
-    return names + [name for name in _never_collected(manifest) if name not in names]
+    return names + [name for name in never_collected(manifest) if name not in names]
 
 
 @dataclass
@@ -399,7 +399,7 @@ def failure_groups(manifest: dict[str, Any]) -> list[Group]:
             found.setdefault(code, []).append(str(name))
     for name in sorted(_not_collected(manifest)):
         found.setdefault(INTERRUPTED, []).append(name)
-    for name in sorted(_never_collected(manifest)):
+    for name in sorted(never_collected(manifest)):
         found.setdefault(NEVER_COLLECTED, []).append(name)
     return [Group(code, found[code]) for code in ORDER if code in found]
 
@@ -610,7 +610,7 @@ def note_lines(manifest: dict[str, Any], limit: int = 8) -> list[str]:
 def count_line(manifest: dict[str, Any]) -> str:
     """One sentence: how many devices were collected, and how many of each kind were not."""
     devices = manifest.get("devices") or {}
-    missing = _not_collected(manifest) + _never_collected(manifest)
+    missing = _not_collected(manifest) + never_collected(manifest)
     total = len(devices) + len(missing)
     statuses = [device_status(entry) for entry in devices.values()]
     done = sum(1 for status in statuses if status.startswith("ok"))

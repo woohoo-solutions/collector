@@ -897,6 +897,9 @@ def _detected_os(entry: dict[str, Any], root: Path | None = None) -> str:
 # Collector, or a run stopped before the device's turn.
 NO_EVIDENCE_CAUSES = frozenset({
     "no-client", "no-credential", "host-key", "telnet-off", "internal", "interrupted", "testbed",
+    # A key this machine could not read and pin, and what a jump host's own
+    # client or the jump host itself stopped: not the device either.
+    "host-key-unpinned", "host-key-jump", "jump-host",
 })
 
 

@@ -27,27 +27,38 @@ account:
   connection every check was made on.
 - **Other ways to Telnet are closed**: an address whose SSH host key is
   pinned is never logged into over Telnet (a reset or closed SSH port there
-  may be someone in the way). A host key whose signature does not verify
+  may be someone in the way), behind a jump host too. A host key whose signature does not verify
   is refused like a changed key (cause `host-key-changed`): neither the
   Collector's own client nor Telnet is tried after it. With first-use
   pinning, Telnet under `--no-legacy-ssh` is thereby left only for an
   address contacted for the first time, and a Telnet fallback no longer
   becomes permanent (see `finalize` below). `--no-telnet` now also recognises `inetutils-telnet`,
   `telnet.netkit`, `busybox telnet`, raw TCP clients (`nc`, `ncat`,
-  `netcat`, `socat`) and any command that names TCP/23, and a jump host any
-  of whose connections is Telnet. `--no-legacy-ssh` now also leaves out the
-  legacy algorithm options the testbed itself carries.
+  `netcat`, `socat`), `krb5-telnet`, `rlogin` and `rsh` anywhere in a
+  command (after `env`, `sudo`, `busybox`, or on a bastion), and a port
+  argument of 23; and a jump host whose testbed block names no connection
+  and has any Telnet one. `--no-legacy-ssh` now also leaves out the legacy
+  algorithm options the testbed itself carries, in any form and on every
+  connection on the way, and refuses a literal command that names one.
 - **Wrong passwords could count more than once.** The Collector's own SSH
   client (`disconet-ssh`) made two authentication attempts for each wrong
   password, and up to three passwords per login: with an AAA lockout at
   three or four failures, "stop after two refusals" could lock the account.
   It now sends one password per login.
 - **More attempts reached an account than the limit.** A jump host slow to
-  refuse was sent a third password after the gate's hold; a refusal at a
-  jump host was not counted against the username the devices share; and
+  refuse, or any server slow to ask for the password (UseDNS, GSSAPI), was
+  sent a third password after the gate's hold: a started login now holds its
+  place until its verdict. A refusal at a jump host was not counted against
+  the username the devices share (it now is, towards the limit in a row, and
+  never against a username already accepted); `Admin` and `admin` were two
+  accounts; and
   `init --check` counted per credential set, not per account, missed a
   connection closed after the password, and sent `enable` (and the enable
   password) after the login. Each is corrected.
+- **A password prompt the device printed within the first second was not
+  seen** (unicon logs it above its own line), so the password was sent
+  again by another way in, and `init --check` and `collect` did not stop on
+  a wrong password there. It is read now.
 - **A login that only timed out was counted as a refused password.**
   unicon's timeout message lists the refusal patterns it was waiting for,
   so one slow or filtered first device stopped every login of the run and
@@ -58,8 +69,10 @@ account:
   column for the devices' names. The password then stood in
   `testbed.yaml`, in snapshot directory names, the manifest, `collect.log`,
   `failures.txt` and the export. A column whose header names a credential
-  is never read as a name now, and a headerless sheet that could go either
-  way is refused.
+  is never read as a name now, in English, German and Serbian (password,
+  PW, Passwort, Kennwort, Lozinka, Šifra, TACACS, AuthKey, Korisnik and more),
+  a header that says name is preferred, and a sheet where two columns could
+  each be the name and no header says which is refused.
 - **Passwords could stand in what `init` printed**: a row left out of a
   sheet was printed whole, password cell included; an error during
   `init --check` or the jump host's login could repeat a typed passcode; and
@@ -75,12 +88,17 @@ account:
 2. Check every testbed `init` wrote from a `.csv` or `.xlsx` sheet: if a
    device's name is one of your passwords, rename the block, and delete the
    snapshots, logs and exports that carry that name.
-3. Change any password that may have been exposed: one used with
+3. Behind a jump host, 0.5.0 answered yes to the jump host's question
+   about every device key it had not seen, whatever the estate had pinned.
+   Clear the devices' entries from each jump host's own `known_hosts`
+   (`ssh-keygen -R <address>` there) so the next run checks them against
+   the estate's pins.
+4. Change any password that may have been exposed: one used with
    `--no-legacy-ssh` or `--no-telnet` against a device that has Telnet
    open (look for `telnet` in the `Reached` column or the manifest's
    `protocol`), one in a sheet's password column, and one typed at a
    jump host prompt that `init` printed.
-4. Re-lock what pins 0.5.0: DiscoNet 1.6.2 locks `disconet-collector==0.5.0`,
+5. Re-lock what pins 0.5.0: DiscoNet 1.6.2 locks `disconet-collector==0.5.0`,
    and the (DiscoNet, Collector) pairs that mopgen checks need 0.5.1.
 
 ### Changes an operator will notice
@@ -111,7 +129,8 @@ account:
   and written as ssh where SSH answers; a `--subnet` written with host bits
   set wider than a /16 (`240.20.30.1/8`) is refused, both readings named; a
   sheet's row whose name cell is empty is named after its address.
-- **`init --check` logs in and sends nothing**, not even `enable`, and its
+- **`init --check` logs in and sends nothing after the login** but, where
+  pyATS lands at a privileged prompt, one `enable` with no password, and its
   description now says what it is: not `collect`'s access order.
 - **A `Password for user@host:` prompt** and `Enter passphrase for key
   ...:`, which unicon answers, now end the access order like any other
@@ -126,6 +145,21 @@ account:
   also of a device recorded as not connected (one that answered
   `show version` before a second `enable` failed).
 - **The parse guard** also shadows the spawn's `_send`.
+- **A testbed of two route processors** (`connections: a:, b:` and nothing
+  naming one) is logged into as pyATS chooses, as in 0.5.0: the login is
+  made with `via=` only where `cli` or `connections: defaults: via:` names
+  the connection.
+- **A retry collects devices added to the testbed** since the run it goes
+  back to, and names them; a never-collected device removed from the
+  testbed since is not asked for.
+- **`collect --crawl-scope`** refuses an address with its mask wider than
+  a /16, as `init --subnet` does.
+- **Keyboard-interactive in two rounds** (the password, then a passcode or
+  token) works through the Collector's own client; only a second password
+  round is refused.
+- **Logins with one credential** wait for each other's verdict: at most
+  two of them await one at a time (one after a refusal), however slowly the
+  devices ask, so a run over many slow devices logs in more slowly.
 
 ### Formats, exit codes and flags
 - **Manifest, additive**: a merged manifest may carry

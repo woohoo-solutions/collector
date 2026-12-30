@@ -584,6 +584,35 @@ class AJumpHostIsSentNoMorePasswordsThanTheLimit(unittest.TestCase):
         self.assertEqual(len(typed), 2, typed)
 
 
+class APromptAfterTheHoldDoesNotLetAThirdLoginIn(unittest.TestCase):
+    """The review's timing: the prompt at 0.6 s, the hold 0.5 s, the refusal 0.8 s later."""
+
+    def test_no_more_than_the_limit_are_sent_the_password(self):
+        governor = resilience.LoginGovernor(Resilience.collector(login_hold=0.5, login_interval=0.0))
+        typed: list[str] = []
+        lock = threading.Lock()
+
+        def login(name):
+            try:
+                with governor.gate("set-1", (), name, account="user:admin") as gate:
+                    asked = time.monotonic() + 0.6
+                    gate.watch(lambda: time.monotonic() >= asked)
+                    time.sleep(0.6)
+                    with lock:
+                        typed.append(name)
+                    time.sleep(0.8)
+                    gate.verdict(True)
+            except resilience.LoginsStopped:
+                pass
+
+        workers = [threading.Thread(target=login, args=(f"R{n}",), daemon=True) for n in range(5)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(15)
+        self.assertEqual(len(typed), 2, typed)
+
+
 class AJumpHostsAccountIsTheDevicesAccountToo(unittest.TestCase):
     """A refusal at the hop counts under the hop's own username, which devices reached directly may share."""
 
@@ -636,6 +665,11 @@ class AJumpHostsRefusalSparesWhatIsProven(unittest.TestCase):
                 gate.verdict(True, " on the way, at the jump host jh1", "jh1")
         self.assertIsNotNone(governor.stopped("user:admin"))
         self.assertTrue(any("user:admin" in line or "username" in line for line in said), said)
+
+
+class OneUsernameInAnyCaseIsOneAccount(unittest.TestCase):
+    def test_admin_and_Admin(self):
+        self.assertEqual(resilience.account_key("Admin"), resilience.account_key("admin"))
 
 
 class ACanaryRefusalDoesNotStopAProvenPassword(unittest.TestCase):

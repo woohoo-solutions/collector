@@ -177,6 +177,22 @@ class ASweepWiderThanASlash16IsAskedFor(unittest.TestCase):
         self.assertTrue(cli._init_request(args, False).large_sweep)
 
 
+class TheCrawlFenceIsReadAsStrictlyAsASweep(unittest.TestCase):
+    def test_a_wide_address_with_its_mask_is_refused(self):
+        from netstate.crawl import parse_fence
+        with self.assertRaises(ValueError):
+            parse_fence(["240.20.30.1/8"])
+        self.assertEqual([str(n) for n in parse_fence(["240.15.1.33/24"])], ["240.15.1.0/24"])
+
+    def test_the_command_line_refuses_it_before_anything_runs(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from netstate import cli
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["collect", "--crawl", "--crawl-scope", "240.20.30.1/8"])
+
+
 class EveryVariableButAUsernameIsTypedUnseen(unittest.TestCase):
     def test_any_name_for_a_password_is_a_secret(self):
         for name in ("DISCONET_PASSWORD", "DISCONET_PW", "DISCONET_TACACS", "DISCONET_OTP",

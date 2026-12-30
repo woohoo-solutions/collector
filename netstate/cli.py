@@ -163,11 +163,18 @@ def _feature_list(value: str) -> list[str]:
 
 def _cidr(value: str) -> list[str]:
     parts = [part.strip() for part in value.split(",") if part.strip()]
+    from netstate.crawl import parse_fence
+
     for part in parts:
         try:
             ipaddress.ip_network(part, strict=False)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"not a subnet: {part}") from exc
+        try:
+            # An address with its mask wider than a /16 is refused, both readings named.
+            parse_fence([part])
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
     return parts
 
 
@@ -1073,6 +1080,28 @@ def _collect(args: argparse.Namespace) -> int:
     devices = args.devices
     if base is not None:
         needed = runreport.retry_names(base.manifest)
+        if testbed.devices:
+            # A device no run collected is named while the testbed has it:
+            # one removed since is not asked for (and does not leave a retry
+            # with nothing live to do).
+            never = set(runreport.never_collected(base.manifest))
+            needed = [name for name in needed if name not in never or name in testbed.devices]
+            # And one added to the testbed after the run, which that run's
+            # record cannot name (0.5.0 said every device was collected).
+            held_now, _gone = merge.current_names(
+                [str(name) for name in base.manifest.get("devices") or {}], set(testbed.devices), testbed.text,
+            )
+            deselected = {str(name) for name in base.manifest.get("devices_not_requested") or []}
+            aliases = set((base.manifest.get("requested_aliases") or {}).keys())
+            added = [
+                name for name in testbed.targets(None)
+                if name not in held_now.values() and name not in deselected and name not in aliases
+                and name not in needed and name not in testbed.jump_hosts
+            ]
+            if added:
+                _out(f"Not in {base.snapshot_id}, added to {testbed.path} since: {', '.join(added)}; "
+                     f"collected now and merged in.")
+                needed += added
         wanted = [name for name in needed if name in args.devices] if args.devices else list(needed)
         if not wanted and needed:
             # Only the --devices filter left nothing: the run itself still has

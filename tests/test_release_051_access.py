@@ -271,6 +271,83 @@ class NoTelnetAcceptsOnlyAPlainSshCommand(LadderTestCase):
         self.assertTrue(self.collect(device).connected)
 
 
+class NoTelnetHoldsEveryFieldOfTheSpawnLine(LadderTestCase):
+    """Round 5: unicon joins protocol, host, port and username into the line it spawns; each is held to plain ssh."""
+
+    def refused(self, connection=None, credentials=None, testbed=None):
+        kwargs = {}
+        if credentials is not None:
+            kwargs["credentials"] = credentials
+        device = self.device("sw-1#\n", connection=connection or {"protocol": "ssh", "ip": ADDRESS},
+                             testbed=testbed, **kwargs)
+        outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(device.commands, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        return outcome
+
+    def test_fields_that_carry_options(self):
+        for connection in (
+            {"protocol": "ssh", "ip": ADDRESS, "port": "22 -W 127.0.0.6:23"},
+            {"protocol": "ssh", "ip": "127.0.0.7 -W 127.0.0.6:23"},
+            {"protocol": "ssh", "host": "127.0.0.7 -W 127.0.0.6:23"},
+            {"protocol": "ssh -W 127.0.0.6:23", "ip": ADDRESS},
+            {"protocol": "telnet ", "ip": ADDRESS},
+            {"protocol": "nc", "ip": ADDRESS},
+            {"protocol": "sh -c 'telnet 127.0.0.6 23'", "ip": ADDRESS},
+            {"protocol": "ssh", "ip": ADDRESS, "port": 70000},
+            {"protocol": "ssh", "ip": ADDRESS, "port": True},
+        ):
+            with self.subTest(connection=connection):
+                self.refused(connection)
+
+    def test_usernames_that_carry_options(self):
+        for username in ("netops -W 127.0.0.6:23", "netops -oRemoteCommand='telnet 127.0.0.6' -t", "-oProxyCommand=x"):
+            with self.subTest(username=username):
+                self.refused(credentials={"default": {"username": username, "password": "login-secret"}})
+
+    def test_a_jump_hosts_fields_and_its_own_chain(self):
+        from types import SimpleNamespace
+        for hop_connection in (
+            {"protocol": "ssh", "ip": "192.0.2.9", "port": "22 -W 127.0.0.6:23"},
+            {"protocol": "ssh", "ip": "192.0.2.9", "proxy": [{"device": "j1", "command": "ssh -W 127.0.0.6:23 127.0.0.5"}]},
+        ):
+            with self.subTest(hop=hop_connection):
+                hop = SimpleNamespace(name="jumphost", connections={"cli": hop_connection}, credentials={})
+                j1 = SimpleNamespace(name="j1", connections={"cli": {"protocol": "ssh", "ip": "127.0.0.5"}}, credentials={})
+                testbed = SimpleNamespace(devices={"jumphost": hop, "j1": j1}, custom={})
+                self.refused({"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"}, testbed=testbed)
+
+    def test_hop_commands_with_shell_syntax(self):
+        for command in ("ssh 127.0.0.8${IFS}-W${IFS}127.0.0.6:23", "ssh -q 127.0.0.9;telnet${IFS}127.0.0.6${IFS}2001",
+                        "ssh 127.0.0.9$(telnet${IFS}127.0.0.6>/dev/tty)", "ssh -q 127.0.0.9||nc${IFS}127.0.0.6${IFS}23",
+                        "ssh 'a;b'", "ssh `id`"):
+            with self.subTest(command=command):
+                self.assertFalse(collector.plain_ssh_command(command))
+                self.refused({"protocol": "ssh", "ip": ADDRESS, "proxy": [{"device": "jh", "command": command}]})
+
+    def test_a_proxy_entry_that_names_a_via_is_refused(self):
+        self.refused({"protocol": "ssh", "ip": ADDRESS, "proxy": [{"device": "jump", "via": "a"}]})
+
+    def test_the_round_5_allowances(self):
+        for command in ("ssh -qC host", "ssh -4C host", "ssh -t host", "ssh -tt host", "ssh -c aes256-ctr host",
+                        "ssh -m hmac-sha2-256 host", "ssh host -p 2222", "ssh -o GSSAPIAuthentication=no host",
+                        "ssh -o PubkeyAuthentication=no -o ConnectionAttempts=2 -o TCPKeepAlive=yes host",
+                        "ssh -o ControlMaster=no -o ControlPath=/tmp/c -o ControlPersist=no host",
+                        "ssh -l rlogin r1", "ssh -l telnet x", "ssh -o 'Port 23' host"):
+            with self.subTest(command=command):
+                self.assertTrue(collector.plain_ssh_command(command))
+                device = self.device("sw-1#\n", connection={"command": command})
+                outcome = self.collect(device, no_telnet=True)
+                self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_an_unused_console_command_beside_a_decided_connection(self):
+        device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS})
+        device.connections["console"] = {"command": "telnet 192.0.2.250 2001"}
+        device.connections["defaults"] = {"via": "cli"}
+        outcome = self.collect(device, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
     """A host key whose signature does not verify is refused like a changed key: no relay, no telnet.
 
@@ -387,6 +464,12 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         self.assertFalse(any("telnet" in command for command in spawned), spawned)
         self.assertEqual(self.accepted, [])
 
+    def test_a_port_field_that_carries_W_spawns_nothing(self):
+        telnet_port = self.telnet.getsockname()[1]
+        spawned = self.run_with("", cli=f'{{protocol: ssh, ip: 127.0.0.1, port: "22 -W 127.0.0.1:{telnet_port}"}}')
+        self.assertEqual(spawned, [])
+        self.assertEqual(self.accepted, [])
+
     def test_a_literal_ssh_W_to_port_23_spawns_nothing(self):
         # The review's round-4 case: `ssh -W <telnet port> bastion` forwards a
         # raw stream; under --no-telnet it is refused, and nothing reaches the port.
@@ -402,10 +485,10 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         self.assertFalse(any("telnet" in command for command in spawned), spawned)
         self.assertEqual(self.accepted, [])
 
-    def run_with(self, defaults: str, command: str = "") -> list[str]:
+    def run_with(self, defaults: str, command: str = "", cli: str = "") -> list[str]:
         ssh_port = self.ssh.getsockname()[1]
         telnet_port = self.telnet.getsockname()[1]
-        cli = f'{{command: "{command}"}}' if command else f"{{protocol: ssh, ip: 127.0.0.1, port: {ssh_port}}}"
+        cli = cli or (f'{{command: "{command}"}}' if command else f"{{protocol: ssh, ip: 127.0.0.1, port: {ssh_port}}}")
         path = self.tmp / "testbed.yaml"
         path.write_text(textwrap.dedent(f"""
             testbed:

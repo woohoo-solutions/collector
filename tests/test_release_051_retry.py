@@ -100,6 +100,13 @@ class ARemovedNeverCollectedDeviceIsNoGap(OperatorCase):
         code, said = self.collect("--retry-failed")
         self.assertEqual(code, cli.EXIT_COMPLETE, said)
         self.assertEqual(self.collected, [])
+        # Round 5: and the newest run's own reports no longer call it a gap.
+        self.assertIn("has left", said)
+        newest = self.runs()[-1]
+        self.assertFalse([gap for gap in collector.Snapshot.load(newest).gaps() if "R5" in gap])
+        from netstate import runreport
+        self.assertEqual(runreport.never_collected(self.manifest(newest)), [])
+        self.assertEqual(runreport.exit_state(self.manifest(newest)), "complete")
 
 
 class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):

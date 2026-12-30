@@ -451,6 +451,27 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     return columns
 
 
+def _hand_kept_list(source: str) -> bool:
+    """Is this table a hand-kept text list, not a CSV or a workbook's sheet?"""
+    return not re.search(r"\.(?:csv|tsv|xlsx)(?::|$)", (source or "").lower())
+
+
+# What a cell under a name header holds where nobody wrote the device's name:
+# it is no name, and the device is named by its address until finalize
+# renames it to the hostname it reports.
+_NO_NAME = frozenset({"n/a", "na", "none", "null", "-", "--", "?", "tbd", "unknown", "nil", "n.a.", ""})
+
+
+def _named_cell(text: str) -> str:
+    """The name a cell under a name header gives, or "" where it gives none."""
+    if (
+        text.strip().lower() in _NO_NAME or text.startswith("-") or _valid_address(text)
+        or _valid_network(text) is not None or _is_ipv6(text) or _os_of(text) or _protocol_of(text)
+    ):
+        return ""
+    return text
+
+
 def _refuse_names(source: str, header: Sequence[str], why: str) -> AmbiguousNameColumn:
     titles = ", ".join(repr(title) for title in header if title) or "no header row"
     return AmbiguousNameColumn(
@@ -510,7 +531,11 @@ def _choose_name_column(
                 sum(1 for index in qualified if index in _names_in(_cells(row))) > 1
                 for row in rows if _addresses_in(_cells(row))
             )
-            if several:
+            if several or not _hand_kept_list(source):
+                # In a sheet, rows that put their name in different columns
+                # are no sheet a name can be read from: `ip,name,` beside
+                # `ip,,password` gave the password as a name. Only a hand-kept
+                # text list keeps each row's one name where it stands.
                 raise _refuse_names(
                     source, header,
                     "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
@@ -554,7 +579,7 @@ def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = N
         # The column headed as the name: its cell, whatever it holds but an
         # address; testbedgen.safe_name makes a key of it.
         text = cells[columns.name] if columns.name < len(cells) else ""
-        name = text if text and not _valid_address(text) else ""
+        name = _named_cell(text)
     elif columns.name is not None:
         name = _names_in(cells).get(columns.name, "")
     elif columns.ragged:

@@ -5912,56 +5912,72 @@ def is_clear_text_command(command: str) -> bool:
     return False
 
 
-# --no-telnet is deny-by-default for a literal command: only a plain
-# `ssh [options] [user@]host` with options from these lists, and nothing
-# after the destination. Three rounds of matching telnet's spellings each
-# left a way past; a short list of what is allowed leaves none.
-PLAIN_SSH_FLAGS = frozenset({"-4", "-6", "-q", "-C", "-A", "-a", "-x", "-X", "-Y", "-k", "-K", "-T"})
-PLAIN_SSH_VALUE_FLAGS = frozenset({"-l", "-p", "-i"})
+# --no-telnet is deny-by-default for everything that reaches the spawn line:
+# a literal command, the device's or a hop's, is accepted only as a plain
+# `ssh [options] [user@]host`, with options from these lists and nothing
+# that is not an option after the destination; and the fields unicon joins
+# into the line it spawns (protocol, host, port, username) are held to what
+# a plain one holds. Rounds of matching telnet's spellings each left a way
+# past; a short list of what is allowed leaves none.
+PLAIN_SSH_LETTERS = frozenset("46qCAaxXYkKTtv")
+PLAIN_SSH_VALUE_FLAGS = frozenset({"-l", "-p", "-i", "-c", "-m"})
 PLAIN_SSH_OPTIONS = frozenset({
     "port", "user", "identityfile", "identitiesonly", "connecttimeout", "serveraliveinterval",
     "serveralivecountmax", "stricthostkeychecking", "userknownhostsfile", "globalknownhostsfile",
     "hostkeyalias", "checkhostip", "kexalgorithms", "ciphers", "macs", "hostkeyalgorithms",
     "pubkeyacceptedalgorithms", "pubkeyacceptedkeytypes", "requiredrsasize", "preferredauthentications",
     "passwordauthentication", "kbdinteractiveauthentication", "numberofpasswordprompts", "loglevel",
-    "batchmode", "addressfamily", "compression",
+    "batchmode", "addressfamily", "compression", "gssapiauthentication", "pubkeyauthentication",
+    "connectionattempts", "tcpkeepalive", "controlmaster", "controlpath", "controlpersist",
 })
 NOT_PLAIN_SSH = (
     "under --no-telnet only a plain `ssh [options] host` command is accepted; write a jump host "
     "as `proxy:` instead"
 )
+# What a word of a plain command may hold: no shell syntax at all, since a
+# hop's command is typed into the jump host's shell (`${IFS}`, `;`, `$(...)`).
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9@._:%+=,/\[\]~-]+")
+# An `-o` value may hold a blank between its key and its value.
+_PLAIN_OPTION_VALUE = re.compile(r"[A-Za-z0-9@._:%+=,/\[\]~ ^-]+")
+_PLAIN_HOST = re.compile(r"[A-Za-z0-9._:\[\]-]+")
+_SHELL_CHARACTERS = re.compile(r"[\s;|&$`<>()'\"\\*?{}!#]")
 
 
 def _plain_ssh_words(words: list[str], destinations: int) -> bool:
-    """Do these words hold only allowlisted ssh options, and exactly ``destinations`` destination(s) last?"""
+    """Do these words hold only allowlisted ssh options, and exactly ``destinations`` destination(s)?"""
     index = 0
     found = 0
     while index < len(words):
         word = words[index]
-        if found:
-            # Nothing after the destination: no remote command.
-            return False
-        if word in PLAIN_SSH_FLAGS or re.fullmatch(r"-v{1,3}", word):
-            index += 1
+        if word.startswith("-o"):
+            value = words[index + 1] if word == "-o" and index + 1 < len(words) else word[2:]
+            index += 2 if word == "-o" else 1
+            if not value or not _PLAIN_OPTION_VALUE.fullmatch(value):
+                return False
+            if _option_pair(value)[0].lower() not in PLAIN_SSH_OPTIONS:
+                return False
             continue
+        if not _PLAIN_WORD.fullmatch(word):
+            return False
         if word in PLAIN_SSH_VALUE_FLAGS:
-            if index + 1 >= len(words):
+            if index + 1 >= len(words) or not _PLAIN_WORD.fullmatch(words[index + 1]) \
+                    or words[index + 1].startswith("-"):
                 return False
             index += 2
             continue
-        if re.fullmatch(r"-[lpi]\S+", word):
+        if re.fullmatch(r"-[lpicm][^-]\S*", word):
             index += 1
             continue
-        if word == "-o" or word.startswith("-o"):
-            value = words[index + 1] if word == "-o" and index + 1 < len(words) else word[2:]
-            index += 2 if word == "-o" else 1
-            key = _option_pair(value)[0].lower() if value else ""
-            if key not in PLAIN_SSH_OPTIONS:
-                return False
-            continue
         if word.startswith("-"):
+            # A bundle of single-letter flags (`-qC`, `-4C`, `-tt`, `-vvv`).
+            if len(word) > 1 and all(letter in PLAIN_SSH_LETTERS for letter in word[1:]):
+                index += 1
+                continue
             return False
         found += 1
+        if found > destinations:
+            # A word after the destination that is no option: a remote command.
+            return False
         index += 1
     return found == destinations
 
@@ -5972,7 +5988,7 @@ def plain_ssh_command(command: str) -> bool:
         words = shlex.split(command or "")
     except ValueError:
         return False
-    if not words or words[0].rsplit("/", 1)[-1] != "ssh" or (words[0] != "ssh" and not words[0].endswith("/ssh")):
+    if not words or not (words[0] == "ssh" or (words[0].endswith("/ssh") and _PLAIN_WORD.fullmatch(words[0]))):
         return False
     return _plain_ssh_words(words[1:], 1)
 
@@ -5986,29 +6002,98 @@ def plain_ssh_options(options: str) -> bool:
     return _plain_ssh_words(words, 0)
 
 
-def not_plain_ssh(device) -> str | None:
-    """Under --no-telnet: where on the way to this device a command or ssh_options is not plain ssh, or None."""
-    holders = [(device, "its")]
-    devices = getattr(getattr(device, "testbed", None), "devices", None)
-    if hasattr(devices, "get"):
-        holders += [
-            (hop, f"the jump host {name}'s") for name in proxy_names(device) if (hop := devices.get(name)) is not None
-        ]
-    for holder, whose in holders:
-        for connection in _connections(holder).values():
-            if not hasattr(connection, "get"):
-                continue
-            command = connection.get("command")
-            if command and not plain_ssh_command(str(command)):
-                return f"{whose} connection command is not a plain ssh command"
-            options = connection.get("ssh_options")
-            if options and not plain_ssh_options(str(options)):
-                return f"{whose} ssh_options hold an option a plain ssh command does not take"
-    for entry in _connection_proxies(device):
-        command = entry.get("command") if hasattr(entry, "get") else None
-        if command and not plain_ssh_command(str(command)):
-            return "a hop's command in the testbed is not a plain ssh command"
+def _plain_username(value: Any) -> bool:
+    text = _plaintext(value) if value is not None else ""
+    return not text or (not text.startswith("-") and not _SHELL_CHARACTERS.search(text))
+
+
+def _plain_port(value: Any) -> bool:
+    if value is None or value == "":
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return 1 <= value <= 65535
+    text = str(value)
+    return text.isdigit() and text.isascii() and 1 <= int(text) <= 65535
+
+
+def _connection_problem(connection: Any) -> str | None:
+    """What in one connection block would reach the spawn line as more than a plain ssh."""
+    if not hasattr(connection, "get"):
+        return None
+    protocol = connection.get("protocol")
+    if protocol is not None and str(protocol) not in ("ssh", TELNET) and not connection.get("command"):
+        return "its connection's `protocol:` is neither `ssh` nor `telnet`"
+    command = connection.get("command")
+    if command and not plain_ssh_command(str(command)):
+        return "its connection command is not a plain ssh command"
+    options = connection.get("ssh_options")
+    if options and not plain_ssh_options(str(options)):
+        return "its ssh_options hold an option a plain ssh command does not take"
+    if not _plain_port(connection.get("port")):
+        return "its connection's `port:` is not a port number"
+    for key in ("ip", "host"):
+        value = connection.get(key)
+        if value is not None and str(value) and not _PLAIN_HOST.fullmatch(str(value)):
+            return f"its connection's `{key}:` is not an address or a hostname"
+    if not _plain_username(connection.get("username")):
+        return "a username on its connection is not a plain one"
     return None
+
+
+def _holder_problem(holder, seen: frozenset[str]) -> str | None:
+    """Everything on the way to ``holder``, it included, held to the plain-ssh rule, hops recursively."""
+    whose = f"the jump host {getattr(holder, 'name', '')}'s" if seen else "its"
+    credentials = getattr(holder, "credentials", None) or {}
+    for credential in list(getattr(credentials, "values", list)() or []):
+        if hasattr(credential, "get") and not _plain_username(credential.get("username")):
+            return f"{whose} username is not a plain one (a blank, a leading `-` or shell syntax)"
+    connections = _connections(holder)
+    decided = cli_connection_name(holder) if (connection_decided(holder) if not seen else _defaults_via(holder)) else None
+    checked = {decided: connections[decided]} if decided in connections else connections
+    for connection in checked.values():
+        problem = _connection_problem(connection)
+        if problem:
+            return problem.replace("its", whose, 1)
+        proxy = connection.get("proxy") if hasattr(connection, "get") else None
+        entries = proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else [])
+        for entry in entries:
+            if hasattr(entry, "get"):
+                if set(entry) - {"device", "command"}:
+                    return f"a hop on the way to {getattr(holder, 'name', 'it')} sets more than `device:` and `command:`"
+                command = entry.get("command")
+                if command and not plain_ssh_command(str(command)):
+                    return "a hop's command in the testbed is not a plain ssh command"
+    devices = getattr(getattr(holder, "testbed", None), "devices", None)
+    if hasattr(devices, "get"):
+        names = [
+            name for connection in checked.values() for name in _proxy_names_of(connection)
+        ]
+        for name in names:
+            hop = devices.get(name)
+            if hop is None or name in seen:
+                continue
+            problem = _holder_problem(hop, seen | {str(getattr(holder, "name", "")), name})
+            if problem:
+                return problem
+    return None
+
+
+def _proxy_names_of(connection: Any) -> list[str]:
+    proxy = connection.get("proxy") if hasattr(connection, "get") else None
+    entries = proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else [])
+    names = []
+    for entry in entries:
+        name = entry.get("device") if hasattr(entry, "get") else entry if isinstance(entry, str) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def not_plain_ssh(device) -> str | None:
+    """Under --no-telnet: what on the way to this device is more than a plain ssh, or None."""
+    return _holder_problem(device, frozenset())
 
 
 def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
@@ -6025,7 +6110,7 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
     command = connection.get("command")
     if command:
         # A literal command is what is spawned, whatever `protocol:` says.
-        if is_clear_text_command(str(command)):
+        if not plain_ssh_command(str(command)) and is_clear_text_command(str(command)):
             return "its connection command is a telnet command"
     elif str(connection.get("protocol") or "").lower() == TELNET:
         return "its block in the testbed says `protocol: telnet`"
@@ -6033,7 +6118,8 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
         # Nothing names the connection, so unicon may use any of them.
         return "a connection unicon may log in over is telnet in the testbed"
     for entry in _connection_proxies(device):
-        if hasattr(entry, "get") and is_clear_text_command(str(entry.get("command") or "")):
+        hop_command = str(entry.get("command") or "") if hasattr(entry, "get") else ""
+        if hop_command and not plain_ssh_command(hop_command) and is_clear_text_command(hop_command):
             return "a hop on the way to it is a telnet command in the testbed"
     devices = getattr(getattr(device, "testbed", None), "devices", None)
     if hasattr(devices, "get"):
@@ -6182,7 +6268,7 @@ def _telnet_declared(connection: Any) -> bool:
         return False
     command = connection.get("command")
     if command:
-        return is_clear_text_command(str(command))
+        return not plain_ssh_command(str(command)) and is_clear_text_command(str(command))
     return str(connection.get("protocol") or "").lower() == TELNET
 
 
@@ -10282,8 +10368,12 @@ class Snapshot:
         named = held | set(unfinished) | set(unaccounted) | {
             str(name) for name in self.manifest.get("requested_aliases") or {}
         }
+        from netstate.runreport import testbed_device_names
+
+        live = testbed_device_names(str(self.manifest.get("testbed") or ""))
         for name in dict.fromkeys(str(name) for name in self.manifest.get("devices_never_collected") or []):
-            if name not in named:
+            # One taken out of the testbed since is no gap of the estate any more.
+            if name not in named and (live is None or name in live):
                 gaps.append(f"{name}: in the testbed, never collected by any run")
         return gaps
 

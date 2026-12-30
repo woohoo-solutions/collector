@@ -132,10 +132,14 @@ Things to know:
   column whose cells are all hostname-like and all different. A headed
   column that is not headed as the name never names the devices: they are
   named by their addresses, and `init` says to add a header named `name`.
-  Where two columns qualify, `init` refuses and writes nothing. A column
-  whose header names a credential (in English, German or Serbian) is never
-  read as a name. A row whose name cell is empty is named after its address;
-  no other cell of a row is ever its name.
+  Where two columns qualify, or the rows of a headerless sheet put their
+  names in different columns, `init` refuses and writes nothing. In a sheet
+  with a header row, only a column under a name header names devices. A
+  name cell that is empty, or holds `N/A`, `-`, `unknown`, an address, a
+  subnet or an OS word, is named after its address; no other cell of a row
+  is ever its name. (Known: where a row's address cell is empty, a valid
+  IPv4 address in another cell, a credential's included, is taken as the
+  device's address, as in 0.5.0.)
 - An address the file lists as telnet is asked on TCP/22 first like every
   other, and is written as ssh where SSH answers; the difference is
   printed.
@@ -225,11 +229,10 @@ reached. The file as it was is kept as a backup
 and every change is printed. `--no-finalize` switches this off.
 
 The `finalize` command does the same from runs already on disk, and
-additionally comments out (never deletes) each device that was not reached,
-with the reason. A device whose failure was this machine's or the run's own
-(no `ssh` or `telnet` program, no login loaded, a host key refused with
-nobody to ask, `--no-telnet`, an internal error, an interrupt, an unusable
-block) is left as it is. `finalize --dry-run` shows the changes and writes nothing.
+additionally comments out (never deletes) each device that failed for a
+reason of its own (not reached, a refused login, a changed host key), with
+the reason. A device whose failure was this machine's or the run's own
+(no `ssh` or `telnet` program, no login loaded, a host key refused with nobody to ask, a key that could not be read and pinned, the jump host's own client refusing the key, a login that ended at the jump host, `--no-telnet`, an internal error, an interrupt, an unusable block) is left as it is. `finalize --dry-run` shows the changes and writes nothing.
 
 ### 3. `collect --retry-failed`
 
@@ -502,7 +505,7 @@ The one gap, accepted for speed: a device or jump host that takes longer than th
 |---|---|---|
 | Devices collected in parallel | 5 | `--workers` |
 | Least time between two login starts | 1 s | `--login-interval` |
-| How long a login with no password prompt yet holds back the next with its credential | 20 s | `--login-hold` |
+| How long a login with no password prompt yet holds back the next with its credential, and the next through the same jump host (above 0) | 20 s | `--login-hold` |
 | Further attempts after a transient connect failure | 2 | `--connect-retries` |
 | Sessions open through one jump host | 3 | `--jump-host-sessions` |
 | Time to establish a session | 90 s | `--connect-timeout` |
@@ -624,7 +627,7 @@ devices as a list that pastes into `--devices`:
 | `telnet-off` | the testbed reaches the device over Telnet and the run has `--no-telnet`: nothing was sent to it |
 | `no-client` | no `ssh` or `telnet` program on this machine |
 | `testbed` | the device's block in the testbed cannot be used |
-| `never-collected` | in the testbed, collected by no run behind a merged result (added after the whole run); retry |
+| `never-collected` | in the testbed, collected by no run behind a merged result (added after the whole run, and left out by a retry's `--devices`); retry. One taken out of the testbed since is not counted |
 | `interrupted` | the run was stopped before this device |
 | `internal`, `other` | send a support bundle |
 | `session-lost`, `command-timeout`, `command-failed` | logged in, but not every command was collected |

@@ -118,14 +118,13 @@ account:
   `protocol`.
 - **Standalone `finalize` comments out a device only for its own
   failure.** A device that failed for this machine's or the run's own reason
-  (no `ssh` or `telnet` program, no login loaded, a host key refused with
-  nobody to ask, `--no-telnet`, an internal error, an interrupt, an unusable
-  block) is left as it is.
+  (no `ssh` or `telnet` program, no login loaded, a host key refused with nobody to ask, a key that could not be read and pinned, the jump host's own client refusing the key, a login that ended at the jump host, `--no-telnet`, an internal error, an interrupt, an unusable block) is left as it is.
 - **A retry reports what is still missing.** A device added to the testbed
   after the whole run is collected by the next retry straight away and
   named; where that retry was limited by `--devices`, the merged result
   names it `never-collected` and counts it as not collected. One removed
-  from the testbed since is no gap any more. A retry exits
+  from the testbed since is no gap any more, in the summary, failures.txt
+  and an export, also where the retry finds nothing else to do. A retry exits
   0 only when the merged result is the whole estate: `--retry-failed
   --devices` that leaves nothing to retry names the devices that still need
   one and exits 1; a run whose only gaps are privilege gaps is partial
@@ -171,7 +170,8 @@ account:
   prompt holds its place until its verdict; one that has not gives it up
   after the hold, as before, so silent addresses do not stall the rest. The
   accepted gap: a device or jump host that takes longer than the hold (20 s,
-  the new `collect --login-hold`) to show its password prompt can let a
+  the new `collect --login-hold`, above 0, which also sets how long a login
+  through a jump host holds back the next one there) to show its password prompt can let a
   third login, or more, reach the prompt before the first refusal is
   counted; raise `--login-hold` for such estates.
 - **A sheet's name column, or a refusal**: the column whose whole header is
@@ -208,9 +208,12 @@ account:
   rewrite; a comment instead. A testbed written by `init` from a sheet may
   name a device differently (by address, where 0.5.0 took another cell).
 - **Exit codes**: the values are unchanged; `collect --retry-failed` exits
-  1 in the three cases above where 0.5.0 exited 0 (or 3).
+  1 in four cases where 0.5.0 exited 0 (or 3): a `--devices` filter that
+  left nothing to retry, a run whose only gaps are privilege gaps, a merge
+  that failed, and a device added to the testbed that a `--devices`-limited
+  retry did not collect.
 - **Flags**: `init --yes` (sweep more than a /16 without asking) and
-  `collect --login-hold SEC` are new. None removed.
+  `collect --login-hold SEC` (above 0) are new. None removed.
 - **State files**: `known_hosts`, `testbed.settings.yaml` and the estate
   database are unchanged.
 - **For programs that use the engine**: `login_dialog()` takes

@@ -275,9 +275,10 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--login-interval", type=_pause, default=DEFAULT_LOGIN_INTERVAL, metavar="SEC",
                          help="least time between two login starts, across all workers "
                               f"(default: {DEFAULT_LOGIN_INTERVAL:g}; 0 starts them as workers are free)")
-    collect.add_argument("--login-hold", type=_pause, default=DEFAULT_LOGIN_HOLD, metavar="SEC",
+    collect.add_argument("--login-hold", type=_hold, default=DEFAULT_LOGIN_HOLD, metavar="SEC",
                          help="how long a login that has not yet shown a password prompt keeps the next "
-                              "one with its credential waiting; raise it for devices slow to ask "
+                              "one with its credential waiting, and the next login through the same jump "
+                              "host; raise it for devices slow to ask. Above 0 "
                               f"(default: {DEFAULT_LOGIN_HOLD:g})")
     collect.add_argument("--connect-retries", type=int, default=DEFAULT_CONNECT_RETRIES, metavar="N",
                          help="further attempts at a device whose connect failed in a transient way "
@@ -404,6 +405,17 @@ def _seconds(value: str) -> float:
         seconds = float(value)
     except ValueError:
         seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {value!r}")
+    return seconds
+
+
+def _hold(value: str) -> float:
+    """--login-hold: a number of seconds above 0 (0 would hold a login's place for ever)."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
     if not 0 < seconds < float("inf"):
         raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {value!r}")
     return seconds
@@ -1145,7 +1157,11 @@ def _collect(args: argparse.Namespace) -> int:
                      f"again (see {base.root / runreport.FAILURES_NAME}).")
                 _out(f"Next: {_command_line('export', _base_flag(args))}")
                 return EXIT_PARTIAL
-            _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
+            left = [name for name in base.manifest.get("devices_never_collected") or []
+                    if testbed.devices and name not in testbed.devices]
+            _out(f"Nothing to retry: every device of {base.snapshot_id} was collected"
+                 + (f", and {', '.join(left)}, which no run collected, has left {testbed.path}" if left else "")
+                 + ".")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
             return EXIT_COMPLETE
         names, gone = merge.current_names(wanted, set(testbed.devices), testbed.text) if testbed.devices else \
@@ -1268,7 +1284,7 @@ def _collect(args: argparse.Namespace) -> int:
 
     resilience = Resilience.collector(
         login_interval=max(0.0, args.login_interval),
-        login_hold=max(0.0, args.login_hold),
+        login_hold=args.login_hold,
         connect_retries=max(0, args.connect_retries),
         jump_host_sessions=args.jump_host_sessions,
     )

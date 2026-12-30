@@ -232,6 +232,38 @@ class RefuseWhenUnsure(SheetTestCase):
         self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", ""])
 
 
+class NoRowTakesAnotherColumnsCell(SheetTestCase):
+    """Round 5: a headerless sheet whose rows put a name in different columns is refused."""
+
+    def test_the_password_beside_an_empty_name_is_not_a_name(self):
+        path = self.write("h.csv", "240.10.0.1,zg-core-01,\n240.10.0.2,,Secr3tPw\n")
+        with self.assertRaises(inventory.InventoryError):
+            inventory.read_hosts(path)
+
+    def test_a_hand_kept_text_list_keeps_each_rows_one_name(self):
+        path = self.write("hosts.txt", "R1;240.10.0.11\n240.10.0.12;R2\n;R3;240.10.0.13\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["R1", "R2", "R3"])
+
+    def test_a_headerless_sheet_with_its_names_in_one_column(self):
+        path = self.write("h.csv", "240.10.0.1,zg-core-01\n240.10.0.2,zg-core-02\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["zg-core-01", "zg-core-02"])
+
+
+class ACellThatSaysNoNameIsNoName(SheetTestCase):
+    """Round 5: under a name header, N/A, '-', an address, a subnet or an OS word is the address placeholder."""
+
+    def test_placeholder_cells(self):
+        for cell in ("N/A", "n/a", "na", "none", "null", "-", "--", "?", "TBD", "unknown", "2001:db8::1",
+                     "240.10.1.0/24", "ios", "ssh", "-x"):
+            with self.subTest(cell=cell):
+                path = self.write("p.csv", f"Hostname,IP\n{cell},240.10.0.1\npe-2,240.10.0.2\n")
+                self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", "pe-2"])
+
+    def test_a_name_with_spaces_is_kept(self):
+        path = self.write("p.csv", "Hostname,IP\nPE Zagreb 1,240.10.0.1\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["PE Zagreb 1"])
+
+
 class ARowLeftOutIsNotPrintedWhole(SheetTestCase):
     def test_the_password_cell_is_not_in_the_warning(self):
         path = self.write("d.csv", "Mgmt IP,Gateway,Hostname,Password\n192.0.2.11,192.0.2.1,pe-1,Zg7pass01\n,192.0.2.1,pe-2,Ri8pass02\n")
@@ -288,6 +320,17 @@ class ASweepWiderThanASlash16IsAskedFor(unittest.TestCase):
         from netstate import cli
         args = cli.build_parser().parse_args(["init", "--subnet", "240.0.0.0/15", "--yes"])
         self.assertTrue(cli._init_request(args, False).large_sweep)
+
+
+class TheLoginHoldIsAboveZero(unittest.TestCase):
+    def test_zero_is_refused(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from netstate import cli
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["collect", "--login-hold", "0"])
+        self.assertEqual(cli.build_parser().parse_args(["collect", "--login-hold", "45"]).login_hold, 45.0)
 
 
 class TheCrawlFenceIsReadAsStrictlyAsASweep(unittest.TestCase):

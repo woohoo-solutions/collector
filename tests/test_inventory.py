@@ -302,7 +302,9 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         return path
 
     def test_a_headerless_list_of_ragged_rows_reads_the_one_address_in_each(self):
-        path = self.write("ips.csv", "R1;192.0.2.11\n192.0.2.12;R2\n;R3;192.0.2.13\n")
+        # A hand-kept text list (0.5.1: a CSV or a sheet like it is refused,
+        # as the release tests for init show).
+        path = self.write("ips.txt", "R1;192.0.2.11\n192.0.2.12;R2\n;R3;192.0.2.13\n")
         hosts = inventory.read_hosts(path)
         self.assertEqual([(h.address, h.name) for h in hosts],
                          [("192.0.2.11", "R1"), ("192.0.2.12", "R2"), ("192.0.2.13", "R3")])

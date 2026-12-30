@@ -6037,12 +6037,21 @@ def _usernames(holder: Any) -> list[Any]:
             from_credentials(connection.get("credentials") or {})
             found.append(connection.get("username"))
     testbed = getattr(holder, "testbed", None)
+    # pyATS fills `tacacs.username` with this machine's login name where the
+    # testbed sets none; that one is no username of the testbed's (a local
+    # `CORP\\jdoe` refused every device), and unicon does not choose it over a
+    # credential the testbed gives.
+    import getpass
+
+    try:
+        local = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no local name to compare
+        local = ""
     for owner in (holder, testbed):
         tacacs = getattr(owner, "tacacs", None)
-        if hasattr(tacacs, "get"):
-            found.append(tacacs.get("username"))
-        elif tacacs is not None:
-            found.append(getattr(tacacs, "username", None))
+        value = tacacs.get("username") if hasattr(tacacs, "get") else getattr(tacacs, "username", None)
+        if value is not None and str(_plaintext(value) or value) != local:
+            found.append(value)
     if testbed is not None:
         from_credentials(getattr(testbed, "credentials", None) or {})
     return found
@@ -6086,13 +6095,37 @@ def _connection_problem(connection: Any) -> str | None:
     return None
 
 
-def _cli_connections(connections: dict[str, Any]) -> dict[str, Any]:
-    """The connections unicon logs in over: a `netconf:` or `rest:` one with its own class is not one."""
-    return {
-        name: entry for name, entry in connections.items()
-        if not hasattr(entry, "get") or str(entry.get("class") or "unicon.Unicon").split(".")[0] == "unicon"
-        or "Unicon" in str(entry.get("class") or "")
-    }
+def _spawnable(connections: dict[str, Any]) -> dict[str, Any]:
+    """The connections unicon may spawn a line for: all but an API block (`protocol: netconf`,
+    `https` and the like, with no command).
+
+    By what the block says, never by its `class:`: pyATS has made the class an
+    object by now, and unicon builds the spawn line of an HA member or a hop
+    whatever class it names (round 6's class test let those through).
+    """
+    def spawned(entry: Any) -> bool:
+        if not hasattr(entry, "get") or entry.get("command"):
+            return True
+        # unicon spawns whatever program `protocol:` names (`nc` among them),
+        # so only a protocol no CLI session speaks sets a block aside.
+        return str(entry.get("protocol") or "") not in NOT_A_CLI_PROTOCOL
+
+    return {name: entry for name, entry in connections.items() if spawned(entry)}
+
+
+# The protocols of a connection block for an API, not a CLI: unicon spawns no
+# line for them. Exactly as written; anything else is checked.
+NOT_A_CLI_PROTOCOL = frozenset({"netconf", "https", "http", "restconf", "rest", "grpc", "gnmi"})
+
+
+def _members(device) -> list[str]:
+    """The connections `connections: defaults: connections: [a, b]` names, if any."""
+    try:
+        defaults = device.connections.get(CONNECTION_DEFAULTS)
+    except Exception:  # noqa: BLE001 - no defaults block is the ordinary case
+        return []
+    listed = defaults.get("connections") if hasattr(defaults, "get") else None
+    return [str(name) for name in listed] if isinstance(listed, (list, tuple)) else []
 
 
 def _holder_problem(holder, seen: frozenset[str]) -> str | None:
@@ -6101,9 +6134,13 @@ def _holder_problem(holder, seen: frozenset[str]) -> str | None:
     for username in _usernames(holder):
         if not _plain_username(username):
             return f"{whose} username is not a plain one (a blank, a leading `-`, shell syntax or a control character)"
-    connections = _cli_connections(_connections(holder))
-    decided = cli_connection_name(holder) if (connection_decided(holder) if not seen else _defaults_via(holder)) else None
-    checked = {decided: connections[decided]} if decided in connections else connections
+    connections = _spawnable(_connections(holder))
+    checked = connections
+    if not seen and connection_decided(holder) and not _members(holder):
+        # The device's one decided connection; a jump host's, and the members
+        # of an HA pair, are all checked: unicon chooses those itself.
+        decided = cli_connection_name(holder)
+        checked = {decided: connections[decided]} if decided in connections else connections
     for connection in checked.values():
         problem = _connection_problem(connection)
         if problem:
@@ -6118,17 +6155,18 @@ def _holder_problem(holder, seen: frozenset[str]) -> str | None:
                 if command and not plain_ssh_command(str(command)):
                     return "a hop's command in the testbed is not a plain ssh command"
     devices = getattr(getattr(holder, "testbed", None), "devices", None)
-    if hasattr(devices, "get"):
-        names = [
-            name for connection in checked.values() for name in _proxy_names_of(connection)
-        ]
-        for name in names:
-            hop = devices.get(name)
-            if hop is None or name in seen:
-                continue
-            problem = _holder_problem(hop, seen | {str(getattr(holder, "name", "")), name})
-            if problem:
-                return problem
+    names = [name for connection in checked.values() for name in _proxy_names_of(connection)]
+    for name in names if hasattr(devices, "get") else []:
+        hop = devices.get(name)
+        if hop is None:
+            # A proxy that is no device of the testbed (a `servers:` entry):
+            # nothing here can read or hold it.
+            return f"its jump host {name} is not a device of the testbed; write the jump host as a device in the testbed"
+        if name in seen:
+            continue
+        problem = _holder_problem(hop, seen | {str(getattr(holder, "name", "")), name})
+        if problem:
+            return problem
     return None
 
 
@@ -6141,6 +6179,21 @@ def _proxy_names_of(connection: Any) -> list[str]:
         if isinstance(name, str) and name:
             names.append(name)
     return names
+
+
+def proxy_not_a_device(device) -> str | None:
+    """A jump host on the way that is no device of the testbed (a `servers:` entry), or None.
+
+    unicon logs in to such a hop with a line of its own, which carries
+    neither the estate's pinned host keys nor anything this run can check.
+    """
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    if not hasattr(devices, "get"):
+        return None
+    for name in proxy_names(device):
+        if devices.get(name) is None:
+            return name
+    return None
 
 
 def not_plain_ssh(device) -> str | None:
@@ -6166,8 +6219,10 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             return "its connection command is a telnet command"
     elif str(connection.get("protocol") or "").lower() == TELNET:
         return "its block in the testbed says `protocol: telnet`"
-    if not connection_decided(device) and any(
-        _telnet_declared(entry) for entry in _cli_connections(_connections(device)).values()
+    if (not connection_decided(device) or _members(device)) and any(
+        # Nothing names the connection, or `defaults: connections:` names
+        # several: unicon may use any of them.
+        _telnet_declared(entry) for entry in _spawnable(_connections(device)).values()
     ):
         # Nothing names the connection, so unicon may use any of them.
         return "a connection unicon may log in over is telnet in the testbed"
@@ -6188,7 +6243,7 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             # no via for a proxy, and a `cli` beside a telnet `a:` was no
             # proof (0.5.1's second cut let `a:` carry the jump password).
             if declared_telnet(hop, seen | {name}) or (not _defaults_via(hop) and any(
-                _telnet_declared(entry) for entry in _cli_connections(_connections(hop)).values()
+                _telnet_declared(entry) for entry in _spawnable(_connections(hop)).values()
             )):
                 return f"the jump host {name} is logged into over telnet"
     return None
@@ -6525,6 +6580,16 @@ def _run_device(
         )
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
+        return outcome
+    outside = proxy_not_a_device(device)
+    if outside is not None:
+        outcome.error = (
+            f"not logged into: its jump host {outside} is not a device of the testbed (a `servers:` "
+            f"entry), and the Collector cannot hold that hop to the estate's pinned host keys; write the "
+            f"jump host as a device in the testbed. Nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TESTBED
+        log.warning("%s: %s", device.name, outcome.error)
         return outcome
     if no_telnet:
         unplain = not_plain_ssh(device)

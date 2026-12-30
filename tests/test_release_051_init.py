@@ -289,11 +289,16 @@ class AnUnheadedColumnInAHeadedSheetNamesNothing(SheetTestCase):
         with self.assertRaises(inventory.InventoryError) as raised:
             inventory.read_hosts(path)
         self.assertIn("save the list as .txt", str(raised.exception))
+        # Round 7: not the header advice, which would lose R2 and R3.
+        self.assertNotIn("Add a header named", str(raised.exception))
 
 
 class SheetErrorsAndFillerAreNoNames(SheetTestCase):
     def test_under_a_name_header(self):
-        for cell in ("#N/A", "#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#NULL!", "(blank)", "—-", "0", "1", "...", "***"):
+        for cell in ("#N/A", "#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#NULL!", "(blank)", "—-", "0", "1", "...", "***",
+                     # Round 7: what pandas and people write for an empty cell.
+                     "nan", "TBA", "x", "(empty)", "empty", "<blank>", "[blank]", "( blank )", "N/A.",
+                     "#GETTING_DATA", "pending", "2960"):
             with self.subTest(cell=cell):
                 path = self.write("e.csv", f"Hostname,IP\n{cell},240.10.0.1\npe-2,240.10.0.2\n")
                 self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", "pe-2"])

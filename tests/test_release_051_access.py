@@ -399,6 +399,74 @@ class NoTelnetRound6(LadderTestCase):
                 self.assertTrue(collector.plain_ssh_command(command))
 
 
+class NoTelnetRound7(LadderTestCase):
+    """Round 7: a connection's class never exempts it; a servers: proxy; pyATS's default tacacs name."""
+
+    refused = NoTelnetHoldsEveryFieldOfTheSpawnLine.refused
+
+    def test_no_class_exempts_a_connection(self):
+        for b in (
+            {"class": "rest.connector.Rest", "protocol": "telnet", "ip": "127.0.0.6"},
+            {"class": "unicon.plugins.iosxe.IosXESingleRpConnection", "protocol": "telnet", "ip": "127.0.0.6"},
+            {"class": "yang.connector.Netconf", "protocol": "ssh", "ip": ADDRESS, "ssh_options": "-W 127.0.0.6:23"},
+            {"class": object, "protocol": "nc", "ip": "127.0.0.6"},
+        ):
+            with self.subTest(b=b):
+                device = self.device("sw-1#\n")
+                device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS}, "b": b}
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_ha_members_named_by_the_defaults(self):
+        device = self.device("sw-1#\n")
+        device.connections = {
+            "defaults": {"connections": ["p", "q"]},
+            "cli": {"protocol": "ssh", "ip": ADDRESS},
+            "p": {"protocol": "ssh", "ip": ADDRESS}, "q": {"protocol": "telnet", "ip": "127.0.0.6"},
+        }
+        outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_a_jump_hosts_every_connection_whatever_its_class(self):
+        from types import SimpleNamespace
+        hop = SimpleNamespace(name="jumphost", credentials={}, connections={
+            "cli": {"class": "rest.connector.Rest", "protocol": "ssh", "ip": "192.0.2.9", "ssh_options": "-W 127.0.0.6:23"},
+        })
+        testbed = SimpleNamespace(devices={"jumphost": hop}, custom={})
+        self.refused({"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"}, testbed=testbed)
+
+    def test_an_api_block_is_set_aside(self):
+        device = self.device("sw-1#\n")
+        device.connections = {
+            "a": {"protocol": "ssh", "ip": ADDRESS}, "b": {"protocol": "ssh", "ip": "192.0.2.13"},
+            "netconf": {"class": "yang.connector.Netconf", "protocol": "netconf", "ip": ADDRESS, "port": 830},
+            "rest": {"class": "rest.connector.Rest", "protocol": "https", "ip": ADDRESS},
+        }
+        outcome = self.collect(device, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_a_servers_entry_as_a_proxy_is_refused_in_every_run(self):
+        from types import SimpleNamespace
+        testbed = SimpleNamespace(devices={}, custom={}, servers={"srv": {"address": "127.0.0.5"}})
+        for flags in ({}, {"no_telnet": True}):
+            with self.subTest(flags=flags):
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "srv"},
+                                     testbed=testbed)
+                outcome = self.collect(device, **flags)
+                self.assertEqual(device.commands, [])
+                self.assertIn("write the jump host as a device in the testbed", outcome.error)
+
+    def test_pyats_default_tacacs_name_is_not_read(self):
+        import getpass
+        from types import SimpleNamespace
+        from unittest import mock
+        with mock.patch.object(getpass, "getuser", return_value="CORP\\jdoe"):
+            device = self.device("sw-1#\n", testbed=SimpleNamespace(devices={}, custom={}, tacacs={"username": "CORP\\jdoe"}))
+            device.tacacs = {"username": "CORP\\jdoe"}
+            outcome = self.collect(device, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
     """A host key whose signature does not verify is refused like a changed key: no relay, no telnet.
 

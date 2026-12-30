@@ -459,17 +459,18 @@ def _hand_kept_list(source: str) -> bool:
 # What a cell under a name header holds where nobody wrote the device's name:
 # it is no name, and the device is named by its address until finalize
 # renames it to the hostname it reports.
+# Compared after casefolding and taking out blanks, brackets and punctuation:
+# `N/A.`, `( blank )`, `<blank>`, `[blank]` and `-` are all one of these.
 _NO_NAME = frozenset({
-    "n/a", "na", "none", "null", "-", "--", "?", "tbd", "unknown", "nil", "n.a.", "", "(blank)", "blank",
+    "", "na", "nan", "none", "null", "nil", "tba", "tbd", "x", "empty", "blank", "unknown", "pending",
 })
-# An error Excel writes where a formula failed: `#N/A`, `#REF!`, `#VALUE!`.
-_SHEET_ERROR = re.compile(r"^#[A-Z0-9/]+[!?]?$|^#N/A$", re.IGNORECASE)
 
 
 def _named_cell(text: str) -> str:
     """The name a cell under a name header gives, or "" where it gives none."""
+    normalised = re.sub(r"[\W_]+", "", text.casefold())
     if (
-        text.strip().lower() in _NO_NAME or text.startswith("-") or _SHEET_ERROR.match(text.strip())
+        normalised in _NO_NAME or text.startswith("-") or text.strip().startswith("#")
         or not any(character.isalpha() for character in text) or _valid_address(text)
         or _valid_network(text) is not None or _is_ipv6(text) or _os_of(text) or _protocol_of(text)
     ):
@@ -477,11 +478,11 @@ def _named_cell(text: str) -> str:
     return text
 
 
-def _refuse_names(source: str, header: Sequence[str], why: str) -> AmbiguousNameColumn:
+def _refuse_names(source: str, header: Sequence[str], why: str, advice: bool = True) -> AmbiguousNameColumn:
     titles = ", ".join(repr(title) for title in header if title) or "no header row"
     return AmbiguousNameColumn(
         f"{source or 'the inventory'}: {why}, so no name is guessed and nothing is written "
-        f"(columns: {titles}). Add a header named `name` above the device-name column"
+        f"(columns: {titles})" + (". Add a header named `name` above the device-name column" if advice else "")
     )
 
 
@@ -549,6 +550,7 @@ def _choose_name_column(
                     "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
                     + " could each be the devices' names (put each name in the same column, or save "
                     "the list as .txt, where each row's one name is read wherever it stands)",
+                    advice=several,
                 )
             columns.ragged = tuple(qualified)
         elif qualified:

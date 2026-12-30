@@ -150,12 +150,22 @@ class EveryAddressIsAskedOnBothPorts(unittest.TestCase):
             found = survey(["192.0.2.0/30"])
         self.assertEqual((found.hosts, found.probed, found.count(TIMED_OUT)), ([], 2, 2))
 
-    def test_a_device_listed_as_telnet_is_asked_on_23_first(self):
+    def test_a_device_listed_as_telnet_that_answers_ssh_is_written_as_ssh(self):
+        # 0.5.1: SSH is asked first for every address. 0.5.0 asked a listed
+        # telnet device TCP/23 first and wrote it as telnet with SSH answering.
         probe = answers({("192.0.2.7", 22): OPEN, ("192.0.2.7", 23): OPEN})
+        with mock.patch.object(inventory, "probe_outcome", probe):
+            found = survey(listed=[Host("192.0.2.7", protocol="telnet", listed_protocol="telnet")])
+        (host,) = found.hosts
+        self.assertEqual((host.protocol, host.port), ("", 22))
+        self.assertEqual(probe.asked, [("192.0.2.7", 22)])
+        self.assertIn("listed as telnet and answered on TCP/22; it is written as ssh", found.disagreements[0])
+
+    def test_a_device_listed_as_telnet_with_no_ssh_is_written_as_telnet(self):
+        probe = answers({("192.0.2.7", 23): OPEN})
         with mock.patch.object(inventory, "probe_outcome", probe):
             (host,) = survey(listed=[Host("192.0.2.7", protocol="telnet", listed_protocol="telnet")]).hosts
         self.assertEqual((host.protocol, host.port), ("telnet", 23))
-        self.assertEqual(probe.asked, [("192.0.2.7", 23)])
 
     def test_a_list_that_names_the_wrong_protocol_loses_to_what_answered(self):
         probe = answers({("192.0.2.7", 22): OPEN, ("192.0.2.8", 23): OPEN})
@@ -168,7 +178,7 @@ class EveryAddressIsAskedOnBothPorts(unittest.TestCase):
         self.assertEqual([(h.address, h.protocol, h.port) for h in found.hosts],
                          [("192.0.2.7", "", 22), ("192.0.2.8", "telnet", 23)])
         self.assertEqual(len(found.disagreements), 2)
-        self.assertIn("192.0.2.7 is listed as telnet and answered only on TCP/22", found.disagreements[0])
+        self.assertIn("192.0.2.7 is listed as telnet and answered on TCP/22", found.disagreements[0])
 
     def test_an_address_both_listed_and_in_a_swept_subnet_is_asked_once(self):
         probe = answers({("192.0.2.1", 22): OPEN})

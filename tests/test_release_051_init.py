@@ -6,11 +6,117 @@ documentation ranges; nothing here opens a connection.
 
 from __future__ import annotations
 
+import logging
 import os
+import shutil
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 from unittest import mock
 
-from netstate import collector, credentials
+from netstate import collector, credentials, inventory
+
+
+class SheetTestCase(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.directory / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def xlsx(self, name: str, rows: list[list[str | None]]) -> Path:
+        def cell(ref: str, text: str) -> str:
+            return f'<c r="{ref}" t="inlineStr"><is><t>{text}</t></is></c>'
+
+        xml = "".join(
+            f'<row r="{number}">'
+            + "".join(cell(f"{'ABCD'[column]}{number}", text) for column, text in enumerate(row) if text)
+            + "</row>"
+            for number, row in enumerate(rows, 1)
+        )
+        path = self.directory / name
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f"<sheetData>{xml}</sheetData></worksheet>",
+            )
+        return path
+
+
+class APasswordColumnNeverNamesADevice(SheetTestCase):
+    """`init --addresses`: a sheet's password column was taken for the devices' names."""
+
+    PASSWORDS = ("Zg7pass01", "Ri8pass02")
+
+    def assertNoPassword(self, hosts):
+        for host in hosts:
+            self.assertNotIn(host.name, self.PASSWORDS)
+
+    def test_names_with_spaces_do_not_hand_the_name_to_the_password(self):
+        path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,PE Zagreb 1,Zg7pass01\n192.0.2.12,PE Rijeka 1,Ri8pass02\n")
+        hosts = inventory.read_hosts(path)
+        self.assertEqual([host.address for host in hosts], ["192.0.2.11", "192.0.2.12"])
+        self.assertNoPassword(hosts)
+        self.assertEqual([host.name for host in hosts], ["", ""])
+
+    def test_an_empty_name_cell_is_named_by_its_address(self):
+        path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,pe-zagreb-1,Zg7pass01\n192.0.2.12,,Ri8pass02\n")
+        hosts = inventory.read_hosts(path)
+        self.assertEqual([host.name for host in hosts], ["pe-zagreb-1", ""])
+
+    def test_the_same_from_a_workbook(self):
+        path = self.xlsx("c.xlsx", [
+            ["Mgmt IP", "Router", "Username", "Password"],
+            ["192.0.2.11", "pe-zagreb-1", "netops", "Zg7pass01"],
+            ["192.0.2.12", None, "netops", "Ri8pass02"],
+        ])
+        hosts = inventory.read_hosts(path)
+        self.assertEqual([host.name for host in hosts], ["pe-zagreb-1", ""])
+
+    def test_every_spelling_of_a_credential_header(self):
+        for title in ("Password", "PWD", "enable secret", "SNMP community", "Login", "PSK", "Pass", "user name"):
+            with self.subTest(title=title):
+                path = self.write("c.csv", f"IP,{title}\n192.0.2.11,Zg7pass01\n192.0.2.12,Ri8pass02\n")
+                self.assertNoPassword(inventory.read_hosts(path))
+
+    def test_a_headerless_sheet_with_two_unique_columns_is_refused(self):
+        path = self.write("c.csv", "192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n192.0.2.13,pe-3,Pu9pass03\n")
+        with self.assertRaises(inventory.InventoryError) as raised:
+            inventory.read_hosts(path)
+        self.assertIn("`name`", str(raised.exception))
+        self.assertNotIn("Zg7pass01", str(raised.exception))
+
+    def test_a_named_header_settles_it(self):
+        path = self.write("c.csv", "IP,name,x\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
+
+class ARowLeftOutIsNotPrintedWhole(SheetTestCase):
+    def test_the_password_cell_is_not_in_the_warning(self):
+        path = self.write("d.csv", "Mgmt IP,Gateway,Hostname,Password\n192.0.2.11,192.0.2.1,pe-1,Zg7pass01\n,192.0.2.1,pe-2,Ri8pass02\n")
+        with self.assertLogs("netstate.inventory", logging.WARNING) as logged:
+            inventory.read_hosts(path)
+        said = "\n".join(logged.output)
+        self.assertIn("line 3", said)
+        self.assertNotIn("Ri8pass02", said)
+
+
+class AnAddressWithItsMaskIsNotASubnetToSweep(unittest.TestCase):
+    def test_host_bits_are_refused_and_both_readings_named(self):
+        with self.assertRaises(inventory.InventoryError) as raised:
+            inventory.parse_subnets("10.20.30.1/8")
+        said = str(raised.exception)
+        self.assertIn("10.0.0.0/8", said)
+        self.assertIn("10.20.30.1/32", said)
+
+    def test_a_subnet_written_as_one_is_read(self):
+        self.assertEqual([str(n) for n in inventory.parse_subnets("192.0.2.0/24 198.51.100.7/32")],
+                         ["192.0.2.0/24", "198.51.100.7/32"])
 
 
 class EveryVariableButAUsernameIsTypedUnseen(unittest.TestCase):

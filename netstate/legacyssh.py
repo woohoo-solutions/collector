@@ -47,6 +47,7 @@ import asyncio
 import base64
 import contextlib
 import os
+import re
 import shlex
 import sys
 import warnings
@@ -70,6 +71,10 @@ DEFAULT_ROWS = 24
 # asyncssh opened a second keyboard-interactive request before unicon had
 # even seen the second prompt, so each wrong password counted twice.
 MAX_PASSWORD_PROMPTS = 1
+# A keyboard-interactive round that asks for the password, not a passcode,
+# a token or a new password ("Enter new password" is a round of its own
+# after an accepted one).
+PASSWORD_ROUND = re.compile(r"(?i)(?<!new )(?<!confirm )password(?!\s*again)")
 
 # Offered after asyncssh's defaults, in this order: what classic IOS, early
 # NX-OS and ASA images, and old Junos speak. GSS key exchange is left out:
@@ -305,16 +310,24 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
 
         def __init__(self) -> None:
             self.refusal: str | None = None
+            # Password rounds sent, and the other challenge rounds answered.
             self.prompts = 0
+            self.passed_rounds = 0
+            self.said_refused = False
 
         def validate_host_public_key(self, host: str, addr: str, port_: int, key: Any) -> bool:
             self.refusal = _host_key_refusal(known_hosts, address, port, key)
             return self.refusal is None
 
+        def refused(self) -> None:
+            """Said once, as OpenSSH says it, so unicon reads the refusal."""
+            if not self.said_refused:
+                self.said_refused = True
+                _write(PERMISSION_RETRY + "\n")
+
         def password_auth_requested(self) -> str | None:
             if self.prompts >= MAX_PASSWORD_PROMPTS:
-                # Said as OpenSSH says it, so unicon reads the refusal.
-                _write(PERMISSION_RETRY + "\n")
+                self.refused()
                 return None
             self.prompts += 1
             return _read_line("Password: ", echo=False)
@@ -323,7 +336,7 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
             # Once a password has gone out, by either method, no further
             # request is opened: the server's next USERAUTH is the refusal.
             if self.prompts >= MAX_PASSWORD_PROMPTS:
-                _write(PERMISSION_RETRY + "\n")
+                self.refused()
                 return None
             return ""
 
@@ -332,9 +345,18 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
         ) -> list[str] | None:
             if not prompts:
                 return []
-            if self.prompts >= MAX_PASSWORD_PROMPTS:
-                return None
-            self.prompts += 1
+            asks_password = any(PASSWORD_ROUND.search(prompt or "Password: ") for prompt, _echo in prompts)
+            if asks_password:
+                # A second password round in one login is a second attempt.
+                # Any other round (a passcode, a token, a new password after
+                # an accepted one) goes to the terminal, as typed by unicon's
+                # declared prompts: 0.5.1's first cut refused it, and counted
+                # a password that may have been right as refused.
+                if self.prompts >= MAX_PASSWORD_PROMPTS:
+                    return None
+                self.prompts += 1
+            else:
+                self.passed_rounds += 1
             if instructions:
                 _write(instructions.rstrip("\n") + "\n")
             return [_read_line(prompt or "Password: ", echo) for prompt, echo in prompts]

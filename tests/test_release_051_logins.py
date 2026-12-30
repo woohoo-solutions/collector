@@ -190,6 +190,65 @@ class EveryPromptFormUniconAnswersIsACredentialPrompt(unittest.TestCase):
         self.assertFalse(collector.credentials_reached(form))
 
 
+FAST_DEVICE = """
+import sys, time
+time.sleep(0.3)
+sys.stdout.write("Password: "); sys.stdout.flush()
+line = sys.stdin.readline()
+with open(sys.argv[1], "a") as typed:
+    typed.write(sys.argv[2] + "\\n")
+print("\\nConnection closed by 192.0.2.1 port 22"); sys.stdout.flush()
+time.sleep(0.3)
+"""
+
+
+@unittest.skipUnless(HAVE_UNICON, "unicon is not installed")
+class APromptPrintedBeforeUniconsOwnLineIsStillAPrompt(unittest.TestCase):
+    """A device that asks for the password within a second of the spawn: unicon logs it above its own line."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.script = self.root / "fast.py"
+        self.script.write_text(FAST_DEVICE)
+        self.typed = self.root / "typed.txt"
+
+    def write_testbed(self, names):
+        import sys
+        blocks = "".join(
+            f"  {name}:\n    os: iosxe\n    type: router\n    connections:\n      cli:\n"
+            f"        command: \"{sys.executable} {self.script} {self.typed} {name}\"\n        protocol: unknown\n"
+            for name in names
+        )
+        path = self.root / "testbed.yaml"
+        path.write_text(
+            "testbed:\n  name: lab\n  credentials:\n    default: {username: netops, password: Wr0ngPw}\n"
+            "devices:\n" + blocks
+        )
+        return path
+
+    def test_the_log_unicon_writes_holds_the_prompt_for_the_reading(self):
+        from pyats.topology import loader
+        device = loader.load(str(self.write_testbed(["r1"]))).devices["r1"]
+        log = self.root / "r1.log"
+        with contextlib.suppress(Exception):
+            device.connect(log_stdout=False, connection_timeout=5, logfile=str(log), learn_hostname=True)
+        dialog = log.read_text()
+        self.assertLess(dialog.index("Password:"), dialog.index("%UNICON-INFO: connection to r1"))
+        self.assertTrue(collector.credentials_reached(collector.device_words(dialog)))
+        self.assertIn(collector.login_verdict(None, dialog), (collector.VERDICT_REFUSED, collector.VERDICT_CLOSED))
+
+    def test_three_such_devices_are_sent_the_wrong_password_once_in_all(self):
+        collector.run_collect(
+            self.write_testbed(["r1", "r2", "r3"]), base_dir=self.root / "snapshots", connect_timeout=5, workers=3,
+            host_keys="accept-new",
+            resilience=Resilience.collector(connect_retries=0, login_interval=0.0, tcp_probe=0.0),
+        )
+        typed = self.typed.read_text().split() if self.typed.exists() else []
+        # The canary alone: it refused, and nobody else was sent the password.
+        self.assertEqual(len(typed), 1, typed)
+
+
 @unittest.skipUnless(legacyssh.available(), "needs asyncssh")
 class OneWrongPasswordIsOneAttempt(unittest.TestCase):
     """The Collector's own ssh client sends one password per login, by whichever method is asked."""
@@ -299,6 +358,7 @@ class OneWrongPasswordIsOneAttempt(unittest.TestCase):
         process.wait(10)
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("Permission denied", after)
+        self.assertLessEqual(after.count("Permission denied, please try again."), 1, after)
         return after
 
     def test_one_wrong_password_reaches_the_server_once(self):
@@ -324,6 +384,91 @@ class OneWrongPasswordIsOneAttemptOnAKbdintOnlyServer(OneWrongPasswordIsOneAttem
 @unittest.skipUnless(legacyssh.available(), "needs asyncssh")
 class OneWrongPasswordIsOneAttemptOnAPasswordOnlyServer(OneWrongPasswordIsOneAttempt):
     METHODS = ("password",)
+
+@unittest.skipUnless(legacyssh.available(), "needs asyncssh")
+class ASecondChallengeThatIsNoPasswordGoesThrough(OneWrongPasswordIsOneAttempt):
+    """Keyboard-interactive in two rounds: the password, then a passcode. The second is no second attempt."""
+
+    METHODS = ("kbdint",)
+
+    def setUp(self):
+        import asyncssh
+
+        legacyssh._quiet()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+        host_key = asyncssh.generate_private_key("ssh-ed25519")
+        attempts: list[str] = []
+        self.attempts = attempts
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        class Server(asyncssh.SSHServer):
+            def begin_auth(self, username):
+                return True
+
+            def kbdint_auth_supported(self):
+                return True
+
+            def get_kbdint_challenge(self, username, lang, submethods):
+                attempts.append("kbdint request")
+                return "", "", "", [("Password: ", False)]
+
+            def validate_kbdint_response(self, username, responses):
+                attempts.append(f"kbdint response {responses}")
+                if responses == ["right-pw"]:
+                    return "", "", "", [("Enter PASSCODE: ", False)]
+                return responses == ["48291377"]
+
+        async def shell(process):
+            process.stdout.write("\r\nR1#")
+            await process.stdin.readline()
+            process.exit(0)
+
+        async def start():
+            self.server = await asyncssh.create_server(
+                Server, "127.0.0.1", 0, server_host_keys=[host_key], process_factory=shell,
+            )
+            self.port = self.server.sockets[0].getsockname()[1]
+            ready.set()
+
+        def run():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(start())
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        self.assertTrue(ready.wait(10))
+        self.addCleanup(self.stop)
+        public = host_key.export_public_key("openssh").decode().split()
+        self.pins = self.dir / "known_hosts"
+        self.pins.write_text(f"[127.0.0.1]:{self.port} {public[0]} {public[1]}\n")
+
+    def test_the_passcode_round_reaches_the_terminal_and_the_login_works(self):
+        controller, terminal = pty.openpty()
+        command = legacyssh.relay_command("127.0.0.1", self.port, "netops", self.pins)
+        process = subprocess.Popen(
+            shlex.split(command), stdin=terminal, stdout=terminal, stderr=terminal,
+            cwd=Path(__file__).resolve().parents[1], close_fds=True,
+        )
+        os.close(terminal)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), os.close(controller)))
+        self.read(controller, "Password:")
+        os.write(controller, b"right-pw\r")
+        said = self.read(controller, "PASSCODE:")
+        self.assertIn("Enter PASSCODE:", said)
+        os.write(controller, b"48291377\r")
+        said = self.read(controller, "R1#")
+        self.assertIn("R1#", said)
+        self.assertNotIn("Permission denied", said)
+        self.assertEqual(self.attempts, ["kbdint request", "kbdint response ['right-pw']", "kbdint response ['48291377']"])
+
+    # The cases of the parent class are not this server's.
+    test_one_wrong_password_reaches_the_server_once = None  # type: ignore[assignment] - not this server's case
+    test_a_second_credential_typed_after_it_reaches_no_server = None  # type: ignore[assignment] - not this server's case
+
 
 class TheLoginCheckCountsAsTheCollectionDoes(unittest.TestCase):
     """`init --check`: the same verdict, the same keys, and nothing after the login."""
@@ -455,6 +600,42 @@ class AJumpHostsAccountIsTheDevicesAccountToo(unittest.TestCase):
         with self.assertRaises(resilience.LoginsStopped):
             with governor.gate("set-1", (), "direct1", account="user:admin"):
                 self.fail("a third password was sent to the account")
+
+
+class AJumpHostsRefusalSparesWhatIsProven(unittest.TestCase):
+    """The hop branch: a refusal at the jump host stops no username that has been, or may be, accepted."""
+
+    def test_s10_jump_a_proven_direct_set_goes_on(self):
+        said: list[str] = []
+        governor = resilience.LoginGovernor(Resilience.collector(login_interval=0.0), announce=said.append)
+        with governor.gate("set-1", (), "a1", account="user:admin", alone=True) as gate:
+            gate.verdict(False)
+        hop_keys = {"jh1": ("jh-credential", "user:admin")}
+        with governor.gate("set-2", ("jh1",), "b1", account="user:admin", alone=True, hop_keys=hop_keys) as gate:
+            gate.verdict(True, " on the way, at the jump host jh1", "jh1")
+        self.assertIsNone(governor.blocked("set-1", (), "user:admin"))
+
+    def test_s8_localjump_a_jump_hosts_local_account_does_not_stop_the_directory_one(self):
+        said: list[str] = []
+        governor = resilience.LoginGovernor(Resilience.collector(login_interval=0.0), announce=said.append)
+        hop_keys = {"jh1": ("jh-local", "user:admin")}
+        with governor.gate("set-1", ("jh1",), "behind", account="user:admin", alone=True, hop_keys=hop_keys) as gate:
+            gate.verdict(True, " on the way, at the jump host jh1", "jh1")
+        # The direct devices log in with their own password: not untried.
+        self.assertIsNone(governor.blocked("set-2", (), "user:admin"))
+        with governor.gate("set-2", (), "direct0", account="user:admin", alone=True) as gate:
+            gate.verdict(False)
+        self.assertIsNone(governor.blocked("set-2", (), "user:admin"))
+
+    def test_a_username_stop_after_two_is_announced(self):
+        said: list[str] = []
+        governor = resilience.LoginGovernor(Resilience.collector(login_interval=0.0), announce=said.append)
+        hop_keys = {"jh1": ("jh-credential", "user:admin")}
+        for name in ("b1", "b2"):
+            with governor.gate("set-2", ("jh1",), name, account="user:admin", hop_keys=hop_keys) as gate:
+                gate.verdict(True, " on the way, at the jump host jh1", "jh1")
+        self.assertIsNotNone(governor.stopped("user:admin"))
+        self.assertTrue(any("user:admin" in line or "username" in line for line in said), said)
 
 
 class ACanaryRefusalDoesNotStopAProvenPassword(unittest.TestCase):

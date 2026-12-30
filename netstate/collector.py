@@ -4485,10 +4485,17 @@ def device_words(dialog: str) -> str:
     """
     lines = (dialog or "").splitlines()
     last_hop = None
+    markers = 0
     for index, line in enumerate(lines):
         if HOP_MARKER.search(line):
             last_hop = index
-    if last_hop is None:
+            markers += 1
+    if last_hop is None or markers == 1:
+        # One marker is unicon naming the first connection itself, not a hop:
+        # a device that prints its prompt within the first second or so of
+        # the spawn has it logged above that line, and 0.5.0, which read
+        # only below it, lost the prompt, took a password that went out for
+        # none, and tried again by another way.
         return "\n".join(line for line in lines if UNICON_LOG_STAMP not in line)
     # The jump host's prompt is the last thing it printed before the hop.
     above = [line.strip() for line in lines[:last_hop] if line.strip() and UNICON_LOG_STAMP not in line]
@@ -5645,6 +5652,10 @@ def no_listener(
     connection = _cli_connection(device)
     if known or connection is None or not hasattr(connection, "get") or proxy_names(device):
         return None
+    if not connection_decided(device) and len(_connections(device)) > 1:
+        # Two route processors, or more, and pyATS chooses: one silent port
+        # is not the device.
+        return None
     if connection.get("command") or connection.get("proxy"):
         return None
     if SSH_DETOUR_OPTION.search(str(connection.get("ssh_options") or "")):
@@ -5842,6 +5853,9 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             return "its connection command is a telnet command"
     elif str(connection.get("protocol") or "").lower() == TELNET:
         return "its block in the testbed says `protocol: telnet`"
+    if not connection_decided(device) and any(_telnet_declared(entry) for entry in _connections(device).values()):
+        # Nothing names the connection, so unicon may use any of them.
+        return "a connection unicon may log in over is telnet in the testbed"
     for entry in _connection_proxies(device):
         if hasattr(entry, "get") and is_clear_text_command(str(entry.get("command") or "")):
             return "a hop on the way to it is a telnet command in the testbed"
@@ -5852,10 +5866,11 @@ def declared_telnet(device, seen: frozenset[str] = frozenset()) -> str | None:
             if hop is None or name in seen:
                 continue
             # unicon picks the jump host's connection itself, with no `via`
-            # from here: any of its connections that is telnet may be the one.
-            if declared_telnet(hop, seen | {name}) or any(
+            # from here: where its testbed block names none, any of its
+            # connections that is telnet may be the one.
+            if declared_telnet(hop, seen | {name}) or (not connection_decided(hop) and any(
                 _telnet_declared(entry) for entry in _connections(hop).values()
-            ):
+            )):
                 return f"the jump host {name} is logged into over telnet"
     return None
 
@@ -6772,7 +6787,9 @@ def _run_device(
                 "and a login is not sent in clear while an encrypted one is only switched off"
             )
             return failure, transcript, connect_log
-        if not hops and known_hosts is not None and _pinned(known_hosts, address, connection):
+        # Behind a jump host too: the hop's own client is in the way there, and
+        # a pin of this address from a direct run says the device speaks SSH.
+        if known_hosts is not None and _pinned(known_hosts, address, connection):
             # This address has spoken SSH here before, with a key that is
             # pinned: an SSH port that now closes, resets or will not
             # negotiate is no reason to send its login in clear. It is a busy
@@ -8932,10 +8949,33 @@ def cli_connection_name(device) -> str | None:
     return None
 
 
+def connection_decided(device) -> bool:
+    """Does the testbed itself say which connection a login is made over?
+
+    `connections: defaults: via:`, or a `cli` connection. Otherwise pyATS and
+    unicon choose: the only connection there is, or, for a testbed of `a:` and
+    `b:` (two route processors), a connection to both, which `via=` one of
+    them would break.
+    """
+    connections = _connections(device)
+    try:
+        defaults = device.connections.get(CONNECTION_DEFAULTS)
+    except Exception:  # noqa: BLE001 - no defaults block is the ordinary case
+        defaults = None
+    return bool(hasattr(defaults, "get") and defaults.get("via")) or "cli" in connections
+
+
 def connect_via(device) -> dict[str, str]:
-    """`via=` for device.connect(): the connection every decision about the login was made on."""
+    """`via=` for device.connect(): the connection every decision about the login was made on.
+
+    Only where the testbed decides it (:func:`connection_decided`); otherwise
+    nothing, as in 0.5.0, and every check that matters reads every connection
+    unicon may use (:func:`declared_telnet`).
+    """
     name = cli_connection_name(device)
-    return {"via": name} if name is not None and name in _connections(device) else {}
+    if name is None or name not in _connections(device) or not connection_decided(device):
+        return {}
+    return {"via": name}
 
 
 def _cli_connection(device) -> Any:

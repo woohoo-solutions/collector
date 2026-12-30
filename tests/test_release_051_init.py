@@ -88,6 +88,25 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
                 path = self.write("c.csv", f"IP,{title}\n192.0.2.11,Zg7pass01\n192.0.2.12,Ri8pass02\n")
                 self.assertNoPassword(inventory.read_hosts(path))
 
+    def test_the_credential_headers_the_review_found_on_the_c_csv_shape(self):
+        for title in ("PW", "Passwords", "AuthKey", "TACACS", "Passwort", "Kennwort", "Lozinka", "Šifra",
+                      "Sifra", "Korisnik", "RADIUS secret", "Login password", "SNMP community"):
+            with self.subTest(title=title):
+                path = self.write("c.csv", f"Mgmt IP,Router,{title}\n192.0.2.11,PE Zagreb 1,Zg7pass01\n"
+                                           "192.0.2.12,PE Rijeka 1,Ri8pass02\n")
+                self.assertNoPassword(inventory.read_hosts(path))
+
+    def test_a_name_header_that_mentions_snmp_is_still_a_name(self):
+        path = self.write("c.csv", "Mgmt IP,Node (SNMP sysName),Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
+    def test_two_unique_columns_under_headers_that_say_no_name_are_refused(self):
+        # Neither header says it is the name: one of them may be a password
+        # under a word this does not know.
+        path = self.write("c.csv", "Mgmt IP,Code,Tajna\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
+        with self.assertRaises(inventory.InventoryError):
+            inventory.read_hosts(path)
+
     def test_a_headerless_sheet_with_two_unique_columns_is_refused(self):
         path = self.write("c.csv", "192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n192.0.2.13,pe-3,Pu9pass03\n")
         with self.assertRaises(inventory.InventoryError) as raised:
@@ -161,7 +180,11 @@ class ASweepWiderThanASlash16IsAskedFor(unittest.TestCase):
 class EveryVariableButAUsernameIsTypedUnseen(unittest.TestCase):
     def test_any_name_for_a_password_is_a_secret(self):
         for name in ("DISCONET_PASSWORD", "DISCONET_PW", "DISCONET_TACACS", "DISCONET_OTP",
-                     "DISCONET_ENABLE_PASSWORD_2", "DISCONET_JUMP_PASSWORD"):
+                     "DISCONET_ENABLE_PASSWORD_2", "DISCONET_JUMP_PASSWORD",
+                     # A username word beside a secret's word is still a secret.
+                     "DISCONET_USER_PASSWORD", "DISCONET_JUMP_USER_PASSWORD", "DISCONET_USERNAME_PASSWORD",
+                     "DISCONET_PASSWORD_USER", "DISCONET_SNMP_USER_SECRET", "DISCONET_USER_KEY",
+                     "DISCONET_USER_TOKEN", "DISCONET_USER_OTP", "DISCONET_USER_PW"):
             with self.subTest(name=name):
                 self.assertTrue(credentials.is_secret(name))
 

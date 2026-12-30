@@ -369,6 +369,28 @@ class AJumpHostsKeyQuestionIsAnsweredByThePins(unittest.TestCase):
         self.assertIn("answer:no", answered(self.question("SHA256:" + "A" * 43, "192.0.2.99", other_names=300), pins))
 
 
+class APinnedAddressBehindAJumpHostIsNotTypedOverTelnet(LadderTestCase):
+    """The pin rule holds behind a jump host too: the hop's telnet would carry the password in clear."""
+
+    def test_a_reset_and_a_crypto_failure_on_the_hop(self):
+        from tests.test_access_policy import HOP_TYPED
+        for failure in (
+            f"kex_exchange_identification: read: Connection reset by peer\nConnection reset by {ADDRESS} port 22\njump$ \n",
+            f"ssh_dispatch_run_fatal: Connection to {ADDRESS} port 22: error in libcrypto\njump$ \n",
+        ):
+            with self.subTest(failure=failure):
+                pins = self.root / "known_hosts"
+                pins.write_text(f"{ADDRESS} ssh-ed25519 {ED25519_KEY}\n")
+                device = self.device(
+                    HOP_TYPED + failure, HOP_TYPED + "sw-1#\n", errors=[CONNECT_FAILED, None],
+                    connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jumphost"},
+                )
+                outcome = self.collect(device, known_hosts=pins)
+                self.assertFalse(outcome.connected)
+                self.assertNotIn("telnet", [step["protocol"] for step in device.steps])
+                self.assertIn("SSH host key pinned", outcome.error)
+
+
 try:
     from pyats.connections import BaseConnection
     from pyats.topology import loader
@@ -484,8 +506,8 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
                 os: linux
                 type: linux
                 connections:
-                  defaults: {class: release051_fakeconn.RecordingConnection, via: cli}
-                  cli: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  ssh: {protocol: ssh, ip: 127.0.0.1, port: 2299}
                   console: {protocol: telnet, ip: 127.0.0.1, port: 2323}
               r1:
                 os: iosxe
@@ -499,6 +521,63 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
         self.assertEqual(OPENED, [])
         self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
         self.assertIn("jump host jh1", outcome.error)
+
+    def test_a_jump_host_whose_testbed_names_its_ssh_connection_is_not_refused(self):
+        # Its telnet console entry is never what the hop is made over.
+        devices = self.load("""
+            devices:
+              jh1:
+                os: linux
+                type: linux
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection, via: cli}
+                  cli: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+                  console: {protocol: telnet, ip: 127.0.0.1, port: 2323}
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: netops, password: login-secret}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  cli: {protocol: ssh, ip: 192.0.2.12, proxy: jh1}
+        """).devices
+        outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+
+    def test_two_route_processors_are_left_to_pyats_as_in_0_5_0(self):
+        # `a:` and `b:` and nothing that names one: pyATS builds a connection
+        # to both; `via="a"` would build one to `a` only.
+        devices = self.load("""
+            devices:
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: netops, password: login-secret}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  a: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+                  b: {protocol: ssh, ip: 127.0.0.1, port: 2298}
+        """).devices
+        self.assertEqual(collector.connect_via(devices["r1"]), {})
+        self.collect(devices["r1"], allow_telnet=False, no_telnet=True)
+        self.assertTrue(OPENED)
+        self.assertTrue(all(via is None for via, _ in OPENED), OPENED)
+
+    def test_with_nothing_naming_the_connection_any_telnet_one_is_refused(self):
+        devices = self.load("""
+            devices:
+              r1:
+                os: iosxe
+                type: router
+                credentials: {default: {username: netops, password: login-secret}}
+                connections:
+                  defaults: {class: release051_fakeconn.RecordingConnection}
+                  a: {protocol: ssh, ip: 127.0.0.1, port: 2299}
+                  b: {protocol: telnet, ip: 127.0.0.1, port: 2323}
+        """).devices
+        outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
+        self.assertEqual(OPENED, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
 
     def test_the_defaults_block_is_never_taken_for_a_connection(self):
         device = self.device("a")

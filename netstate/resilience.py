@@ -406,9 +406,21 @@ class LoginGate:
                 # The jump host's own account was refused: counted under it as
                 # well, so a directory account the devices share is not sent a
                 # third wrong password directly (0.5.0 counted the hop alone).
-                for key in self.hop_keys.get(hop, ()):
-                    if key:
-                        governor.refused(key, self.device, where, at_once=self.alone, quiet=True)
+                credential, account = (tuple(self.hop_keys.get(hop, ())) + (None, None))[:2]
+                if credential:
+                    governor.refused(
+                        credential, self.device, where,
+                        at_once=self.alone and not governor.proven(credential), quiet=True,
+                    )
+                if account and not governor.proven(account):
+                    # A username another password was accepted with in this
+                    # run is not stopped by a refusal at the hop (that
+                    # password is the jump host's local one, or the wrong
+                    # one); otherwise it is, and the stop is said.
+                    # Counted towards the limit in a row, never at once: the
+                    # jump host's own account may be a local one that shares
+                    # only the name.
+                    governor.refused(account, self.device, where)
                 return
             governor.refused(self.credential, self.device, where, at_once=self.alone)
             if self.account:

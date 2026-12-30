@@ -260,13 +260,24 @@ _NAME_HEADERS = frozenset({
 # distinct names, and the password became the device's key in the testbed,
 # its snapshot directory, the log and the export.
 _CREDENTIAL_HEADER = re.compile(
-    r"(?i)(?:^|[^a-z])(?:pass(?:word|wd|phrase)?|pwd|secret|key|community|snmp|user(?:name)?|"
-    r"login|psk|enable|token|otp|pin|credentials?)(?:[^a-z]|$)"
+    r"(?i)(?<!\w)(?:pass\w*|pwd?|secrets?|(?:auth)?keys?|community|psk|enable|tokens?|otp|pin|"
+    r"credentials?|user(?:name)?s?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|"
+    r"authentication)(?!\w)"
+)
+# Words of a header that says its column holds the devices' names, in the
+# three languages the sheets come in.
+_NAME_WORDS = re.compile(
+    r"(?i)(?<!\w)(?:\w*name|host\w*|device\w*|router\w*|switch\w*|nodes?|naziv\w*|ime|ure[đd]aj\w*|"
+    r"ger(?:ä|ae)t\w*)(?!\w)"
 )
 
 
 def _names_a_credential(title: str) -> bool:
     return bool(title and _CREDENTIAL_HEADER.search(title))
+
+
+def _names_a_name(title: str) -> bool:
+    return bool(title and (title.lower() in _NAME_HEADERS or _NAME_WORDS.search(title)))
 
 
 class AmbiguousNameColumn(InventoryError):
@@ -433,13 +444,16 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     if names:
         columns.name = max(
             names,
-            key=lambda index: (title(index).lower() in _NAME_HEADERS, len(names[index]), -index),
+            key=lambda index: (
+                title(index).lower() in _NAME_HEADERS, _names_a_name(title(index)), len(names[index]), -index,
+            ),
         )
         columns.name_by_header = title(columns.name).lower() in _NAME_HEADERS
-        if not columns.name_by_header and not any(title(index) for index in names):
-            # No header at all over the candidates. Where two columns are
+        if not any(_names_a_name(title(index)) for index in names):
+            # No header says name over any candidate. Where two columns are
             # each different on every row, either could be the name, and one
-            # of them may be a password nothing marks as one: not guessed.
+            # of them may be a password under a header in a word this does
+            # not know: not guessed.
             rows_read = sum(1 for row in rows if _addresses_in(_cells(row)))
             # A column that never repeats a value and fills most rows: a
             # name, or a password. One cell left empty does not make it

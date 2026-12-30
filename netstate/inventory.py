@@ -459,13 +459,18 @@ def _hand_kept_list(source: str) -> bool:
 # What a cell under a name header holds where nobody wrote the device's name:
 # it is no name, and the device is named by its address until finalize
 # renames it to the hostname it reports.
-_NO_NAME = frozenset({"n/a", "na", "none", "null", "-", "--", "?", "tbd", "unknown", "nil", "n.a.", ""})
+_NO_NAME = frozenset({
+    "n/a", "na", "none", "null", "-", "--", "?", "tbd", "unknown", "nil", "n.a.", "", "(blank)", "blank",
+})
+# An error Excel writes where a formula failed: `#N/A`, `#REF!`, `#VALUE!`.
+_SHEET_ERROR = re.compile(r"^#[A-Z0-9/]+[!?]?$|^#N/A$", re.IGNORECASE)
 
 
 def _named_cell(text: str) -> str:
     """The name a cell under a name header gives, or "" where it gives none."""
     if (
-        text.strip().lower() in _NO_NAME or text.startswith("-") or _valid_address(text)
+        text.strip().lower() in _NO_NAME or text.startswith("-") or _SHEET_ERROR.match(text.strip())
+        or not any(character.isalpha() for character in text) or _valid_address(text)
         or _valid_network(text) is not None or _is_ipv6(text) or _os_of(text) or _protocol_of(text)
     ):
         return ""
@@ -516,12 +521,15 @@ def _choose_name_column(
         # or a hand-kept list. A headed column that is not headed as the name
         # never names the devices, whatever it holds: under an unlisted word
         # (`Geslo`, `Access code`) it may be a password.
-        qualified = [
+        # A sheet with a header row has no unheaded column that names
+        # devices either: a blank title over a password column wrote the
+        # passwords as device names.
+        headed = any(header)
+        qualified = [] if headed else [
             index for index, found in names.items()
-            if not title(index)
-            and filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+            if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
         ]
-        if any(title(index) for index in names) and not qualified:
+        if headed and names:
             log.warning(
                 "%s: no column is headed as the device name; add a header named `name` to use the "
                 "names in this sheet", source or "the inventory",
@@ -539,7 +547,8 @@ def _choose_name_column(
                 raise _refuse_names(
                     source, header,
                     "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
-                    + " could each be the devices' names",
+                    + " could each be the devices' names (put each name in the same column, or save "
+                    "the list as .txt, where each row's one name is read wherever it stands)",
                 )
             columns.ragged = tuple(qualified)
         elif qualified:
@@ -695,7 +704,9 @@ def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
     A hand-kept list of ragged rows, the name before the address on one line
     and after it on the next, gives the sniffer no column count to agree on;
     read as commas, each line was one cell and the list was refused. The
-    separator the lines use most is still the separator.
+    separator the lines use most is still the separator. Its names are then
+    refused (0.5.1): in a CSV a name read from a different column on each row
+    could be a password; the same list saved as .txt is read row by row.
     """
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     try:

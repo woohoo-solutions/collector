@@ -662,10 +662,21 @@ class LoginGovernor:
 
     def stop(self, credential: str, why: str, quiet: bool = False) -> str:
         """Stop starting logins with ``credential``; says so once. Returns the reason."""
-        reason = (
-            f"{why}. No further login was attempted with it, so this run does "
-            f"not lock the account. Check the username and password, then run collect again"
-        )
+        with self._news:
+            # Other logins with it already past the gate (one slower to show
+            # its prompt than the hold, the documented gap) may be refused too.
+            others = sum(1 for _flight in self._in_flight.get(credential, ())) - 1
+        if others > 0:
+            reason = (
+                f"{why}. No further login is started with it; {others} other login(s) with it had "
+                f"already started and may be refused as well (raise --login-hold where devices are "
+                f"slow to ask). Check the username and password, then run collect again"
+            )
+        else:
+            reason = (
+                f"{why}. No further login was attempted with it, so this run does "
+                f"not lock the account. Check the username and password, then run collect again"
+            )
         with self._lock:
             if credential in self._stopped:
                 return self._stopped[credential]

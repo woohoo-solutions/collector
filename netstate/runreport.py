@@ -18,7 +18,6 @@ text); nothing here logs in, and nothing here is stored in the manifest.
 
 from __future__ import annotations
 
-import functools
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -135,9 +134,11 @@ REASONS: dict[str, tuple[str, str]] = {
         "(a line password is a telnet login), or give its credential a username. Then retry.",
     ),
     TELNET_OFF: (
-        "the testbed reaches the device over telnet, and --no-telnet rules that out",
-        "Nothing was sent. If the device has SSH, write `protocol: ssh` in its block and retry; "
-        "if it has none, it can only be collected by a run without --no-telnet.",
+        "the testbed reaches the device over telnet, or holds a connection command, option or field "
+        "--no-telnet does not accept",
+        "Nothing was sent. If the block says telnet and the device has SSH, write `protocol: ssh`; if "
+        "it holds a command, an option or a field --no-telnet does not accept, write a plain "
+        "`ssh [options] host` and a jump host as `proxy:` (README, `--no-telnet`). Then retry.",
     ),
     NO_CLIENT: (
         "no ssh or telnet program on this machine",
@@ -353,41 +354,13 @@ def _not_collected(manifest: dict[str, Any]) -> list[str]:
 
 
 def never_collected(manifest: dict[str, Any]) -> list[str]:
-    """Devices of the testbed a merged result names as collected by no run behind it.
-
-    Only those the testbed still has: one taken out of it since is no gap of
-    the estate any more, in the summary, failures.txt, a retry or an export.
-    """
+    """Devices of the testbed a merged result names as collected by no run behind it."""
     devices = manifest.get("devices") or {}
     aliases = manifest.get("requested_aliases") or {}
-    live = testbed_device_names(str(manifest.get("testbed") or ""))
     return [
         str(name) for name in manifest.get("devices_never_collected") or []
-        if name not in devices and name not in aliases and (live is None or str(name) in live)
+        if name not in devices and name not in aliases
     ]
-
-
-def testbed_device_names(path: str) -> frozenset[str] | None:
-    """The live device names of the testbed at ``path``, or None where it cannot be read."""
-    if not path:
-        return None
-    try:
-        stat = Path(path).stat()
-    except OSError:
-        return None
-    return _testbed_device_names(path, stat.st_mtime_ns, stat.st_size)
-
-
-@functools.lru_cache(maxsize=16)
-def _testbed_device_names(path: str, _mtime: int, _size: int) -> frozenset[str] | None:
-    import yaml
-
-    try:
-        loaded = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
-        return None
-    devices = loaded.get("devices") if isinstance(loaded, dict) else None
-    return frozenset(str(name) for name in devices) if isinstance(devices, dict) else None
 
 
 def retry_names(manifest: dict[str, Any]) -> list[str]:

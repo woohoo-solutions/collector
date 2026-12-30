@@ -348,6 +348,57 @@ class NoTelnetHoldsEveryFieldOfTheSpawnLine(LadderTestCase):
         self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
 
 
+class NoTelnetRound6(LadderTestCase):
+    """Round 6: control characters, every username unicon may choose, sshtunnel, a leading dash, CLI only."""
+
+    refused = NoTelnetHoldsEveryFieldOfTheSpawnLine.refused
+
+    def test_a_control_character_in_a_command(self):
+        for command in ("ssh -l\ntelnet 127.0.0.6", "ssh -i\rtelnet 127.0.0.6", "ssh\x00 host", "ssh host\x7f"):
+            with self.subTest(command=command):
+                self.assertFalse(collector.plain_ssh_command(command))
+                self.refused({"command": command})
+                self.refused({"protocol": "ssh", "ip": ADDRESS, "proxy": [{"device": "jh", "command": command}]})
+        self.assertFalse(collector.plain_ssh_options("-o ConnectTimeout=5\n-o RemoteCommand=x"))
+
+    def test_every_username_unicon_may_choose(self):
+        from types import SimpleNamespace
+        bad = "x;telnet${IFS}127.0.0.6;:"
+        self.refused({"protocol": "ssh", "ip": ADDRESS, "credentials": {"default": {"username": bad}}})
+        self.refused({"protocol": "ssh", "ip": ADDRESS, "credentials": {"default": {"username": "netops -W 127.0.0.6:23"}}})
+        device = self.device("sw-1#\n")
+        device.tacacs = {"username": "netops\ntelnet x"}
+        outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        device = self.device("sw-1#\n", testbed=SimpleNamespace(devices={}, custom={}, tacacs={"username": "-oX=y"}))
+        outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+
+    def test_an_sshtunnel_is_refused(self):
+        self.refused({"protocol": "ssh", "ip": ADDRESS, "sshtunnel": {"host": "jump"}})
+
+    def test_a_host_or_ip_that_starts_with_a_dash(self):
+        for connection in ({"protocol": "ssh", "host": "-W127.0.0.6:23"}, {"protocol": "ssh", "ip": "-oProxyCommand"}):
+            with self.subTest(connection=connection):
+                self.refused(connection)
+
+    def test_a_netconf_or_rest_connection_beside_a_and_b_is_not_refused(self):
+        device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS})
+        device.connections = {
+            "a": {"protocol": "ssh", "ip": ADDRESS}, "b": {"protocol": "ssh", "ip": "192.0.2.13"},
+            "netconf": {"class": "yang.connector.Netconf", "protocol": "netconf", "ip": ADDRESS, "port": 830},
+            "rest": {"class": "rest.connector.Rest", "protocol": "https", "ip": ADDRESS},
+        }
+        outcome = self.collect(device, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_the_optional_allowances(self):
+        for command in ("ssh -o ForwardAgent=no -o RequestTTY=yes -o HashKnownHosts=yes host",
+                        "ssh -o EscapeChar=none -o AddKeysToAgent=no host", "ssh -n -N -y host", "ssh -e none host"):
+            with self.subTest(command=command):
+                self.assertTrue(collector.plain_ssh_command(command))
+
+
 class AHostKeyThatDoesNotSignIsNoWayToTelnet(LadderTestCase):
     """A host key whose signature does not verify is refused like a changed key: no relay, no telnet.
 

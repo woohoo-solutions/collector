@@ -27,7 +27,7 @@ account:
   every check was made on wherever the testbed names it (`cli` or
   `connections: defaults: via:`); where it names none, any Telnet
   connection refuses the device.
-- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` a literal `command:`, the device's or a hop's, is accepted only as a plain `ssh [options] [user@]host`: the program `ssh`, the options `-l`, `-p`, `-i`, `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, and `-o` with a key from a short list (Port, User, IdentityFile, ConnectTimeout, the host-key and algorithm keys, and the like), one destination and nothing after it. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. A connection's `ssh_options` are held to the same list. Without `--no-telnet` none of this applies.
+- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` everything that reaches the line unicon spawns is held to a plain ssh, on the device and on every jump host on the way. A literal `command:` is accepted only as `ssh [options] [user@]host`: the program `ssh`; the flags `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, `-t`, `-n`, `-N`, `-y`, alone or bundled (`-qC`); `-l`, `-p`, `-i`, `-c`, `-m` and `-e` with a value; `-o` with a key from a short list (Port, User, IdentityFile, ConnectTimeout, the host-key, algorithm and authentication keys, ServerAlive*, TCPKeepAlive, ConnectionAttempts, the Control* keys, ForwardAgent, RequestTTY, SendEnv, SetEnv, HashKnownHosts, UpdateHostKeys, CertificateFile, IdentityAgent, AddKeysToAgent, EscapeChar and the like); options may stand before or after the one destination, and nothing that is not an option may follow it. Every word must be free of shell syntax and blanks (so `-i "/home/a b/key"` is refused), and no command or option may hold a control character. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. The same holds for the fields unicon joins into that line: `protocol:` exactly `ssh` (or `telnet`, refused), `port:` a number from 1 to 65535, `ip:` and `host:` an address or hostname not starting with `-`, and every username unicon may choose (the device's, a connection's own `credentials:`, the testbed's, `tacacs:`) without blanks, a leading `-`, shell syntax or control characters. A connection's `ssh_options` are held to the same list; a proxy entry may set only `device:` and `command:`; a connection with an `sshtunnel:` is refused. Where the testbed names no connection, only its CLI connections count (a `netconf:` or `rest:` one does not). Without `--no-telnet` none of this applies.
   0.5.1's earlier cuts tried to recognise Telnet by its spellings, and each
   left a way past (a quoted remote command among them).
 - **Other ways to Telnet are closed**: an address whose SSH host key is
@@ -54,9 +54,9 @@ account:
   three or four failures, "stop after two refusals" could lock the account.
   It now sends one password per login.
 - **More attempts reached an account than the limit.** A jump host slow to
-  refuse, or any server slow to ask for the password (UseDNS, GSSAPI), was
-  sent a third password after the gate's hold: a started login now holds its
-  place until its verdict. A refusal at a jump host was not counted against
+  refuse was sent a third password after the gate's hold: a login that has
+  reached its prompt now holds its place until its verdict (one slower than
+  the hold to show its prompt is the documented gap, below). A refusal at a jump host was not counted against
   the username the devices share (it now is, towards the limit in a row, and
   never against a username already accepted); `Admin` and `admin` were two
   accounts; and
@@ -122,9 +122,10 @@ account:
 - **A retry reports what is still missing.** A device added to the testbed
   after the whole run is collected by the next retry straight away and
   named; where that retry was limited by `--devices`, the merged result
-  names it `never-collected` and counts it as not collected. One removed
-  from the testbed since is no gap any more, in the summary, failures.txt
-  and an export, also where the retry finds nothing else to do. A retry exits
+  names it `never-collected` and counts it as not collected. Where one has
+  left the testbed since and the retry has nothing else to do, the retry
+  writes a merged run without it, with its own failures.txt, so the summary,
+  gaps() and an export agree from any directory. A retry exits
   0 only when the merged result is the whole estate: `--retry-failed
   --devices` that leaves nothing to retry names the devices that still need
   one and exits 1; a run whose only gaps are privilege gaps is partial
@@ -205,7 +206,11 @@ account:
 - **Failure code**, new: `never-collected`, in `failures.txt` and the
   summary.
 - **Testbed written by `finalize`**: no `protocol: telnet`/`port: 23`
-  rewrite; a comment instead. A testbed written by `init` from a sheet may
+  rewrite; a comment instead. A hand-kept list saved as CSV whose rows put
+  the name in different columns (0.5.0 read it) is refused: save it as
+  .txt, or put each name in the same column. Under `--no-telnet`, testbeds
+  with a literal command, option or field outside the plain-ssh list are
+  refused where 0.5.0 logged in. A testbed written by `init` from a sheet may
   name a device differently (by address, where 0.5.0 took another cell).
 - **Exit codes**: the values are unchanged; `collect --retry-failed` exits
   1 in four cases where 0.5.0 exited 0 (or 3): a `--devices` filter that
@@ -218,8 +223,9 @@ account:
   database are unchanged.
 - **For programs that use the engine**: `login_dialog()` takes
   `known_hosts=`; `LoginGovernor.gate()` and `admit()` take the jump hosts'
-  own account keys; `plain_ssh_command()` and `plain_ssh_options()` say
-  what `--no-telnet` accepts; `merge_runs()` takes `testbed_names=`; every
+  own account keys; `plain_ssh_command()`, `plain_ssh_options()` and
+  `not_plain_ssh()` say what `--no-telnet` accepts; `merge_runs()` takes
+  `testbed_names=` and `testbed_devices=`; every
   `device.connect()` is made with `via=` where the testbed names the
   connection. Defaults are as before.
 

@@ -1142,14 +1142,29 @@ def _collect(args: argparse.Namespace) -> int:
             _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', *_access_flags(args), _base_flag(args))}")
             return EXIT_PARTIAL
         if not wanted:
-            judged = dict(base.manifest)
-            if testbed.devices and judged.get("devices_never_collected"):
-                # A device no run collected that has left the testbed since
-                # is no gap of the estate any more.
-                judged["devices_never_collected"] = [
-                    name for name in judged["devices_never_collected"] if name in testbed.devices
-                ]
-            state = runreport.exit_state(judged)
+            left = [name for name in runreport.never_collected(base.manifest)
+                    if testbed.devices and name not in testbed.devices]
+            record = base.manifest
+            if left:
+                # A device no run collected has left the testbed since: the
+                # record on disk says so, in a merged run of its own, so the
+                # summary, failures.txt, gaps() and an export agree with it
+                # from wherever they are read.
+                try:
+                    cleared = merge.merge_runs(
+                        base.root, base.root, args.base_dir,
+                        testbed_devices=set(testbed.devices),
+                    )
+                except (merge.MergeError, OSError) as exc:
+                    _out(f"Not recorded: {exc}. {', '.join(left)} left {testbed.path}, and "
+                         f"{base.snapshot_id} still names them.")
+                    return EXIT_PARTIAL
+                with contextlib.suppress(OSError):
+                    runreport.write_failures(cleared.root, cleared.manifest)
+                record = cleared.manifest
+                _out(f"Recorded: {', '.join(left)}, which no run collected, has left {testbed.path}; "
+                     f"{cleared.root.name} is {base.snapshot_id} without it.")
+            state = runreport.exit_state(record)
             if state == "partial":
                 # Nothing a retry can cure, but not complete: privilege gaps,
                 # or a configuration the account may not read.
@@ -1157,11 +1172,7 @@ def _collect(args: argparse.Namespace) -> int:
                      f"again (see {base.root / runreport.FAILURES_NAME}).")
                 _out(f"Next: {_command_line('export', _base_flag(args))}")
                 return EXIT_PARTIAL
-            left = [name for name in base.manifest.get("devices_never_collected") or []
-                    if testbed.devices and name not in testbed.devices]
-            _out(f"Nothing to retry: every device of {base.snapshot_id} was collected"
-                 + (f", and {', '.join(left)}, which no run collected, has left {testbed.path}" if left else "")
-                 + ".")
+            _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
             return EXIT_COMPLETE
         names, gone = merge.current_names(wanted, set(testbed.devices), testbed.text) if testbed.devices else \

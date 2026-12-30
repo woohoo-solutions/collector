@@ -264,6 +264,41 @@ class ACellThatSaysNoNameIsNoName(SheetTestCase):
         self.assertEqual([h.name for h in inventory.read_hosts(path)], ["PE Zagreb 1"])
 
 
+class AnUnheadedColumnInAHeadedSheetNamesNothing(SheetTestCase):
+    """Round 6: a blank header cell over a password column, in a sheet that has a header row."""
+
+    def test_blank_titles(self):
+        for header, rows in (
+            ("Mgmt IP,Site,", ["240.10.0.11,Zagreb,Zg7pass01", "240.10.0.12,Zagreb,Ri8pass02"]),
+            ("Mgmt IP,,Site", ["240.10.0.11,Zg7pass01,Zagreb", "240.10.0.12,Ri8pass02,Zagreb"]),
+            ("Mgmt IP,Lokacija,Model,", ["240.10.0.11,Zagreb,c9300,Zg7pass01", "240.10.0.12,Zagreb,c9300,Ri8pass02"]),
+            ("Mgmt IP,Label,", ["240.10.0.11,PE Zagreb 1,Zg7pass01", "240.10.0.12,PE Rijeka 1,Ri8pass02"]),
+            ("Device,,Access\nMgmt IP,Site,", ["240.10.0.11,Zagreb,Zg7pass01", "240.10.0.12,Zagreb,Ri8pass02"]),
+            (",,Credentials\nMgmt IP,Site,", ["240.10.0.11,Zagreb,Zg7pass01", "240.10.0.12,Zagreb,Ri8pass02"]),
+        ):
+            with self.subTest(header=header):
+                path = self.write("b.csv", header + "\n" + "\n".join(rows) + "\n")
+                names = [h.name for h in inventory.read_hosts(path)]
+                self.assertFalse({"Zg7pass01", "Ri8pass02", "Zagreb"} & set(names), names)
+                path = self.xlsx("b.xlsx", [line.split(",") for line in (header.split("\n") + rows)])
+                names = [h.name for h in inventory.read_hosts(path)]
+                self.assertFalse({"Zg7pass01", "Ri8pass02", "Zagreb"} & set(names), names)
+
+    def test_a_ragged_csv_is_refused_with_advice(self):
+        path = self.write("r.csv", "R1;240.10.0.11\n240.10.0.12;R2\n;R3;240.10.0.13\n")
+        with self.assertRaises(inventory.InventoryError) as raised:
+            inventory.read_hosts(path)
+        self.assertIn("save the list as .txt", str(raised.exception))
+
+
+class SheetErrorsAndFillerAreNoNames(SheetTestCase):
+    def test_under_a_name_header(self):
+        for cell in ("#N/A", "#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#NULL!", "(blank)", "—-", "0", "1", "...", "***"):
+            with self.subTest(cell=cell):
+                path = self.write("e.csv", f"Hostname,IP\n{cell},240.10.0.1\npe-2,240.10.0.2\n")
+                self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", "pe-2"])
+
+
 class ARowLeftOutIsNotPrintedWhole(SheetTestCase):
     def test_the_password_cell_is_not_in_the_warning(self):
         path = self.write("d.csv", "Mgmt IP,Gateway,Hostname,Password\n192.0.2.11,192.0.2.1,pe-1,Zg7pass01\n,192.0.2.1,pe-2,Ri8pass02\n")

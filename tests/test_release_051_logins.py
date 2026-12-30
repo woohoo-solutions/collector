@@ -742,6 +742,23 @@ class APromptAfterTheHoldIsTheDocumentedGap(unittest.TestCase):
         # A third, or more: the gap the documents name.
         self.assertGreater(len(self.passwords_sent(0.5)), 2)
 
+    def test_the_stop_says_so_when_more_logins_were_under_way(self):
+        # Round 6: "no further login was attempted ... does not lock the
+        # account" was said while further logins had already started.
+        said: list[str] = []
+        governor = resilience.LoginGovernor(Resilience.collector(login_hold=0.5, login_interval=0.0),
+                                            announce=said.append)
+        gates = [governor.gate("set-1", (), f"R{n}") for n in range(3)]
+        for gate in gates:
+            gate.__enter__()
+        gates[0].verdict(True)
+        gates[1].verdict(True)
+        for gate in gates:
+            gate.__exit__(None, None, None)
+        self.assertEqual(len(said), 1)
+        self.assertIn("had already started", said[0])
+        self.assertNotIn("does not lock the account", said[0])
+
     def test_a_hold_longer_than_the_prompt_takes_keeps_it_to_two(self):
         self.assertEqual(len(self.passwords_sent(1.0)), 2)
 

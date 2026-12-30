@@ -6,6 +6,7 @@ the stand-in devices of the operator tests; its test failed on 0.5.0.
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -107,6 +108,35 @@ class ARemovedNeverCollectedDeviceIsNoGap(OperatorCase):
         from netstate import runreport
         self.assertEqual(runreport.never_collected(self.manifest(newest)), [])
         self.assertEqual(runreport.exit_state(self.manifest(newest)), "complete")
+        # Round 6: the record on disk says so, read from any directory.
+        self.assertNotIn("devices_never_collected", self.manifest(newest))
+        self.assertNotIn("R5", (newest / runreport.FAILURES_NAME).read_text())
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "testbed.yaml").write_text("devices:\n  R5:\n    os: ios\n")
+        previous = os.getcwd()
+        os.chdir(elsewhere)
+        try:
+            self.assertFalse([gap for gap in collector.Snapshot.load(newest).gaps() if "R5" in gap])
+        finally:
+            os.chdir(previous)
+
+    def test_a_real_gap_stays_a_gap_from_any_directory(self):
+        self.behaviour = {"R2": lambda name, root: unreached(name, AUTH_REFUSED)}
+        self.collect()
+        self.write_testbed((*self.DEVICES, ("R5", "ios")))
+        self.behaviour = {}
+        self.collect("--retry-failed", "--devices", "R2")
+        merged = self.runs()[-1]
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "testbed.yaml").write_text("devices:\n  R1:\n    os: ios\n")
+        previous = os.getcwd()
+        os.chdir(elsewhere)
+        try:
+            self.assertTrue([gap for gap in collector.Snapshot.load(merged).gaps() if "R5" in gap])
+        finally:
+            os.chdir(previous)
 
 
 class ARetryOfSomeDevicesDoesNotSayTheRunIsComplete(OperatorCase):

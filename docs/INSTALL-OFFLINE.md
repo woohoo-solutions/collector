@@ -53,11 +53,11 @@ run it yourself.
 
 ## What you received
 
-One archive, its signature and its checksum, for example for version 0.5.0:
+One archive, its signature and its checksum, for example for version 0.5.1:
 
-    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
-    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.asc
-    disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.sha256
+    disconet_collector-0.5.1-offline-linux-x86_64.tar.gz
+    disconet_collector-0.5.1-offline-linux-x86_64.tar.gz.asc
+    disconet_collector-0.5.1-offline-linux-x86_64.tar.gz.sha256
 
 The archive unpacks to one directory:
 
@@ -102,10 +102,10 @@ and a substituted bundle would bring its own copies.
 2. **Check the archive's signature against that keyring and unpack it:**
 
        gpgv --keyring ./woohoo-release.gpg \
-            disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.asc \
-            disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
-       tar -xzf disconet_collector-0.5.0-offline-linux-x86_64.tar.gz
-       cd disconet_collector-0.5.0-offline-linux-x86_64
+            disconet_collector-0.5.1-offline-linux-x86_64.tar.gz.asc \
+            disconet_collector-0.5.1-offline-linux-x86_64.tar.gz
+       tar -xzf disconet_collector-0.5.1-offline-linux-x86_64.tar.gz
+       cd disconet_collector-0.5.1-offline-linux-x86_64
 
    `gpgv` must say `Good signature` and exit with status 0. It checks against
    the one key in `woohoo-release.gpg` and nothing else, so a signature made
@@ -125,13 +125,13 @@ and a substituted bundle would bring its own copies.
    built the bundle from.
 
 If you were given only the `.sha256` file and no signature, `sha256sum
---check disconet_collector-0.5.0-offline-linux-x86_64.tar.gz.sha256` shows
+--check disconet_collector-0.5.1-offline-linux-x86_64.tar.gz.sha256` shows
 that the archive arrived whole, but not who made it. Ask for the signature.
 
 ## Install
 
 Run these commands from inside the unpacked bundle directory, where "Verify"
-step 2 left you (`cd disconet_collector-0.5.0-offline-linux-x86_64`): pip
+step 2 left you (`cd disconet_collector-0.5.1-offline-linux-x86_64`): pip
 reads `wheels/` and the requirements file from the current directory.
 
 Each version goes into a directory of its own, so that an upgrade never

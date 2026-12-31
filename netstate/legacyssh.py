@@ -23,10 +23,19 @@ spawned by unicon in place of `ssh` through the connection's `command:`
   CBC ciphers, `ssh-rsa` signatures) is offered after the modern ones, so a
   device that speaks anything better gets it.
 
-It is only ever used after OpenSSH refused a device's host key for its
-length; a device OpenSSH can talk to never reaches it. :func:`scan` is the
-same client reading a host key without logging in, for the first-use pin that
-`ssh-keyscan` cannot read either.
+* one login is one attempt: one password is sent, by keyboard-interactive
+  or by password, whichever the device asks for, and a refusal ends the
+  login (0.5.0 let asyncssh open a second attempt for each wrong password).
+
+It is used only after OpenSSH failed before any credential was sent, for a
+reason no OpenSSH option lifts: a host key under 1024 bits, whatever the run
+allows; and, only where the run allows legacy SSH, a group-exchange modulus
+under 2048 bits or another key-exchange refusal, an offer the installed
+OpenSSH cannot negotiate, a connection closed before the banner, or no `ssh`
+program on this machine. Never behind a jump host. A device OpenSSH can talk
+to never reaches it. :func:`scan` is the same client reading a host key
+without logging in, for the first-use pin that `ssh-keyscan` cannot read
+either.
 
 By hand: `disconet-ssh -l USER [-p PORT] --known-hosts FILE HOST`.
 """
@@ -38,6 +47,7 @@ import asyncio
 import base64
 import contextlib
 import os
+import re
 import shlex
 import sys
 import warnings
@@ -56,7 +66,26 @@ CONNECT_TIMEOUT = 30
 # The terminal the device is asked for when the relay's own stdin is not one.
 DEFAULT_COLUMNS = 200
 DEFAULT_ROWS = 24
-MAX_PASSWORD_PROMPTS = 3
+# One login is one attempt against the account: one password, by whichever
+# method the server asks for it. 0.5.0 allowed three, and after a refusal
+# asyncssh opened a second keyboard-interactive request before unicon had
+# even seen the second prompt, so each wrong password counted twice.
+MAX_PASSWORD_PROMPTS = 1
+# A keyboard-interactive round that asks for a password, in the languages
+# the estates are in, and one that asks for a second factor after it.
+PASSWORD_WORD = re.compile(
+    r"(?i)password|passwort|kennwort|lozinka|šifra|sifra|geslo|hasło|haslo|parola|contrase[ñn]a|senha|mot de passe"
+)
+SECOND_FACTOR_WORD = re.compile(r"(?i)passcode|\botp\b|token|code|verification|\bpin\b|authenticator|\bduo\b")
+
+
+def _normalised_round(prompts: Sequence[tuple[str, bool]]) -> str:
+    """A round's question, for comparing rounds: the last line of each prompt, lowercased, blanks folded."""
+    lines = []
+    for prompt, _echo in prompts:
+        last = [line for line in (prompt or "").splitlines() if line.strip()]
+        lines.append(" ".join((last[-1] if last else "").lower().split()))
+    return "\n".join(lines)
 
 # Offered after asyncssh's defaults, in this order: what classic IOS, early
 # NX-OS and ASA images, and old Junos speak. GSS key exchange is left out:
@@ -82,7 +111,7 @@ def _quiet() -> None:
     It is printed on stderr, which is the session unicon reads: a warning
     line in the middle of a login dialog is noise to the reader and a
     pattern risk to the state machine. The fact itself is in this module's
-    documentation and in OPERATING.md.
+    documentation: the legacy key exchange it offers is finite-field DH.
     """
     warnings.filterwarnings("ignore", message=".*Diffie-Hellman over finite fields.*")
     warnings.filterwarnings("ignore", category=DeprecationWarning, module="asyncssh")
@@ -292,21 +321,36 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
 
         def __init__(self) -> None:
             self.refusal: str | None = None
+            # Password rounds sent, and the other challenge rounds answered.
             self.prompts = 0
+            self.passed_rounds = 0
+            self.said_refused = False
+            self.first_round = ""
+            self.first_was_password = False
 
         def validate_host_public_key(self, host: str, addr: str, port_: int, key: Any) -> bool:
             self.refusal = _host_key_refusal(known_hosts, address, port, key)
             return self.refusal is None
 
+        def refused(self) -> None:
+            """Said once, as OpenSSH says it, so unicon reads the refusal."""
+            if not self.said_refused:
+                self.said_refused = True
+                _write(PERMISSION_RETRY + "\n")
+
         def password_auth_requested(self) -> str | None:
             if self.prompts >= MAX_PASSWORD_PROMPTS:
+                self.refused()
                 return None
-            if self.prompts:
-                _write(PERMISSION_RETRY + "\n")
             self.prompts += 1
             return _read_line("Password: ", echo=False)
 
         def kbdint_auth_requested(self) -> str | None:
+            # Once a password has gone out, by either method, no further
+            # request is opened: the server's next USERAUTH is the refusal.
+            if self.prompts >= MAX_PASSWORD_PROMPTS:
+                self.refused()
+                return None
             return ""
 
         def kbdint_challenge_received(
@@ -314,11 +358,24 @@ def _client_class(known_hosts: Path, address: str, port: int) -> type:
         ) -> list[str] | None:
             if not prompts:
                 return []
-            if self.prompts >= MAX_PASSWORD_PROMPTS:
+            asked = _normalised_round(prompts)
+            if self.prompts == 0:
+                # The first round, in any words ("Password:", "Enter PASSCODE:",
+                # "Lozinka:", "Token:"): the one credential this login gives.
+                self.prompts = 1
+                self.first_round = asked
+                self.first_was_password = bool(PASSWORD_WORD.search(asked))
+            elif not (
+                self.passed_rounds == 0 and self.first_was_password and asked != self.first_round
+                and SECOND_FACTOR_WORD.search(asked)
+            ):
+                # Only one further round, and only a second factor after a
+                # password: a passcode, an OTP, a token, a code. A re-ask of
+                # the password in other words ("Pogresna lozinka. Lozinka:"),
+                # or of the same factor, is a second attempt and is refused.
                 return None
-            if self.prompts:
-                _write(PERMISSION_RETRY + "\n")
-            self.prompts += 1
+            else:
+                self.passed_rounds += 1
             if instructions:
                 _write(instructions.rstrip("\n") + "\n")
             return [_read_line(prompt or "Password: ", echo) for prompt, echo in prompts]

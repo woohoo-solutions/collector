@@ -163,8 +163,8 @@ class TheNumbersTheDocumentsGiveAreTheCodes(unittest.TestCase):
         section = readme.split("## Retries, pacing and timeouts", 1)[1].split("\n## ", 1)[0]
         rows = re.findall(r"^\| [^|]+ \| (\d+)(?: s)? \| `(--[a-z-]+)` \|$", section, re.MULTILINE)
         self.assertEqual({flag for _value, flag in rows},
-                         {"--workers", "--login-interval", "--connect-retries", "--jump-host-sessions",
-                          "--connect-timeout", "--command-timeout"})
+                         {"--workers", "--login-interval", "--login-hold", "--connect-retries",
+                          "--jump-host-sessions", "--connect-timeout", "--command-timeout"})
         from netstate import collector
 
         for value, flag in rows:

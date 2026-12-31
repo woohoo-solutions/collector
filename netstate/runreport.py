@@ -48,7 +48,9 @@ LINE_PASSWORD = "line-password"
 TELNET_OFF = "telnet-off"
 NO_CLIENT = "no-client"
 TESTBED = "testbed"
+JUMP_HOST_COLLECTED = "jump-host-collected"
 INTERRUPTED = "interrupted"
+NEVER_COLLECTED = "never-collected"
 INTERNAL = "internal"
 OTHER = "other"
 COMMAND_TIMEOUT = "command-timeout"
@@ -133,9 +135,11 @@ REASONS: dict[str, tuple[str, str]] = {
         "(a line password is a telnet login), or give its credential a username. Then retry.",
     ),
     TELNET_OFF: (
-        "the testbed reaches the device over telnet, and --no-telnet rules that out",
-        "Nothing was sent. If the device has SSH, write `protocol: ssh` in its block and retry; "
-        "if it has none, it can only be collected by a run without --no-telnet.",
+        "the testbed reaches the device over telnet, or holds a connection command, option or field "
+        "--no-telnet does not accept",
+        "Nothing was sent. If the block says telnet and the device has SSH, write `protocol: ssh`; if "
+        "it holds a command, an option or a field --no-telnet does not accept, write a plain "
+        "`ssh [options] host` and a jump host as `proxy:` (README, `--no-telnet`). Then retry.",
     ),
     NO_CLIENT: (
         "no ssh or telnet program on this machine",
@@ -144,6 +148,15 @@ REASONS: dict[str, tuple[str, str]] = {
     TESTBED: (
         "the device's block in the testbed cannot be used",
         "Correct the block (failures.txt says what is wrong with it), then retry.",
+    ),
+    JUMP_HOST_COLLECTED: (
+        "also the jump host of another device of the run, and reached through a proxy of its own",
+        "Collect it on its own: collect --devices <its name>. A --retry-failed that selects it with "
+        "the devices behind it refuses it again.",
+    ),
+    NEVER_COLLECTED: (
+        "in the testbed, never collected by any run",
+        "Retry; only the devices that were not collected are collected, and merged in.",
     ),
     INTERRUPTED: (
         "the run was stopped before this device",
@@ -179,7 +192,7 @@ CONFIGURATION_COMMANDS = ("show running-config", "show configuration")
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
     AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, LINE_PASSWORD, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
-    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, TELNET_OFF, NO_CLIENT, TESTBED, INTERRUPTED, INTERNAL, OTHER,
+    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, TELNET_OFF, NO_CLIENT, TESTBED, JUMP_HOST_COLLECTED, NEVER_COLLECTED, INTERRUPTED, INTERNAL, OTHER,
     SESSION_LOST, COMMAND_TIMEOUT, COMMAND_FAILED,
 )
 
@@ -346,6 +359,16 @@ def _not_collected(manifest: dict[str, Any]) -> list[str]:
     return [str(name) for name in interrupted.get("not_collected") or [] if name not in devices]
 
 
+def never_collected(manifest: dict[str, Any]) -> list[str]:
+    """Devices of the testbed a merged result names as collected by no run behind it."""
+    devices = manifest.get("devices") or {}
+    aliases = manifest.get("requested_aliases") or {}
+    return [
+        str(name) for name in manifest.get("devices_never_collected") or []
+        if name not in devices and name not in aliases
+    ]
+
+
 def retry_names(manifest: dict[str, Any]) -> list[str]:
     """The devices `collect --retry-failed` collects again, as the manifest names them.
 
@@ -355,7 +378,8 @@ def retry_names(manifest: dict[str, Any]) -> list[str]:
     the same login gets the same refusal.
     """
     names = [str(name) for name, entry in (manifest.get("devices") or {}).items() if device_code(entry)]
-    return names + [name for name in _not_collected(manifest) if name not in names]
+    names += [name for name in _not_collected(manifest) if name not in names]
+    return names + [name for name in never_collected(manifest) if name not in names]
 
 
 @dataclass
@@ -383,6 +407,8 @@ def failure_groups(manifest: dict[str, Any]) -> list[Group]:
             found.setdefault(code, []).append(str(name))
     for name in sorted(_not_collected(manifest)):
         found.setdefault(INTERRUPTED, []).append(name)
+    for name in sorted(never_collected(manifest)):
+        found.setdefault(NEVER_COLLECTED, []).append(name)
     return [Group(code, found[code]) for code in ORDER if code in found]
 
 
@@ -592,7 +618,7 @@ def note_lines(manifest: dict[str, Any], limit: int = 8) -> list[str]:
 def count_line(manifest: dict[str, Any]) -> str:
     """One sentence: how many devices were collected, and how many of each kind were not."""
     devices = manifest.get("devices") or {}
-    missing = _not_collected(manifest)
+    missing = _not_collected(manifest) + never_collected(manifest)
     total = len(devices) + len(missing)
     statuses = [device_status(entry) for entry in devices.values()]
     done = sum(1 for status in statuses if status.startswith("ok"))

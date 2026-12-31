@@ -3,6 +3,292 @@
 Notable changes per release, newest first. `README.md` is the operator's
 guide to the current release; the full history is in git.
 
+## 0.5.1
+
+A correction release for 0.5.0. An independent review of 0.5.0 found
+defects in what it promised about passwords and clear text; each is
+corrected here with a test that failed on 0.5.0. Nothing new is added.
+Field status is unchanged and kept in one place: `README.md`, "Field
+status". 0.5.1 has been verified by its test suite only.
+
+### Security
+For anyone who ran 0.5.0. Each of these could expose a password or lock an
+account:
+
+- **A password could be sent in clear despite `--no-legacy-ssh`.** A device
+  whose SSH key exchange failed with "DH GEX group out of range" (a
+  group-exchange modulus under 2048 bits) was logged into over Telnet when
+  its TCP/23 answered. The README and this changelog said it would be
+  reported instead. It now is.
+- **A password could be sent in clear despite `--no-telnet`**, with a
+  testbed whose `connections: defaults: via:` named a Telnet connection:
+  every check read the `cli` connection, and the login was made over the
+  one the defaults named. The login is now made with `via=` the connection
+  every check was made on wherever the testbed names it (`cli` or
+  `connections: defaults: via:`); where it names none, every connection
+  of the device is checked.
+- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` every connection on the path is held to a plain ssh, on the device and on every jump host on the way, at every level. A literal `command:` is accepted only as `ssh [options] [user@]host`: the program `ssh`; the flags `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, `-t`, `-n`, `-N`, `-y`, alone or bundled (`-qC`); `-l`, `-p`, `-i`, `-c`, `-m` and `-e` with a value; `-o` with one of these keys, in any case: Port, User, IdentityFile, IdentitiesOnly, ConnectTimeout, ServerAliveInterval, ServerAliveCountMax, StrictHostKeyChecking, UserKnownHostsFile, GlobalKnownHostsFile, HostKeyAlias, CheckHostIP, KexAlgorithms, Ciphers, MACs, HostKeyAlgorithms, PubkeyAcceptedAlgorithms, PubkeyAcceptedKeyTypes, RequiredRSASize, PreferredAuthentications, PasswordAuthentication, KbdInteractiveAuthentication, GSSAPIAuthentication, PubkeyAuthentication, NumberOfPasswordPrompts, LogLevel, BatchMode, AddressFamily, Compression, ConnectionAttempts, TCPKeepAlive, ControlMaster, ControlPath, ControlPersist, ForwardAgent, RequestTTY, SendEnv, SetEnv, HashKnownHosts, UpdateHostKeys, CertificateFile, IdentityAgent, AddKeysToAgent, EscapeChar; options may stand before or after the one destination, and nothing that is not an option may follow it; an `ssh://` URI is refused. Every word may hold only letters, digits and `@ . _ : % + = , / ~ [ ] -` (an `-o` value may also hold a blank and `^`), so shell syntax is refused, and so is `-i "/home/a b/key"`; no command or option may hold a control character. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. The same holds for the fields unicon joins into that line: `protocol:` exactly `ssh` (or `telnet`, refused) where no `command:` is set (where one is, the command decides), `port:` a number from 1 to 65535, `ip:` and `host:` an address or hostname not starting with `-`, and every username unicon may choose (the device's, a connection's own `credentials:`, the testbed's, `tacacs:`, except the login name of this machine that pyATS fills `tacacs:` with, where every credential set the device can use gives a username: its own sets, each shadowing the testbed's set of the same name whole, the testbed's, and every `login_creds` entry of every connection, its `arguments:` included; `enable` counts only where a `login_creds` names it) without blanks, a leading `-`, shell syntax or control characters. A connection's `ssh_options` are held to the same list; a proxy entry may set only `device:` and `command:`; a connection with an `sshtunnel:` is refused. What is held to this is every connection on the path, used or not, whatever its `protocol:` or `class:`: every connection of the device (only the one the run passes as `via=`, which is `connections: defaults: via:` or else `cli`, where it passes one), every connection of every jump host any of them names, at every level, and every `proxy:` entry and its command at every level. The gate does not model which connection unicon takes: one connection that fails refuses the device. So under `--no-telnet` every connection on the path must pass, used or not: remove unused Telnet entries from jump hosts. A block for an API (`protocol:` exactly `netconf`, `https`, `http`, `restconf`, `rest`, `grpc` or `gnmi`, with no command, no `proxy:` and no `sshtunnel:`) is exempt from the protocol rule only: unicon spawns `<protocol> <host> <port>` for one it chooses, so its `ip:`, `host:` and `port:` are held to the same field rules as any connection. Without `--no-telnet` none of this applies.
+  0.5.1's earlier cuts tried to recognise Telnet by its spellings, and each
+  left a way past (a quoted remote command among them).
+- **Other ways to Telnet are closed**: an address whose SSH host key is
+  pinned is never logged into over Telnet (a reset or closed SSH port there
+  may be someone in the way), behind a jump host too. A host key whose signature does not verify
+  is refused like a changed key (cause `host-key-changed`): neither the
+  Collector's own client nor Telnet is tried after it. With first-use
+  pinning, Telnet under `--no-legacy-ssh` is thereby left only for an
+  address contacted for the first time, and a Telnet fallback no longer
+  becomes permanent (see `finalize` below). `--no-telnet` now also recognises `inetutils-telnet`,
+  `telnet.netkit`, `busybox telnet`, raw TCP clients (`nc`, `ncat`,
+  `netcat`, `socat`), `krb5-telnet`, `rlogin` and `rsh` anywhere in a
+  command, a command quoted inside it included (`sh -c 'telnet x'`, a
+  bastion's remote command, an ssh `RemoteCommand`), and a port argument of
+  23 (`ssh -p 23` is SSH and is not refused); and a jump host, at
+  any level, with any Telnet connection, used or not. A short RSA host key under `--no-legacy-ssh` goes to the Collector's
+  own client only, and is reported where that cannot take it. `--no-legacy-ssh` now also leaves out the legacy
+  algorithm options the testbed itself carries, in any form and on every
+  connection on the way, and refuses a literal command that names one.
+- **Wrong passwords could count more than once.** The Collector's own SSH
+  client (`disconet-ssh`) made two authentication attempts for each wrong
+  password, and up to three passwords per login: with an AAA lockout at
+  three or four failures, "stop after two refusals" could lock the account.
+  It now sends one password per login.
+- **More attempts reached an account than the limit.** A jump host slow to
+  refuse was sent a third password after the gate's hold: a login that has
+  reached its prompt now holds its place until its verdict (one slower than
+  the hold to show its prompt is the documented gap, below). A refusal at a jump host was not counted against
+  the username the devices share (it now is, towards the limit in a row, and
+  never against a username already accepted); `Admin` and `admin` were two
+  accounts; and
+  `init --check` counted per credential set, not per account, missed a
+  connection closed after the password, and sent `enable` (and the enable
+  password) after the login. Each is corrected.
+- **A password prompt the device printed within the first second was not
+  seen** (unicon logs it above its own line), so the password was sent
+  again by another way in, and `init --check` and `collect` did not stop on
+  a wrong password there. It is read now.
+- **A login that only timed out was counted as a refused password.**
+  unicon's timeout message lists the refusal patterns it was waiting for,
+  so one slow or filtered first device stopped every login of the run and
+  blamed the password. A refusal is now read only from unicon's own refusal
+  or from the device's words after a credential prompt.
+- **A sheet's password column could become a device name.** `init
+  --addresses` with a `.csv` or `.xlsx` sheet could take the password
+  column for the devices' names. The password then stood in
+  `testbed.yaml`, in snapshot directory names, the manifest, `collect.log`,
+  `failures.txt` and the export. A column whose header names a credential
+  is never read as a name now, in English, German and Serbian (password,
+  PW, Passwort, Kennwort, Lozinka, Šifra, TACACS, AuthKey, Korisnik and more),
+  a header that says name is preferred, and a sheet with no header row
+  gives no names at all (below).
+- **Passwords could stand in what `init` printed**: a row left out of a
+  sheet was printed whole, password cell included; an error during
+  `init --check` or the jump host's login could repeat a typed passcode; and
+  a `DISCONET_` variable a testbed names for a password, but whose name says
+  neither PASSWORD nor SECRET, was asked for with echo. Each is corrected.
+- **Behind a jump host**, a device's host key question was answered yes
+  even where the estate had the address pinned with a different key. It is
+  now answered from the estate's `known_hosts`.
+- **Some lines this machine opens were not held to the estate's pinned
+  host keys**, in every run: a jump host that has a `proxy:` of its own
+  (unicon opens it from here all the same, and its key was answered yes and
+  written to `~/.ssh/known_hosts`), a connection written with `host:`
+  rather than `ip:`, a literal `command:` that is a plain ssh command, the
+  command of a jump host's own `proxy:` entry (unicon spawns it from this
+  machine), and a `protocol:` that is not exactly `ssh` (`ssh -v`,
+  `ssh -oStrictHostKeyChecking=no`, `ssh ` with a blank: unicon drops the
+  connection's `ssh_options` from that line). The first four are now pinned
+  (the options go right after `ssh` in a command); a literal command that
+  is not plain ssh is said in the run log to be outside the policy; a
+  `protocol:` other than exactly `ssh` or `telnet` is refused (an API
+  block's, `netconf`, `https` and the like, with no command, proxy or
+  tunnel, aside).
+
+**What to do:**
+
+1. Upgrade to 0.5.1.
+2. Check every testbed `init` wrote from a `.csv` or `.xlsx` sheet: if a
+   device's name is one of your passwords, rename the block, and delete the
+   snapshots, logs and exports that carry that name.
+3. Behind a jump host, 0.5.0 answered yes to the jump host's question
+   about every device key it had not seen, whatever the estate had pinned.
+   Clear the devices' entries from each jump host's own `known_hosts`
+   (`ssh-keygen -R <address>` there) so the next run checks them against
+   the estate's pins. Where a jump host had a `proxy:` of its own, a
+   connection used `host:`, or a device was reached by a literal ssh
+   `command:`, clear those addresses from this machine's
+   `~/.ssh/known_hosts` too: 0.5.0 accepted them there unconfirmed.
+4. Change any password that may have been exposed: one used with
+   `--no-legacy-ssh` or `--no-telnet` against a device that has Telnet
+   open (look for `telnet` in the `Reached` column or the manifest's
+   `protocol`), one in a sheet's password column, and one typed at a
+   jump host prompt that `init` printed.
+5. Re-lock what pins 0.5.0: DiscoNet 1.6.2 locks `disconet-collector==0.5.0`,
+   and the (DiscoNet, Collector) pairs that mopgen checks need 0.5.1.
+
+### Changes an operator will notice
+- **`finalize` no longer writes `protocol: telnet`** after a Telnet
+  fallback. The block keeps `protocol: ssh` and gains a comment saying the
+  last run reached the device over Telnet; the next run tries SSH first.
+  0.5.0 made one fallback, for a busy VTY or a reset port, permanent. The
+  finalize summary says `telnet` for such a device, where it said
+  `protocol`.
+- **Standalone `finalize` comments out a device only for its own
+  failure.** A device that failed for this machine's or the run's own reason
+  (no `ssh` or `telnet` program, no login loaded, a host key refused with nobody to ask, a key that could not be read and pinned, the jump host's own client refusing the key, a login that ended at the jump host, `--no-telnet`, an internal error, an interrupt, an unusable block) is left as it is.
+- **A retry reports what is still missing.** A device added to the testbed
+  after the whole run is collected by the next retry straight away and
+  named; where that retry was limited by `--devices`, the merged result
+  names it `never-collected` and counts it as not collected. Where one has
+  left the testbed since and the retry has nothing else to do, the retry
+  writes a merged run without it, with its own failures.txt, so the summary,
+  gaps() and an export agree from any directory. A retry exits
+  0 only when the merged result is the whole estate: `--retry-failed
+  --devices` that leaves nothing to retry names the devices that still need
+  one and exits 1; a run whose only gaps are privilege gaps is partial
+  (exit 1); a retry whose merge failed exits 1 (it could exit 0 or 3) and
+  prints the retry to run again, not `export`.
+- **The retry command a run prints carries `--double-enable`.**
+- **`init` asks before a sweep of more than a /16** (65,534 addresses), and
+  without a terminal refuses it unless the new `init --yes` is given. 0.5.0
+  swept a `/8` from the collecting machine without a question.
+- **`init`**: an address the file lists as telnet is asked on TCP/22 first
+  and written as ssh where SSH answers; a `--subnet` written with host bits
+  set wider than a /16 (`240.20.30.1/8`) is refused, both readings named; a
+  sheet's row whose name cell is empty is named after its address.
+- **`init --check` logs in and sends nothing after the login** but, where
+  pyATS lands at a privileged prompt, one `enable` with no password, and its
+  description now says what it is: not `collect`'s access order.
+- **A `Password for user@host:` prompt** and `Enter passphrase for key
+  ...:`, which unicon answers, now end the access order like any other
+  credential prompt.
+- **A legacy-SSH retry** is made only from the ssh client's own refusal
+  line, never from a banner that quotes one, and never once a credential
+  was asked for.
+- **Telnet under `--no-legacy-ssh`** remains for the cases no algorithm
+  settles: nothing on TCP/22, SSH-1 only, a connection closed before the key
+  exchange, no `ssh` program. The README's flag table says so.
+- **`support-bundle`** cuts every packed transcript at its first command,
+  also of a device recorded as not connected (one that answered
+  `show version` before a second `enable` failed).
+- **The parse guard** also shadows the spawn's `_send`.
+- **A testbed of two route processors** (`connections: a:, b:` and nothing
+  naming one) is logged into as pyATS chooses, as in 0.5.0: the login is
+  made with `via=` only where `cli` or `connections: defaults: via:` names
+  the connection.
+- **`collect --crawl-scope`** refuses an address with its mask wider than
+  a /16, as `init --subnet` does.
+- **Keyboard-interactive through the Collector's own client**: the first
+  round, in any words, gets the one credential. A second round is answered
+  only after a first that asked for a password, only where it is a different
+  question, and only where it asks for a second factor (passcode, OTP,
+  token, code, verification, PIN, authenticator, Duo). Never more than two
+  rounds in one login; a re-ask, in the same words or others, is refused.
+- **Logins with one credential**: a login that has reached a password
+  prompt holds its place until its verdict; one that has not gives it up
+  after the hold, as before, so silent addresses do not stall the rest. The
+  accepted gap: a device or jump host that takes longer than the hold (20 s,
+  the new `collect --login-hold`, above 0, which also sets how long a login
+  through a jump host holds back the next one there) to show its password prompt can let a
+  third login, or more, reach the prompt before the first refusal is
+  counted; raise `--login-hold` for such estates.
+- **A sheet's name column**: the column whose whole header is a name
+  header (`name`, `hostname`, `router`, `switch`, `naziv`, `gerät` ...),
+  and no credential word; two are refused, and `init` writes nothing. A
+  sheet with no header row (.csv, .tsv, .xlsx) gives no names: every device
+  is named by its address, which `finalize` renames to the hostname it
+  reports, with one warning to add a header named `name` above the
+  device-name column (0.5.0 guessed a column, and named devices by
+  passwords). A headed column that is not headed as the name never names
+  the devices. A hand-kept text list reads each row's one name-like word
+  wherever it stands, filler (`N/A`, `TBA`, `unassigned`, `n/a (old)` ...)
+  aside; a column that also holds filler needs at least two names in at
+  least half of its cells. A row whose name cell is empty is named by its
+  address, and no other cell of a row is ever its name. A row left out is
+  printed with its line, its addresses and the column titles only.
+- **`-o HostKeyAlgorithms=-ssh-rsa`** and other options that take
+  algorithms away, or add modern ones, are not counted as legacy and are
+  not taken out under `--no-legacy-ssh`; `-o RequiredRSASize` under 2048
+  is. An `ssh -F <file>` configuration is not read.
+
+### Known issues
+- In a default run (without `--no-telnet`), an API block with a crafted
+  `host:` or `port:` can pass options to a program named like its
+  protocol (HTTPie's `http`, for one): the field checks apply only under
+  `--no-telnet`. As in 0.5.0.
+- A connection-level `credentials:` set with no username still lets this
+  machine's login name, which pyATS fills `tacacs.username` with, go
+  unchecked; it takes a crafted login name on this machine.
+- A device that failed, or that an interrupted run did not reach, and that
+  was then removed from the testbed, still makes `--retry-failed` exit 2
+  where it was the only one to retry.
+
+### Formats, exit codes and flags
+- **Manifest, additive**: a merged manifest may carry
+  `devices_never_collected` (list of names) and `requested_aliases`
+  (testbed name to held name), which `Snapshot.gaps()` already read;
+  `settings_differ` (list of the run settings the merged runs disagree on:
+  `double_enable`, `connection_policy`, `mode`, `connect_timeout`); and each
+  `merged_from` entry now records that run's own values of those four. The
+  top-level keys keep their names, types and the earlier run's values, as
+  in 0.5.0. A device entry may carry `testbed_legacy_ssh_removed` (the
+  legacy algorithm options `--no-legacy-ssh` took out of its testbed
+  options for the run, algorithm names only). No key changes type or
+  disappears.
+- **Fixed in default runs**: the first login behind a jump host whose key
+  was new failed as `host-key-unpinned` though the key was pinned (the
+  failed connection could not be destroyed, and the login was not made
+  again; the next run collected); an HA pair's new key was never pinned
+  (its refusal is in each member's own log); a plain ssh command with two
+  ports was pinned for the last, and OpenSSH connects to the first.
+- **Failure codes**, new: `never-collected`, and `jump-host-collected` (a
+  device another device of the run reaches as its first jump host, and that
+  is itself behind a proxy: collect it on its own, `collect --devices
+  <name>`; a `--retry-failed` that selects it with the devices behind it
+  refuses it again), in `failures.txt` and the summary.
+- **Manifest, `host_key_trust`**: a device reached by a literal ssh command
+  that is plain ssh now records its pin's origin (as an `ip:` connection
+  does) where 0.5.0 recorded `unmanaged`. A literal command that is not
+  plain ssh, one with a tab between its words or an option outside the
+  list included, is still `unmanaged`: the pins do not reach it, and the
+  run log says so.
+- **Testbed written by `finalize`**: no `protocol: telnet`/`port: 23`
+  rewrite; a comment instead.
+- **Testbed written by `init`**: a sheet with no header row (.csv, .tsv,
+  .xlsx) names every device by its address, where 0.5.0 took a column's
+  words.
+  A device's proxy that names a `servers:` entry rather than a device of
+  the testbed is refused in every run (that hop's line carries none of the
+  estate's pinned host keys): write the jump host as a device. A jump
+  host's own `proxy:` is not refused. A connection whose `protocol:` is not
+  exactly `ssh` or `telnet` (`ssh `, `SSH`, `ssh -v`, a path, `nc`; an API
+  block with no command, proxy or tunnel aside) is refused in every run
+  (`testbed`; under `--no-telnet`, `telnet-off`), and so is the own login of
+  a device that another device of the same run reaches as its first jump
+  host where it is itself reached through a proxy (`jump-host-collected`).
+  Under `--no-telnet`, testbeds with a literal command, option or field
+  outside the plain-ssh list anywhere on the path are refused where 0.5.0
+  logged in, an unused Telnet entry on a jump host included. Jump hosts
+  that name each other as proxies (a loop) refuse the device in every run:
+  0.5.0 followed the loop until the process died, every device of the run
+  lost with it. A testbed written by `init` from a sheet may
+  name a device differently (by address, where 0.5.0 took another cell).
+- **Exit codes**: the values are unchanged; `collect --retry-failed` exits
+  1 in four cases where 0.5.0 exited 0 (or 3): a `--devices` filter that
+  left nothing to retry, a run whose only gaps are privilege gaps, a merge
+  that failed, and a device added to the testbed that a `--devices`-limited
+  retry did not collect.
+- **Flags**: `init --yes` (sweep more than a /16 without asking) and
+  `collect --login-hold SEC` (above 0) are new. None removed.
+- **State files**: `known_hosts`, `testbed.settings.yaml` and the estate
+  database are unchanged.
+- **For programs that use the engine**: `login_dialog()` takes
+  `known_hosts=`; `LoginGovernor.gate()` and `admit()` take the jump hosts'
+  own account keys; `plain_ssh_command()`, `plain_ssh_options()` and
+  `not_plain_ssh()` say what `--no-telnet` accepts; `merge_runs()` takes
+  `testbed_names=` and `testbed_devices=`; every
+  `device.connect()` is made with `via=` where the testbed names the
+  connection. Defaults are as before.
+
 ## 0.5.0
 
 The pilot-readiness release. The Collector now writes its own testbed

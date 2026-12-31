@@ -399,16 +399,28 @@ def _connections(device: Any) -> list[Any]:
     return [connection for connection in values if hasattr(connection, "get")]
 
 
-def spawned_here(connection: Any) -> bool:
+def address_of(connection: Any) -> str:
+    """The address unicon puts on the line: `ip:`, else `host:`, else ""."""
+    if not hasattr(connection, "get"):
+        return ""
+    return str(connection.get("ip") or connection.get("host") or "")
+
+
+def spawned_here(connection: Any, hop: bool = False) -> bool:
     """Is this an ssh session this machine's own client opens?
 
-    Not a telnet connection, and not a hop typed on a jump host.
+    Not a telnet connection, and not a line typed on a jump host. A jump
+    host's own connection (``hop``) is opened from here whatever its own
+    `proxy:` says: unicon does not follow a jump host's proxy. `host:`
+    counts as `ip:` does. Only `protocol: ssh` exactly: unicon builds no
+    `ssh_options` into the line of any other spelling, and the collection
+    refuses those (:func:`netstate.collector.protocol_not_ssh_or_telnet`).
     """
-    if not hasattr(connection, "get") or not connection.get("ip"):
+    if not address_of(connection):
         return False
-    if str(connection.get("protocol") or "ssh").lower() != "ssh":
+    if str(connection.get("protocol") or "ssh") != "ssh":
         return False
-    return not connection.get("proxy")
+    return hop or not connection.get("proxy")
 
 
 def _several_passwords(connection: Any) -> bool:
@@ -427,18 +439,69 @@ def _several_passwords(connection: Any) -> bool:
     return False
 
 
-def apply(device: Any, path: Path | str, one_password: bool = False) -> list[str]:
+# Where a literal command goes, if it is a plain ssh command the policy can
+# be put into: (address, port), else None (netstate.collector.plain_ssh_destination).
+Literal = Callable[[str], "tuple[str, int] | None"]
+
+
+def literal_commands(device: Any, hop: bool = False) -> list[tuple[Any, str]]:
+    """The literal commands this machine itself spawns for ``device``, with the mapping that holds each.
+
+    A connection's own `command:` where it has no `proxy:` (with one, it is
+    typed on the hop). For a first jump host (``hop``) also the commands of
+    its own `proxy:` entries: unicon spawns the last of them from here, with
+    the jump host's username, in place of the jump host's own line.
+    """
+    found: list[tuple[Any, str]] = []
+    for connection in _connections(device):
+        command = connection.get("command")
+        if command and (hop or not connection.get("proxy")):
+            found.append((connection, "command"))
+        if not hop:
+            continue
+        proxy = connection.get("proxy")
+        for entry in proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else []):
+            if hasattr(entry, "get") and entry.get("command"):
+                found.append((entry, "command"))
+    return found
+
+
+def _pinned_command(command: str, prefix: str) -> str:
+    """``command`` with ``prefix`` put right after its program, once."""
+    program, _blank, rest = command.strip().partition(" ")
+    if rest.startswith(prefix):
+        return command
+    return f"{program} {prefix} {rest}".strip()
+
+
+def apply(
+    device: Any, path: Path | str, one_password: bool = False, hop: bool = False,
+    literal: Literal | None = None,
+) -> list[str]:
     """Put the policy in front of every ssh connection this machine spawns for ``device``.
 
     Idempotent. Returns the policy keys the testbed set itself on those
     connections, which the policy now overrides, so the caller can say so.
     ``one_password`` also holds the client to one password per login
-    (ONE_PASSWORD), unless the testbed asks for more itself.
+    (ONE_PASSWORD), unless the testbed asks for more itself. ``hop``: the
+    device is the first jump host of a login, opened from here whatever its
+    own `proxy:` says. ``literal`` tells a literal command that is a plain
+    ssh command: the policy goes right after `ssh` in it. Any other literal
+    command is outside the policy.
     """
     prefix = policy_options(path)
     overridden: list[str] = []
+    if literal is not None:
+        for holder, key in literal_commands(device, hop):
+            command = str(holder.get(key) or "")
+            if literal(command) is None or command.strip().partition(" ")[2].startswith(prefix):
+                # Not plain ssh, or held already (a jump host two devices share).
+                continue
+            overridden.extend(name for name in POLICY_KEYS if name.lower() in command.lower())
+            added = f"{prefix} {ONE_PASSWORD}" if one_password and _PROMPTS_KEY not in command.lower() else prefix
+            holder[key] = _pinned_command(command, added)
     for connection in _connections(device):
-        if not spawned_here(connection):
+        if not spawned_here(connection, hop):
             continue
         current = str(connection.get("ssh_options") or "")
         if current == prefix or current.startswith(prefix + " "):
@@ -462,18 +525,27 @@ class Target:
         return host_pattern(self.address, self.port)
 
 
-def targets(devices: Iterable[Any]) -> list[Target]:
-    """Every (device, address, port) the run's own ssh client will open, once each."""
+def targets(devices: Iterable[Any], hops: Iterable[Any] = (), literal: Literal | None = None) -> list[Target]:
+    """Every (device, address, port) the run's own ssh client will open, once each.
+
+    ``hops`` are first jump hosts, opened from here whatever their own
+    `proxy:` says. ``literal`` reads where a plain ssh literal command goes.
+    """
     found: dict[tuple[str, int], Target] = {}
-    for device in devices:
+    for device, hop in [*((device, False) for device in devices), *((device, True) for device in hops)]:
+        for holder, key in literal_commands(device, hop) if literal is not None else []:
+            assert literal is not None
+            where = literal(str(holder.get(key) or ""))
+            if where is not None:
+                found.setdefault(where, Target(str(getattr(device, "name", "")), where[0], where[1]))
         for connection in _connections(device):
-            if not spawned_here(connection):
+            if not spawned_here(connection, hop):
                 continue
             try:
                 port = int(connection.get("port") or SSH_PORT)
             except (TypeError, ValueError):
                 port = SSH_PORT
-            address = str(connection.get("ip"))
+            address = address_of(connection)
             found.setdefault((address, port), Target(str(getattr(device, "name", "")), address, port))
     return list(found.values())
 
@@ -592,8 +664,12 @@ def confirm_first_use(
     scanner: Callable[[str, int], list[ScannedKey]] | None = None,
     slow_scanner: Callable[[str, int], list[ScannedKey]] | None = None,
     answers: Callable[[str, int], bool] | None = None,
+    hops: Iterable[Any] = (),
+    literal: Literal | None = None,
 ) -> dict[str, str]:
     """Ask about every unpinned key, one target at a time, before any login.
+
+    ``hops`` are first jump hosts (:func:`targets`).
 
     Returns, by address pattern, what happened: "pinned", "accepted-new",
     "declined" or "unreadable". A target already pinned is not contacted.
@@ -607,7 +683,7 @@ def confirm_first_use(
     outcome: dict[str, str] = {}
     if slow_scanner is None and scanner is None:
         slow_scanner = _slow_scan
-    for target in targets(devices):
+    for target in targets(devices, hops, literal):
         if is_pinned(path, target.address, target.port):
             continue
         keys = (scanner or scan)(target.address, target.port)

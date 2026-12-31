@@ -1803,6 +1803,9 @@ class TheLogFileSaysWhatHappenedWithoutVerbose(unittest.TestCase):
     def test_a_run_writes_which_way_in_was_used(self):
         case = FragileTestCase("test_the_log_line")
         case.setUp()
+        # Its own cleanups too: they stop the patches its setUp started, which
+        # tearDown alone left in place for every test after this one.
+        self.addCleanup(case.doCleanups)
         self.addCleanup(case.tearDown)
         with self.assertLogs("netstate", level="INFO") as logged:
             case.collect(case.device("pe-1#\n"))

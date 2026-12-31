@@ -178,6 +178,20 @@ def build_bundle(
         missing.append("collect.log")
     for device, entry in sorted((manifest.get("devices") or {}).items()):
         relative = str(entry.get("connect_log") or "")
+        if runreport.device_code(entry):
+            # An HA pair's route processors: each one's login, cut as the
+            # transcript's is (a failed pair's dialog is only there).
+            folder = (root / relative).parent if relative else root / str(device)
+            for member in sorted(folder.glob("connect_[abcd].log")) if folder.is_dir() else []:
+                if not _inside(root, member):
+                    continue
+                text = redact_log(_head(member) if entry.get("connected") else _tail(member), secrets)
+                cut = login_part(text)
+                if cut is None and entry.get("connected"):
+                    missing.append(f"{member.relative_to(root)} ({device} logged in, and where its login "
+                                   f"ends cannot be told; not packed)")
+                    continue
+                texts.append((str(member.relative_to(root)), cut or text))
         if not relative or not runreport.device_code(entry):
             continue
         path = root / relative
@@ -194,6 +208,11 @@ def build_bundle(
                                f"not packed)")
                 continue
             dialog = login
+        else:
+            # Not logged in, as the manifest has it, and yet a command may
+            # have been answered: `show version` before a second `enable`
+            # that then timed out. Cut there too (0.5.0 packed it whole).
+            dialog = login_part(dialog) or dialog
         texts.append((relative, dialog))
     where = Path(error_logs) if error_logs is not None else Path.cwd()
     try:

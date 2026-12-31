@@ -55,6 +55,7 @@ from netstate.resilience import Resilience
 DEFAULT_BASE_DIR = "snapshots"
 # What `collect` runs with where a flag does not say otherwise.
 DEFAULT_LOGIN_INTERVAL = Resilience.collector().login_interval
+DEFAULT_LOGIN_HOLD = Resilience.collector().login_hold
 DEFAULT_CONNECT_RETRIES = Resilience.collector().connect_retries
 DEFAULT_JUMP_HOST_SESSIONS = Resilience.collector().jump_host_sessions
 STATUSES = ("parsed", "empty", "unparsed", "raw", "failed")
@@ -163,11 +164,31 @@ def _feature_list(value: str) -> list[str]:
 
 def _cidr(value: str) -> list[str]:
     parts = [part.strip() for part in value.split(",") if part.strip()]
+    from netstate.crawl import parse_fence
+
     for part in parts:
         try:
             ipaddress.ip_network(part, strict=False)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"not a subnet: {part}") from exc
+        try:
+            # An address with its mask wider than a /16 is refused, both readings named.
+            parse_fence([part])
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return parts
+
+
+def _subnet(value: str) -> list[str]:
+    """`init --subnet`: refused as `init` words it, with both readings of a wide address with its mask."""
+    from netstate.inventory import InventoryError, parse_subnet
+
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    for part in parts:
+        try:
+            parse_subnet(part)
+        except InventoryError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
     return parts
 
 
@@ -254,6 +275,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--login-interval", type=_pause, default=DEFAULT_LOGIN_INTERVAL, metavar="SEC",
                          help="least time between two login starts, across all workers "
                               f"(default: {DEFAULT_LOGIN_INTERVAL:g}; 0 starts them as workers are free)")
+    collect.add_argument("--login-hold", type=_hold, default=DEFAULT_LOGIN_HOLD, metavar="SEC",
+                         help="how long a login that has not yet shown a password prompt keeps the next "
+                              "one with its credential waiting, and the next login through the same jump "
+                              "host; raise it for devices slow to ask. Above 0 "
+                              f"(default: {DEFAULT_LOGIN_HOLD:g})")
     collect.add_argument("--connect-retries", type=int, default=DEFAULT_CONNECT_RETRIES, metavar="N",
                          help="further attempts at a device whose connect failed in a transient way "
                               "(refused, closed before a prompt, timed out), made after the others; "
@@ -384,6 +410,17 @@ def _seconds(value: str) -> float:
     return seconds
 
 
+def _hold(value: str) -> float:
+    """--login-hold: a number of seconds above 0 (0 would hold a login's place for ever)."""
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if not 0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds above 0, not {value!r}")
+    return seconds
+
+
 def _pause(value: str) -> float:
     try:
         seconds = float(value)
@@ -426,7 +463,7 @@ def _add_testbed_commands(sub: Any) -> None:
             f"second login, a line password, enable twice) is installed with the Collector: {EXAMPLE_TESTBED}"
         ),
     )
-    init.add_argument("--subnet", action="append", type=_cidr, metavar="CIDR",
+    init.add_argument("--subnet", action="append", type=_subnet, metavar="CIDR",
                       help="management subnet to sweep (repeatable, or comma-separated)")
     init.add_argument("--addresses", metavar="FILE",
                       help="file of management addresses, one per line (or .csv, .xlsx); optional "
@@ -471,6 +508,9 @@ def _add_testbed_commands(sub: Any) -> None:
                            "Stops after 2 password refusals in a row, so the account is not locked out")
     init.add_argument("--check-limit", type=int, default=0, metavar="N",
                       help="with --check, log in to only the first N devices (default: all)")
+    init.add_argument("--yes", action="store_true",
+                      help="sweep more than a /16 (65,534 addresses) without asking; without it, a sweep "
+                           "that large is asked about at a terminal and refused without one")
     init.add_argument("-v", "--verbose", action="store_true", help="log the sweep to the terminal")
     init.set_defaults(func=cmd_init)
 
@@ -542,6 +582,7 @@ def _init_request(args: argparse.Namespace, interactive: bool) -> Any:
         no_telnet=args.no_telnet,
         check=args.check,
         check_limit=args.check_limit,
+        large_sweep=args.yes,
     )
     if not request.subnets and not request.addresses_file:
         if not interactive:
@@ -896,6 +937,9 @@ def _access_flags(args: argparse.Namespace) -> list[str]:
         ("--no-legacy-ssh", args.no_legacy_ssh),
         ("--no-telnet", args.no_telnet),
         ("--strict-host-keys", args.strict_host_keys),
+        # How the devices were logged in to, so the retry logs in the same
+        # way (0.5.0 left it out, and a retry after --double-enable sent one).
+        ("--double-enable", getattr(args, "double_enable", False)),
     ) if given]
 
 
@@ -1065,10 +1109,69 @@ def _collect(args: argparse.Namespace) -> int:
     same_device: dict[str, str] = {}
     devices = args.devices
     if base is not None:
-        wanted = runreport.retry_names(base.manifest)
-        if args.devices:
-            wanted = [name for name in wanted if name in args.devices]
+        needed = runreport.retry_names(base.manifest)
+        if testbed.devices:
+            # A device no run collected is named while the testbed has it:
+            # one removed since is not asked for (and does not leave a retry
+            # with nothing live to do).
+            never = set(runreport.never_collected(base.manifest))
+            needed = [name for name in needed if name not in never or name in testbed.devices]
+            # And one added to the testbed after the run, which that run's
+            # record cannot name (0.5.0 said every device was collected).
+            held_now, _gone = merge.current_names(
+                [str(name) for name in base.manifest.get("devices") or {}], set(testbed.devices), testbed.text,
+            )
+            deselected = {str(name) for name in base.manifest.get("devices_not_requested") or []}
+            aliases = set((base.manifest.get("requested_aliases") or {}).keys())
+            added = [
+                name for name in testbed.targets(None)
+                if name not in held_now.values() and name not in deselected and name not in aliases
+                and name not in needed and name not in testbed.jump_hosts
+            ]
+            shown = [name for name in added if not args.devices or name in args.devices]
+            if shown:
+                _out(f"Not in {base.snapshot_id}, added to {testbed.path} since: {', '.join(shown)}; "
+                     f"collected now and merged in.")
+            needed += added
+        wanted = [name for name in needed if name in args.devices] if args.devices else list(needed)
+        if not wanted and needed:
+            # Only the --devices filter left nothing: the run itself still has
+            # devices to retry, and is not complete (0.5.0 said it was, exit 0).
+            _out(f"Nothing to retry among {', '.join(args.devices)}: none of them failed in "
+                 f"{base.snapshot_id}. These do: {', '.join(needed)}.")
+            _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', *_access_flags(args), _base_flag(args))}")
+            return EXIT_PARTIAL
         if not wanted:
+            left = [name for name in runreport.never_collected(base.manifest)
+                    if testbed.devices and name not in testbed.devices]
+            record = base.manifest
+            if left:
+                # A device no run collected has left the testbed since: the
+                # record on disk says so, in a merged run of its own, so the
+                # summary, failures.txt, gaps() and an export agree with it
+                # from wherever they are read.
+                try:
+                    cleared = merge.merge_runs(
+                        base.root, base.root, args.base_dir,
+                        testbed_devices=set(testbed.devices),
+                    )
+                except (merge.MergeError, OSError) as exc:
+                    _out(f"Not recorded: {exc}. {', '.join(left)} left {testbed.path}, and "
+                         f"{base.snapshot_id} still names them.")
+                    return EXIT_PARTIAL
+                with contextlib.suppress(OSError):
+                    runreport.write_failures(cleared.root, cleared.manifest)
+                record = cleared.manifest
+                _out(f"Recorded: {', '.join(left)}, which no run collected, has left {testbed.path}; "
+                     f"{cleared.root.name} is {base.snapshot_id} without it.")
+            state = runreport.exit_state(record)
+            if state == "partial":
+                # Nothing a retry can cure, but not complete: privilege gaps,
+                # or a configuration the account may not read.
+                _out(f"Nothing to retry in {base.snapshot_id}: what is missing there a retry would miss "
+                     f"again (see {base.root / runreport.FAILURES_NAME}).")
+                _out(f"Next: {_command_line('export', _base_flag(args))}")
+                return EXIT_PARTIAL
             _out(f"Nothing to retry: every device of {base.snapshot_id} was collected.")
             _out(f"Next: {_command_line('export', _base_flag(args))}")
             return EXIT_COMPLETE
@@ -1114,7 +1217,9 @@ def _collect(args: argparse.Namespace) -> int:
             _out(f"Retrying:   {len(target)} device(s) of run {base.snapshot_id} that were not collected "
                  f"in full" + (f" ({mix})" if mix else ""))
         elif devices:
-            _out(f"Devices:    {len(target)} of {len(listed) or '?'} in {testbed.path}"
+            # Of every device of the testbed: one named that is also a jump
+            # host made "3 of 2".
+            _out(f"Devices:    {len(target)} of {len(testbed.devices) or '?'} in {testbed.path}"
                  + (f" ({mix})" if mix else ""))
         else:
             _out(f"Devices:    {len(target) or 'those'} in {testbed.path}" + (f" ({mix})" if mix else ""))
@@ -1192,6 +1297,7 @@ def _collect(args: argparse.Namespace) -> int:
 
     resilience = Resilience.collector(
         login_interval=max(0.0, args.login_interval),
+        login_hold=args.login_hold,
         connect_retries=max(0, args.connect_retries),
         jump_host_sessions=args.jump_host_sessions,
     )
@@ -1283,9 +1389,16 @@ def _collect(args: argparse.Namespace) -> int:
     # A retry and the run it went back to become one result.
     result_root, result = root, manifest
     merged_note = ""
+    merge_failed = False
     if base is not None:
         try:
-            merged = merge.merge_runs(base.root, root, args.base_dir, same_device=same_device)
+            held_now, _gone = merge.current_names(
+                [str(name) for name in base.manifest.get("devices") or {}], set(testbed.devices), testbed.text,
+            ) if testbed.devices else ({}, [])
+            merged = merge.merge_runs(
+                base.root, root, args.base_dir, same_device=same_device, testbed_names=held_now,
+                testbed_devices=set(testbed.devices) if testbed.devices else None,
+            )
             result_root, result = merged.root, merged.manifest
             answers = sum(len(commands) for commands in merged.commands_kept.values())
             merged_note = (
@@ -1298,6 +1411,7 @@ def _collect(args: argparse.Namespace) -> int:
         except (merge.MergeError, OSError) as exc:
             merged_note = (f"  Not merged: {exc}. The retry stands alone in {root}; "
                            f"the earlier run is {base.root}")
+            merge_failed = True
     with contextlib.suppress(OSError):
         runreport.write_failures(result_root, result)
 
@@ -1376,6 +1490,15 @@ def _collect(args: argparse.Namespace) -> int:
              f"and merged with it:")
         _out(f"Next: {retry}")
         return _leave(EXIT_INTERRUPTED, progress)
+    if merge_failed:
+        # The retry alone is not the estate, and export would pick the older
+        # whole run without the devices retried here: never complete, never
+        # "nothing" (0.5.0 said either). The merge is asked for again.
+        assert base is not None
+        _out(f"The retry was not merged into {base.snapshot_id}, so neither run holds the whole estate. "
+             f"Free the space or fix the cause above, then merge them by retrying again:")
+        _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', '--retry-failed', f'--snapshot {base.root}', *_access_flags(args), _base_flag(args))}")
+        return EXIT_PARTIAL
     if state == "nothing":
         _out("No device was reached; nothing was collected. Fix the cause above, then:")
         _out(f"Next: {_command_line('collect', f'--testbed {args.testbed}', *_access_flags(args), _base_flag(args))}")

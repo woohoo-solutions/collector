@@ -258,12 +258,19 @@ class TheColumnsAreChosenPerTable(unittest.TestCase):
         hosts = inventory.read_hosts(path)
         self.assertEqual([host.name for host in hosts], ["pe-1", "pe-2", ""])
 
-    def test_without_a_header_the_name_that_differs_on_every_row_is_the_device(self):
+    def test_without_a_header_several_columns_of_words_name_nothing(self):
+        # 0.5.1: a sheet with no header row takes names only from the one
+        # column that holds words; with a site and a status beside the
+        # names, every device is named by its address, and the log says why.
         path = self.write("inventory.csv", (
             "SiteA;active;pe-1;192.0.2.1\n"
             "SiteA;active;pe-2;192.0.2.2\n"
         ))
-        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+        with self.assertLogs("netstate.inventory", "WARNING") as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual([host.name for host in hosts], ["", ""])
+        self.assertTrue(any("this sheet has no header row, so no names are read from it" in line
+                            for line in logged.output))
 
     def test_a_line_with_its_name_first_still_reads_in_a_text_list(self):
         # A hand-kept list is not a table; a row with one address and one
@@ -302,7 +309,9 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         return path
 
     def test_a_headerless_list_of_ragged_rows_reads_the_one_address_in_each(self):
-        path = self.write("ips.csv", "R1;192.0.2.11\n192.0.2.12;R2\n;R3;192.0.2.13\n")
+        # A hand-kept text list (0.5.1: a CSV or a sheet like it is refused,
+        # as the release tests for init show).
+        path = self.write("ips.txt", "R1;192.0.2.11\n192.0.2.12;R2\n;R3;192.0.2.13\n")
         hosts = inventory.read_hosts(path)
         self.assertEqual([(h.address, h.name) for h in hosts],
                          [("192.0.2.11", "R1"), ("192.0.2.12", "R2"), ("192.0.2.13", "R3")])
@@ -311,7 +320,8 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         path = self.write("mgmt.csv", "R1;240.15.1.5/24\n240.15.2.0/28\nR3;240.15.1.7/32\n")
         found = inventory.read_address_file(path)
         self.assertEqual([str(n) for n in found.networks], ["240.15.2.0/28"])
-        self.assertEqual([(h.address, h.name) for h in found.hosts], [("240.15.1.5", "R1"), ("240.15.1.7", "R3")])
+        # 0.5.1: a sheet with no header row gives no names.
+        self.assertEqual([(h.address, h.name) for h in found.hosts], [("240.15.1.5", ""), ("240.15.1.7", "")])
 
     def test_a_sheet_whose_only_address_column_is_headed_network_is_still_read_and_said(self):
         # The header word decides between columns, not against the only one:
@@ -342,8 +352,10 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         self.assertEqual([(h.address, h.name) for h in hosts], [("192.0.2.11", "R1")])
         skipped = [line for line in logged.output if "left out" in line and "line 3" in line]
         self.assertEqual(len(skipped), 1, logged.output)
+        # 0.5.1: the line, its addresses and the column titles, no other cell.
+        self.assertIn("255.255.255.0", skipped[0])
+        self.assertNotIn("R2", skipped[0].replace("Hostname", ""))
         self.assertIn(str(path), skipped[0])
-        self.assertIn("R2", skipped[0])
 
     def test_an_empty_device_cell_does_not_fall_back_to_the_network_address(self):
         path = self.write("ipam.csv", (
@@ -369,7 +381,8 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
 
     def test_a_mask_before_the_address_on_a_one_row_list_is_not_the_device(self):
         path = self.write("ipam.csv", "255.255.255.0;192.0.2.11;R1\n")
-        self.assertEqual([(h.address, h.name) for h in inventory.read_hosts(path)], [("192.0.2.11", "R1")])
+        # 0.5.1: no names from a sheet with no header row; the address holds.
+        self.assertEqual([(h.address, h.name) for h in inventory.read_hosts(path)], [("192.0.2.11", "")])
 
     def test_a_network_or_broadcast_address_given_with_its_mask_is_not_a_device(self):
         path = self.write("ipam.csv", (

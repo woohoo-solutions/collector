@@ -250,8 +250,36 @@ _NOT_THE_DEVICE = re.compile(
 # "Site name" column is not one.
 _NAME_HEADERS = frozenset({
     "hostname", "host name", "host", "name", "device", "device name", "node",
-    "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet",
+    "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet", "gerätename", "geraetename",
+    "router", "switch",
 })
+
+
+# A header that names a credential: its column is never a device's name.
+# By word, so "Monkey" is not "key" and "Username" is "user". In 0.5.0 a
+# password column, whose values differ on every row, won the count of
+# distinct names, and the password became the device's key in the testbed,
+# its snapshot directory, the log and the export.
+# A header is read word by word: split on everything that is not a letter,
+# so `ssh_password`, `Device_Password`, `pwd1` and `api_key` are read as
+# their words (0.5.1's second cut missed them at the underscore).
+def _header_words(title: str) -> list[str]:
+    return [word for word in re.split(r"[^a-zA-Z\u00C0-\u024F]+", (title or "").lower()) if word]
+
+
+# A word of a header that names a credential: its column is never a device's
+# name. In the three languages the sheets come in.
+_CREDENTIAL_WORD = re.compile(
+    r"pass\w*|pwd?|secrets?|keys?|authkeys?|community|psk|enable|tokens?|otp|pin|credentials?|"
+    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|authentication|"
+    r"geslo|hasło|haslo|parola|lösenord|losenord|wachtwoord|contraseña|contrasena|senha|mot"
+)
+def _names_a_credential(title: str) -> bool:
+    return any(_CREDENTIAL_WORD.fullmatch(word) for word in _header_words(title))
+
+
+class AmbiguousNameColumn(InventoryError):
+    """Two columns could each be the devices' names, and no header says which."""
 
 
 def _cells(cells: Sequence[str]) -> list[str]:
@@ -322,11 +350,11 @@ def _protocol_of(text: str) -> str:
 
 
 def _names_in(cells: Sequence[str]) -> dict[int, str]:
-    """The cells that could be a device's name, by column: not an address, an OS or a protocol."""
+    """The cells that could be a device's name, by column: not an address, an OS, a protocol or filler."""
     return {
         index: text for index, text in enumerate(cells)
         if text and not _valid_address(text) and not _os_of(text) and not _protocol_of(text)
-        and HOSTNAME.match(text)
+        and not _filler(text) and HOSTNAME.match(text)
     }
 
 
@@ -339,6 +367,8 @@ class _Columns:
     # A column the header calls the name is the name on every row, even a
     # row that leaves it empty and has a site or a status beside it.
     name_by_header: bool = False
+    # A hand-kept list whose rows put their one name in any of these columns.
+    ragged: tuple[int, ...] = ()
     address_title: str = ""
     # The header's cells, so each row can tell the gateway's column from the device's.
     titles: tuple[str, ...] = ()
@@ -377,6 +407,11 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     addresses: dict[int, set[str]] = {}
     unheaded: dict[int, set[str]] = {}
     names: dict[int, set[str]] = {}
+    # How many rows give each column a name-like cell at all, and any text.
+    filled: dict[int, int] = {}
+    texts: dict[int, int] = {}
+    # And how many give it filler (`N/A`, `TBA`, ...), which is no name.
+    fillers: dict[int, int] = {}
     for row in rows:
         cells = _cells(row)
         if not _addresses_in(cells):
@@ -390,6 +425,16 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
             unheaded.setdefault(index, set()).add(address)
         for index, text in _names_in(cells).items():
             names.setdefault(index, set()).add(text.lower())
+            filled[index] = filled.get(index, 0) + 1
+        for index, text in enumerate(cells):
+            # Any text but an address, a subnet, an OS or a protocol, which
+            # are read for what they are.
+            if text and not _valid_address(text) and _valid_network(text) is None \
+                    and not _os_of(text) and not _protocol_of(text):
+                if _filler(text):
+                    fillers[index] = fillers.get(index, 0) + 1
+                else:
+                    texts[index] = texts.get(index, 0) + 1
 
     def title(index: int) -> str:
         return header[index] if index < len(header) else ""
@@ -407,13 +452,166 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     if addresses:
         columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
         columns.address_title = title(columns.address)
-    if names:
-        columns.name = max(
-            names,
-            key=lambda index: (title(index).lower() in _NAME_HEADERS, len(names[index]), -index),
-        )
-        columns.name_by_header = title(columns.name).lower() in _NAME_HEADERS
+    _choose_name_column(columns, rows, header, names, filled, texts, source, fillers)
     return columns
+
+
+def _hand_kept_list(source: str) -> bool:
+    """Is this table a hand-kept text list, not a CSV or a workbook's sheet?"""
+    return not re.search(r"\.(?:csv|tsv|xlsx)(?::|$)", (source or "").lower())
+
+
+# What a cell under a name header holds where nobody wrote the device's name:
+# it is no name, and the device is named by its address until finalize
+# renames it to the hostname it reports.
+# Compared after casefolding and taking out blanks, brackets and punctuation:
+# `N/A.`, `( blank )`, `<blank>`, `[blank]` and `-` are all one of these.
+_NO_NAME = frozenset({
+    "", "na", "nan", "none", "null", "nil", "tba", "tbc", "tbd", "x", "xxx", "empty", "blank", "unknown",
+    "pending", "nk", "spare", "unassigned",
+})
+
+
+def _filler(text: str) -> bool:
+    """Does this cell say that nobody wrote a name (`N/A`, `TBA`, `#N/A`, `-`, `n/a (old)`, ...)?
+
+    The same test under a name header, in a sheet with no header and in a
+    hand-kept list: a filler cell is an empty one. Read with what stands in
+    brackets taken out, and by its first word as well as whole, so a note
+    after the filler (`N/A (old)`, `TBA - new site`) leaves it filler.
+    """
+    stripped = text.strip()
+    if stripped.startswith(("-", "#")):
+        return True
+    bare = re.sub(r"\([^)]*\)|\[[^\]]*\]|<[^>]*>|\{[^}]*\}", " ", stripped.casefold()).strip()
+    words = bare.split()
+    return any(
+        re.sub(r"[\W_]+", "", candidate) in _NO_NAME
+        for candidate in (bare, *(words[:1] if words else ()), stripped.casefold())
+    )
+
+
+def _named_cell(text: str) -> str:
+    """The name a cell under a name header gives, or "" where it gives none."""
+    if (
+        _filler(text)
+        or not any(character.isalpha() for character in text) or _valid_address(text)
+        or _valid_network(text) is not None or _is_ipv6(text) or _os_of(text) or _protocol_of(text)
+    ):
+        return ""
+    return text
+
+
+def _refuse_names(source: str, header: Sequence[str], why: str, advice: bool = True) -> AmbiguousNameColumn:
+    titles = ", ".join(repr(title) for title in header if title) or "no header row"
+    return AmbiguousNameColumn(
+        f"{source or 'the inventory'}: {why}, so no name is guessed and nothing is written "
+        f"(columns: {titles})" + (". Add a header named `name` above the device-name column" if advice else "")
+    )
+
+
+def _choose_name_column(
+    columns: _Columns, rows: Sequence[Sequence[str]], header: Sequence[str],
+    names: dict[int, set[str]], filled: dict[int, int], texts: dict[int, int], source: str,
+    fillers: dict[int, int] | None = None,
+) -> None:
+    """The column the devices' names are read from, or none; refused where it is not certain.
+
+    (a) A column whose whole header is a name header (`name`, `hostname`,
+    `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
+    refused.
+    (b) A sheet with no header row (.csv, .tsv, .xlsx) gives no names, and
+    says so once. A hand-kept text list: each row's one name-like word
+    wherever it stands, filler aside (:func:`_filler`), from columns whose
+    words are all hostname-like and different (with filler, at least two of
+    them, in at least half of the cells). Two or more are refused,
+    unless no row holds a name in more than one of them (a hand-kept list
+    whose rows put their one name anywhere). None: no names; every device is
+    named by its address.
+
+    0.5.0 chose by counting, then fell back to another cell of the row, and
+    a password column became the devices' names; each heuristic added since
+    opened another way. When unsure, this refuses.
+    """
+    def title(index: int) -> str:
+        return header[index] if index < len(header) else ""
+
+    exact = [
+        index for index, text in enumerate(header)
+        if text.strip().casefold() in _NAME_HEADERS and not _names_a_credential(text)
+    ]
+    if len(exact) > 1:
+        raise _refuse_names(source, header, "more than one column is headed as the devices' name")
+    if exact:
+        columns.name = exact[0]
+        columns.name_by_header = True
+    else:
+        # (b) only for a column with no header: a sheet with no header row,
+        # or a hand-kept list. A headed column that is not headed as the name
+        # never names the devices, whatever it holds: under an unlisted word
+        # (`Geslo`, `Access code`) it may be a password.
+        # A sheet with a header row has no unheaded column that names
+        # devices either: a blank title over a password column wrote the
+        # passwords as device names.
+        headed = any(header)
+        if headed:
+            if names:
+                log.warning(
+                    "%s: no column is headed as the device name; add a header named `name` to use the "
+                    "names in this sheet", source or "the inventory",
+                )
+        elif not _hand_kept_list(source):
+            # A sheet with no header row (.csv, .tsv, .xlsx) gives no names:
+            # every rule that guessed a column, in seven rounds of review,
+            # named devices by passwords or lost every name some other way.
+            # Each device is named by its address; finalize renames it to the
+            # hostname it reports.
+            if any(texts.values()) or any(fillers.values() if fillers else ()):
+                log.warning(
+                    "%s: this sheet has no header row, so no names are read from it; add a header "
+                    "named `name` above the device-name column to use them", source or "the inventory",
+                )
+        else:
+            # A hand-kept text list, read as 0.5.1's ninth cut read it: each
+            # row's one name-like word wherever it stands. A column that also
+            # holds filler qualifies only with at least two different names,
+            # in at least half of the cells it fills (`N/A`, `N/A`, a password
+            # was one "name"; so was a status column's `active`). A column
+            # with no filler is read as before: a one-device list keeps its name.
+            fillers = fillers or {}
+
+            def enough(index: int, found: set[str]) -> bool:
+                if not fillers.get(index):
+                    return True
+                return len(found) >= 2 and filled.get(index, 0) >= fillers[index]
+
+            qualified = [
+                index for index, found in names.items()
+                if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+                and enough(index, found)
+            ]
+            if len(qualified) > 1:
+                several = any(
+                    sum(1 for index in qualified if index in _names_in(_cells(row))) > 1
+                    for row in rows if _addresses_in(_cells(row))
+                )
+                if several:
+                    raise _refuse_names(
+                        source, header,
+                        "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
+                        + " could each be the devices' names (put each device's name in the same "
+                        "column, or add a header named `name` above it)",
+                        advice=False,
+                    )
+                columns.ragged = tuple(qualified)
+            elif qualified:
+                columns.name = qualified[0]
+    if columns.name is not None:
+        log.info(
+            "%s: the devices' names are read from column %d%s",
+            source or "the inventory", columns.name + 1,
+            f" ({title(columns.name)})" if title(columns.name) else "",
+        )
 
 
 def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = None) -> Host | None:
@@ -439,13 +637,20 @@ def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = N
         address = next(iter(addresses.values()))
     else:
         return None
-    names = _names_in(cells)
     if columns.name_by_header and columns.name is not None:
-        name = names.get(columns.name, "")
-    elif columns.name in names:
-        name = names[columns.name]
+        # The column headed as the name: its cell, whatever it holds but an
+        # address; testbedgen.safe_name makes a key of it.
+        text = cells[columns.name] if columns.name < len(cells) else ""
+        name = _named_cell(text)
+    elif columns.name is not None:
+        name = _names_in(cells).get(columns.name, "")
+    elif columns.ragged:
+        candidates = [text for index, text in _names_in(cells).items() if index in columns.ragged]
+        name = candidates[0] if len(candidates) == 1 else ""
     else:
-        name = names[min(names)] if names else ""
+        # No name column: every device is named by its address. A row's other
+        # cells are never taken for its name (0.5.0 took the password).
+        name = ""
     os_name = next((found for text in cells if text and (found := _os_of(text))), "")
     listed = next((found for text in cells if text and (found := _protocol_of(text))), "")
     return Host(
@@ -509,10 +714,18 @@ def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Column
             f"column {columns.address + 1}{named} holds no device address, "
             f"and no other cell holds the one address a device could have"
         )
+    # Only the cells that explain the decision: the addresses, and the name
+    # where the table has a column for it. The rest of the row may be a
+    # password, a community or a key, and `init` has no secret registered to
+    # take out of its log (0.5.0 printed the row whole).
+    row = _cells(cells)
+    shown = [text for text in row if text and (_valid_address(text) or _valid_network(text) is not None)]
+    titles = [title for title in columns.titles if title]
     log.warning(
         "%s, line %d: %s (a mask, a network or broadcast address, or a gateway is not one), "
-        "so the row is left out: %s",
-        source, line, where, " | ".join(_cells(cells)),
+        "so the row is left out. Its addresses: %s%s",
+        source, line, where, ", ".join(shown) or "none",
+        f"; the columns: {', '.join(titles)}" if titles else "",
     )
 
 
@@ -544,7 +757,9 @@ def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
     A hand-kept list of ragged rows, the name before the address on one line
     and after it on the next, gives the sniffer no column count to agree on;
     read as commas, each line was one cell and the list was refused. The
-    separator the lines use most is still the separator.
+    separator the lines use most is still the separator. Its names are then
+    refused (0.5.1): in a CSV a name read from a different column on each row
+    could be a password; the same list saved as .txt is read row by row.
     """
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     try:
@@ -824,6 +1039,11 @@ IPV4_ONLY = (
 )
 
 
+# The widest subnet typed with host bits set that is still read as the
+# subnet they are in.
+HOST_BITS_TOLERATED_FROM = 16
+
+
 def parse_subnet(text: str) -> ipaddress.IPv4Network:
     """The subnet to sweep, of any size. An IPv6 one is refused, and said to be."""
     try:
@@ -834,6 +1054,20 @@ def parse_subnet(text: str) -> ipaddress.IPv4Network:
         ) from exc
     if not isinstance(network, ipaddress.IPv4Network):
         raise InventoryError(f"{network} is an IPv6 subnet; {IPV4_ONLY}")
+    if (
+        network.prefixlen < HOST_BITS_TOLERATED_FROM
+        and "/" in text and ipaddress.ip_interface(text.strip()).ip != network.network_address
+    ):
+        # `240.15.1.33/24` is typed for the subnet one's own address is in,
+        # and is read so. `240.20.30.1/8` is an address with its mask, which a
+        # file reads as that one address; 0.5.0 swept all of 240.0.0.0/8 for
+        # it without a word. Wider than a /16 it is refused, both readings named.
+        address = ipaddress.ip_interface(text.strip()).ip
+        raise InventoryError(
+            f"'{text.strip()}' is the address {address} with its mask, not a subnet. Write "
+            f"{network} to sweep the subnet ({max(network.num_addresses - 2, 1):,} addresses), "
+            f"or {address}/32 for the one address"
+        )
     return network
 
 
@@ -1329,23 +1563,19 @@ def survey(
     pending = targets()
     while window := list(islice(pending, max(1, chunk))):
         sources = {address: source for source, address in window}
-        telnet_first = [
-            address for address in sources
-            if address in named and named[address].listed_protocol == TELNET
-        ]
-        ssh_first = [address for address in sources if address not in telnet_first]
-        on_ssh = prober.states(ssh_first, SSH_PORT) if ssh_first else {}
-        ask_telnet = [a for a in ssh_first if on_ssh.get(a, (NOT_PROBED, ""))[0] != OPEN] + telnet_first
+        # SSH first for every address, one the list calls telnet included: a
+        # device that answers SSH is written as ssh, and the list's word is
+        # said to differ. 0.5.0 asked such an address TCP/23 first and wrote
+        # it as telnet even where SSH answered.
+        on_ssh = prober.states(list(sources), SSH_PORT)
+        ask_telnet = [a for a in sources if on_ssh.get(a, (NOT_PROBED, ""))[0] != OPEN]
         on_telnet = prober.states(ask_telnet, TELNET_PORT) if ask_telnet else {}
-        ask_again = [a for a in telnet_first if on_telnet.get(a, (NOT_PROBED, ""))[0] != OPEN]
-        if ask_again:
-            on_ssh.update(prober.states(ask_again, SSH_PORT))
 
         for address, source in sources.items():
             ssh_state, banner = on_ssh.get(address, ("", ""))
             telnet_state = on_telnet.get(address, ("", ""))[0]
             host = named.get(address)
-            if telnet_state == OPEN and (address in telnet_first or ssh_state != OPEN):
+            if telnet_state == OPEN and ssh_state != OPEN:
                 protocol, port, banner = TELNET, TELNET_PORT, ""
             elif ssh_state == OPEN:
                 protocol, port = "", SSH_PORT
@@ -1363,7 +1593,7 @@ def survey(
                 host = Host(address=address, source=f"{source}{via}")
             elif host.listed_protocol and host.listed_protocol != (protocol or "ssh"):
                 result.disagreements.append(
-                    f"{address} is listed as {host.listed_protocol} and answered only on "
+                    f"{address} is listed as {host.listed_protocol} and answered on "
                     f"TCP/{port}; it is written as {protocol or 'ssh'}"
                 )
             host.protocol, host.port, host.reachable = protocol, port, True

@@ -83,9 +83,11 @@ class FromARunOnDisk(unittest.TestCase):
         self.assertNotIn("dev_192_0_2_11", devices)
         # The ssh options the login needed, exactly.
         self.assertEqual(devices["dev_192_0_2_12"]["connections"]["cli"]["ssh_options"], LEGACY)
-        # The protocol and port actually used.
+        # A telnet fallback is noted, not made permanent (0.5.1): the block
+        # still says ssh, and the next run tries SSH first.
         self.assertEqual(devices["dev_192_0_2_13"]["connections"]["cli"],
-                         {"protocol": "telnet", "ip": "192.0.2.13", "port": 23})
+                         {"protocol": "ssh", "ip": "192.0.2.13"})
+        self.assertIn("reached this device over telnet, in clear", self.testbed.read_text())
         # Not reached: commented out with the reason, not deleted.
         self.assertNotIn("dev_192_0_2_14", devices)
         text = self.testbed.read_text()
@@ -97,7 +99,7 @@ class FromARunOnDisk(unittest.TestCase):
         self.assertEqual(backup.read_text(encoding="utf-8"), self.before)
         self.assertIn(f"the file as it was is kept as {backup}", printed)
         for said in ("renamed    dev_192_0_2_11 -> pe-north-1", "os         dev_192_0_2_11: corrected to iosxr",
-                     "protocol   dev_192_0_2_13: telnet", "ssh        dev_192_0_2_12",
+                     "telnet     dev_192_0_2_13: reached over telnet", "ssh        dev_192_0_2_12",
                      "disabled   dev_192_0_2_14"):
             self.assertIn(said, printed)
 
@@ -381,7 +383,8 @@ class ADeviceNameYamlWouldNotReadAsText(unittest.TestCase):
         self.assertIn('  # "2960":', text)
         self.assertIn("disabled   2960", printed)
         self.assertEqual(testbedgen.disabled_devices(text), {"2960": "192.0.2.50"})
-        self.assertEqual(yaml.safe_load(text)["devices"]["true"]["connections"]["cli"]["protocol"], "telnet")
+        self.assertEqual(yaml.safe_load(text)["devices"]["true"]["connections"]["cli"]["protocol"], "ssh")
+        self.assertIn("reached this device over telnet", text)
         self.assertEqual(_pyats_names(self.testbed), ["sw-1", "true"])
         # It answers on the next run: brought back, under the name it had, as text.
         self.run_on_disk("20260812T090000Z", TUESDAY, {"2960": answered, "true": answered, "sw-1": answered})

@@ -283,7 +283,9 @@ class TheTestbedCanSwitchAWayInOffForOneDevice(LadderTestCase):
                 self.assertFalse(outcome.connected)
                 self.assertEqual(device.commands, [])
                 self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
-                self.assertIn("--no-telnet rules telnet out", outcome.error)
+                # A literal command is refused as not plain ssh (0.5.1), a
+                # telnet block as telnet; both name the flag.
+                self.assertIn("--no-telnet", outcome.error)
                 self.patched["port_answers"].assert_not_called()
 
     def test_a_declared_telnet_device_is_still_reached_where_the_run_did_not_say_never(self):
@@ -670,7 +672,8 @@ class TheLoginDialogAnswersTheHostKeyQuestion(unittest.TestCase):
         dialog = collector.login_dialog((), accept_new_host_key=True, accepted=lambda: told.append("yes"), answers=2)
         for _ in range(5):
             dialog.statements[0].action(spawn)
-        self.assertEqual(spawn.sendline.call_count, 2)
+        # Asked again it is answered no (0.5.1), never left to unicon's own "yes".
+        self.assertEqual([call.args[0] for call in spawn.sendline.call_args_list], ["yes", "yes", "no", "no", "no"])
         self.assertEqual(told, ["yes", "yes"])
 
     def test_yes_needs_openssh_s_whole_question_last_in_the_buffer(self):
@@ -1554,7 +1557,13 @@ class TheManifestRecordsHowEachDeviceWasReached(LadderTestCase):
         access = self.collect(device).as_dict()["access"]
         self.assertEqual((access["protocol"], access["host_key_trust"]), ("telnet", None))
 
+        # 0.5.1 round 9: a plain ssh command carries the run's pins, and its
+        # trust is read from them (none here: no known_hosts); any other
+        # command is outside the host-key policy.
         device = self.device("sw-1#\n", errors=[None], connection={"command": "ssh -l netops 192.0.2.12"})
+        access = self.collect(device).as_dict()["access"]
+        self.assertEqual((access["protocol"], access["host_key_trust"]), ("command", None))
+        device = self.device("sw-1#\n", errors=[None], connection={"command": "sshpass-wrapper 192.0.2.12"})
         access = self.collect(device).as_dict()["access"]
         self.assertEqual((access["protocol"], access["host_key_trust"]), ("command", "unmanaged"))
 

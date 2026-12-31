@@ -49,8 +49,22 @@ def referenced(text: str) -> list[str]:
 
 
 def is_secret(name: str) -> bool:
-    """Whether the variable holds a password, and so is typed without echo."""
-    return "PASSWORD" in name or "SECRET" in name
+    """Whether the variable may hold a secret, and so is typed without echo.
+
+    Every variable but a username: `DISCONET_PW`, `DISCONET_TACACS` and
+    `DISCONET_OTP` are passwords as much as `DISCONET_PASSWORD` is, and 0.5.0,
+    which went by the words PASSWORD and SECRET, echoed them as they were typed.
+    """
+    upper = name.upper()
+    # A word of a secret anywhere in the name decides: DISCONET_USER_PASSWORD
+    # is a password whatever else it says.
+    if any(word in upper for word in SECRET_WORDS):
+        return True
+    return not ("USERNAME" in upper or upper.endswith("_USER") or "_USER_" in upper)
+
+
+# Parts of a variable's name that make it a secret, whatever else it names.
+SECRET_WORDS = ("PASS", "PW", "SECRET", "KEY", "TOKEN", "OTP")
 
 
 def missing(names: Iterable[str], environ: MutableMapping[str, str] | None = None) -> list[str]:

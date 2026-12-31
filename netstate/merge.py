@@ -230,7 +230,17 @@ def _sources_of(run: Run, taken: list[str]) -> list[dict[str, Any]]:
         "devices_taken": list(taken),
         "collector_versions": [str(version)] if version else [],
         "commands_sha256": run.manifest.get("commands_sha256"),
+        # The settings the run read its devices under, so a merge of runs
+        # made under different ones says which device was read how.
+        **{key: run.manifest[key] for key in RUN_SETTINGS if key in run.manifest},
     }]
+
+
+# The run-level settings that apply to every device a run read. A merge keeps
+# the earlier run's at the top level, as 0.5.0 did, names under
+# `settings_differ` each one the runs behind it disagree on, and records each
+# run's own in `merged_from`.
+RUN_SETTINGS = ("double_enable", "connection_policy", "mode", "connect_timeout")
 
 
 def _read_by(run: Run, name: str) -> tuple[str, str]:
@@ -376,7 +386,8 @@ class Merged:
 
 def merge_runs(
     base_root: Path | str, newer_root: Path | str, base_dir: Path | str | None = None,
-    same_device: dict[str, str] | None = None,
+    same_device: dict[str, str] | None = None, testbed_names: dict[str, str] | None = None,
+    testbed_devices: set[str] | None = None,
 ) -> Merged:
     """Write one snapshot out of a run and a later run of some of its devices.
 
@@ -397,6 +408,13 @@ def merge_runs(
     hostname stay two devices. Every file a taken command names is
     hard-linked into the new directory, or copied where a link cannot be
     made. ``features`` is what every device in the result was asked for.
+
+    ``testbed_names`` maps a name the result holds a device under to the
+    name the testbed gives it today, where they differ. A device in the
+    testbed that no run behind the result was asked for (added after the
+    whole run) is written as `devices_never_collected`, with
+    `requested_aliases` for the names that are one device: 0.5.0 dropped
+    it, and the merged run then said every device was collected.
     """
     from netstate.collector import (
         _new_snapshot_root,
@@ -565,8 +583,43 @@ def merge_runs(
             manifest.pop(key, None)
             if value:
                 manifest[key] = value
+        differ = [
+            key for key in RUN_SETTINGS
+            if len({json.dumps(source.get(key), sort_keys=True) for source in sources if key in source}) > 1
+        ]
+        manifest.pop("settings_differ", None)
+        if differ:
+            manifest["settings_differ"] = differ
         if not same_testbed(newer.manifest, str(base.manifest.get("testbed") or "")):
             manifest["testbed"] = newer.manifest.get("testbed")
+        # The testbed's devices that no run behind this result collected or
+        # deliberately left out: what the retry was not asked for, less what
+        # the result holds under any of its names, what a run cut short
+        # already names, and what the earlier run's own --devices left out.
+        held_names = set(devices) | set(alias.values())
+        aliases = {
+            now: name for name, now in (testbed_names or {}).items() if name in devices and now != name
+        }
+        aliases.update({new: old for old, new in alias.items()})
+        deselected = {str(name) for name in base.manifest.get("devices_not_requested") or []}
+        cut_short = set(still_missing(base.manifest)) | set(still_missing(newer.manifest))
+        never = [
+            str(name) for name in dict.fromkeys([
+                *(base.manifest.get("devices_never_collected") or []),
+                *(newer.manifest.get("devices_never_collected") or []),
+                *(newer.manifest.get("devices_not_requested") or []),
+            ])
+            if str(name) not in held_names and str(name) not in aliases and str(name) not in deselected
+            and str(name) not in cut_short
+            # One taken out of the testbed since is no longer the estate's.
+            and (testbed_devices is None or str(name) in testbed_devices)
+        ]
+        manifest.pop("devices_never_collected", None)
+        manifest.pop("requested_aliases", None)
+        if never:
+            manifest["devices_never_collected"] = never
+        if aliases:
+            manifest["requested_aliases"] = aliases
         manifest.pop("logins_stopped", None)
         if newer.manifest.get("logins_stopped"):
             manifest["logins_stopped"] = newer.manifest["logins_stopped"]

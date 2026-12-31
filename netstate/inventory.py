@@ -410,6 +410,8 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     # How many rows give each column a name-like cell at all, and any text.
     filled: dict[int, int] = {}
     texts: dict[int, int] = {}
+    # And how many give it filler (`N/A`, `TBA`, ...), which is no name.
+    fillers: dict[int, int] = {}
     for row in rows:
         cells = _cells(row)
         if not _addresses_in(cells):
@@ -428,8 +430,11 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
             # Any text but an address, a subnet, an OS or a protocol, which
             # are read for what they are.
             if text and not _valid_address(text) and _valid_network(text) is None \
-                    and not _os_of(text) and not _protocol_of(text) and not _filler(text):
-                texts[index] = texts.get(index, 0) + 1
+                    and not _os_of(text) and not _protocol_of(text):
+                if _filler(text):
+                    fillers[index] = fillers.get(index, 0) + 1
+                else:
+                    texts[index] = texts.get(index, 0) + 1
 
     def title(index: int) -> str:
         return header[index] if index < len(header) else ""
@@ -447,7 +452,7 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     if addresses:
         columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
         columns.address_title = title(columns.address)
-    _choose_name_column(columns, rows, header, names, filled, texts, source)
+    _choose_name_column(columns, rows, header, names, filled, texts, source, fillers)
     return columns
 
 
@@ -463,19 +468,26 @@ def _hand_kept_list(source: str) -> bool:
 # `N/A.`, `( blank )`, `<blank>`, `[blank]` and `-` are all one of these.
 _NO_NAME = frozenset({
     "", "na", "nan", "none", "null", "nil", "tba", "tbc", "tbd", "x", "xxx", "empty", "blank", "unknown",
-    "pending", "nk", "spare",
+    "pending", "nk", "spare", "unassigned",
 })
 
 
 def _filler(text: str) -> bool:
-    """Does this cell say that nobody wrote a name (`N/A`, `TBA`, `#N/A`, `-`, ...)?
+    """Does this cell say that nobody wrote a name (`N/A`, `TBA`, `#N/A`, `-`, `n/a (old)`, ...)?
 
     The same test under a name header, in a sheet with no header and in a
-    hand-kept list: a filler cell is an empty one.
+    hand-kept list: a filler cell is an empty one. Read with what stands in
+    brackets taken out, and by its first word as well as whole, so a note
+    after the filler (`N/A (old)`, `TBA - new site`) leaves it filler.
     """
-    return (
-        re.sub(r"[\W_]+", "", text.casefold()) in _NO_NAME
-        or text.startswith("-") or text.strip().startswith("#")
+    stripped = text.strip()
+    if stripped.startswith(("-", "#")):
+        return True
+    bare = re.sub(r"\([^)]*\)|\[[^\]]*\]|<[^>]*>|\{[^}]*\}", " ", stripped.casefold()).strip()
+    words = bare.split()
+    return any(
+        re.sub(r"[\W_]+", "", candidate) in _NO_NAME
+        for candidate in (bare, *(words[:1] if words else ()), stripped.casefold())
     )
 
 
@@ -501,6 +513,7 @@ def _refuse_names(source: str, header: Sequence[str], why: str, advice: bool = T
 def _choose_name_column(
     columns: _Columns, rows: Sequence[Sequence[str]], header: Sequence[str],
     names: dict[int, set[str]], filled: dict[int, int], texts: dict[int, int], source: str,
+    fillers: dict[int, int] | None = None,
 ) -> None:
     """The column the devices' names are read from, or none; refused where it is not certain.
 
@@ -508,7 +521,9 @@ def _choose_name_column(
     `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
     refused.
     (b) Failing that, the one column whose filled cells are all hostname-like
-    and all different, under no credential header. Two or more are refused,
+    and all different, filler aside (:func:`_filler`), under no credential
+    header; where it holds filler too, with at least two different names,
+    in at least half of the cells it fills. Two or more are refused,
     unless no row holds a name in more than one of them (a hand-kept list
     whose rows put their one name anywhere). None: no names; every device is
     named by its address.
@@ -538,9 +553,22 @@ def _choose_name_column(
         # devices either: a blank title over a password column wrote the
         # passwords as device names.
         headed = any(header)
+        # A column that also holds filler qualifies only with at least two
+        # different names, in at least half of the cells it fills: `N/A`,
+        # `N/A`, a password was one "name" and a column of it, and so was a
+        # status column's `active`. A column with no filler is read as
+        # before: a one-device list keeps its one name.
+        fillers = fillers or {}
+
+        def enough(index: int, found: set[str]) -> bool:
+            if not fillers.get(index):
+                return True
+            return len(found) >= 2 and filled.get(index, 0) >= fillers[index]
+
         qualified = [] if headed else [
             index for index, found in names.items()
             if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+            and enough(index, found)
         ]
         if headed and names:
             log.warning(

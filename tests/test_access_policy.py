@@ -1557,7 +1557,13 @@ class TheManifestRecordsHowEachDeviceWasReached(LadderTestCase):
         access = self.collect(device).as_dict()["access"]
         self.assertEqual((access["protocol"], access["host_key_trust"]), ("telnet", None))
 
+        # 0.5.1 round 9: a plain ssh command carries the run's pins, and its
+        # trust is read from them (none here: no known_hosts); any other
+        # command is outside the host-key policy.
         device = self.device("sw-1#\n", errors=[None], connection={"command": "ssh -l netops 192.0.2.12"})
+        access = self.collect(device).as_dict()["access"]
+        self.assertEqual((access["protocol"], access["host_key_trust"]), ("command", None))
+        device = self.device("sw-1#\n", errors=[None], connection={"command": "sshpass-wrapper 192.0.2.12"})
         access = self.collect(device).as_dict()["access"]
         self.assertEqual((access["protocol"], access["host_key_trust"]), ("command", "unmanaged"))
 

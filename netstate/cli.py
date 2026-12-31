@@ -1217,7 +1217,9 @@ def _collect(args: argparse.Namespace) -> int:
             _out(f"Retrying:   {len(target)} device(s) of run {base.snapshot_id} that were not collected "
                  f"in full" + (f" ({mix})" if mix else ""))
         elif devices:
-            _out(f"Devices:    {len(target)} of {len(listed) or '?'} in {testbed.path}"
+            # Of every device of the testbed: one named that is also a jump
+            # host made "3 of 2".
+            _out(f"Devices:    {len(target)} of {len(testbed.devices) or '?'} in {testbed.path}"
                  + (f" ({mix})" if mix else ""))
         else:
             _out(f"Devices:    {len(target) or 'those'} in {testbed.path}" + (f" ({mix})" if mix else ""))

@@ -465,5 +465,31 @@ class FillerIsEmptyInEverySheet(SheetTestCase):
                     self.assertEqual([h.name for h in inventory.read_hosts(path)], [""])
 
 
+class Round9AColumnOfFillerAndOneWordIsNoNameColumn(SheetTestCase):
+    """Round 9: skipping filler made a lone password a column's only name."""
+
+    def test_filler_and_one_word(self):
+        for rows, names in (
+            ("127.0.0.1,N/A\n127.0.0.2,N/A\n127.0.0.3,Secr3tPw\n", ["", "", ""]),
+            ("127.0.0.1,unknown\n127.0.0.2,unknown\n127.0.0.3,active\n", ["", "", ""]),
+            ("127.0.0.1,n/a (old)\n127.0.0.2,unassigned\n127.0.0.3,Secr3tPw\n", ["", "", ""]),
+            # A status column beside the names no longer refuses the sheet.
+            ("127.0.0.1,zg-core-01,pending\n127.0.0.2,zg-core-02,pending\n127.0.0.3,zg-core-03,active\n",
+             ["zg-core-01", "zg-core-02", "zg-core-03"]),
+            # Without filler a one-device list keeps its name, as before.
+            ("127.0.0.1,zg-core-01\n", ["zg-core-01"]),
+        ):
+            for name in ("s.csv", "s.txt"):
+                with self.subTest(rows=rows, file=name):
+                    path = self.write(name, rows)
+                    self.assertEqual([h.name for h in inventory.read_hosts(path)], names)
+
+    def test_a_note_after_filler_under_a_name_header(self):
+        for cell in ("n/a (old)", "TBA - new site", "unassigned", "[blank]"):
+            with self.subTest(cell=cell):
+                path = self.write("e.csv", f"Hostname,IP\n{cell},240.10.0.1\npe-2,240.10.0.2\n")
+                self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", "pe-2"])
+
+
 if __name__ == "__main__":
     unittest.main()

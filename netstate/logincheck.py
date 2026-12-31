@@ -218,11 +218,11 @@ def check_logins(
     # The jump host is opened from here whatever its own `proxy:` says.
     hops = [testbed.devices[plan.jump.name]] if plan.jump and plan.jump.name in testbed.devices else []
     for device in reached:
-        hostkeys.apply(device, pins, one_password=True)
+        hostkeys.apply(device, pins, one_password=True, literal=collector.plain_ssh_destination)
     for device in hops:
-        hostkeys.apply(device, pins, one_password=True, hop=True)
+        hostkeys.apply(device, pins, one_password=True, hop=True, literal=collector.plain_ssh_destination)
     if confirm_host_key is not None:
-        hostkeys.confirm_first_use(reached, pins, confirm_host_key, hops=hops)
+        hostkeys.confirm_first_use(reached, pins, confirm_host_key, hops=hops, literal=collector.plain_ssh_destination)
 
     report = LoginReport()
     refusals = RefusalCount(MAX_PASSWORD_REFUSALS)
@@ -309,7 +309,7 @@ def check_logins(
                 # The collection's own reading: unicon's own refusal, or a
                 # refusal after a prompt, or a connection closed after the
                 # password (0.5.0 missed that last one here).
-                check.refused = login_verdict(exc, whole, len(collector.proxy_names(device))) in (
+                check.refused = login_verdict(exc, whole, len(collector.used_proxy_names(device))) in (
                     collector.VERDICT_REFUSED, collector.VERDICT_CLOSED,
                 )
                 hint = connect_failure_hint(

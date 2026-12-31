@@ -48,6 +48,7 @@ LINE_PASSWORD = "line-password"
 TELNET_OFF = "telnet-off"
 NO_CLIENT = "no-client"
 TESTBED = "testbed"
+JUMP_HOST_COLLECTED = "jump-host-collected"
 INTERRUPTED = "interrupted"
 NEVER_COLLECTED = "never-collected"
 INTERNAL = "internal"
@@ -148,6 +149,11 @@ REASONS: dict[str, tuple[str, str]] = {
         "the device's block in the testbed cannot be used",
         "Correct the block (failures.txt says what is wrong with it), then retry.",
     ),
+    JUMP_HOST_COLLECTED: (
+        "also the jump host of another device of the run, and reached through a proxy of its own",
+        "Collect it on its own: collect --devices <its name>. A --retry-failed that selects it with "
+        "the devices behind it refuses it again.",
+    ),
     NEVER_COLLECTED: (
         "in the testbed, never collected by any run",
         "Retry; only the devices that were not collected are collected, and merged in.",
@@ -186,7 +192,7 @@ CONFIGURATION_COMMANDS = ("show running-config", "show configuration")
 # The order the groups are printed in: what stops most devices first.
 ORDER = (
     AUTH, NOT_ATTEMPTED, NO_CREDENTIAL, LINE_PASSWORD, NO_ANSWER, TIMEOUT, CLOSED, NEGOTIATION, HOST_KEY,
-    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, TELNET_OFF, NO_CLIENT, TESTBED, NEVER_COLLECTED, INTERRUPTED, INTERNAL, OTHER,
+    HOST_KEY_UNPINNED, HOST_KEY_JUMP, HOST_KEY_CHANGED, OS_MISMATCH, ENABLE, JUMP_HOST, TELNET_OFF, NO_CLIENT, TESTBED, JUMP_HOST_COLLECTED, NEVER_COLLECTED, INTERRUPTED, INTERNAL, OTHER,
     SESSION_LOST, COMMAND_TIMEOUT, COMMAND_FAILED,
 )
 

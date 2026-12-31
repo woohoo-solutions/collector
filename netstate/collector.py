@@ -4432,14 +4432,18 @@ def refused_on_the_way(device, text: str) -> bool:
     The first jump host is opened by this machine's own client, held to the
     estate's pins: a refusal that names its address is this machine's.
     """
-    if not proxy_names(device):
+    if not used_proxy_names(device):
+        return False
+    if len(HOP_MARKER.findall(text or "")) == 1:
+        # unicon had started only the first line, this machine's own, to the
+        # jump host: nothing was typed on a jump host yet.
         return False
     named = UNPINNED_ADDRESS.findall(text or "")
     if not named:
         return True
     devices = getattr(getattr(device, "testbed", None), "devices", None)
     hops = [hop for name in first_hops(device) if hasattr(devices, "get") and (hop := devices.get(name)) is not None]
-    here = {(target.address, target.port) for target in hostkeys.targets([], hops)}
+    here = {(target.address, target.port) for target in hostkeys.targets([], hops, literal=plain_ssh_destination)}
     return _address_and_port(named[-1]) not in here
 
 
@@ -5246,6 +5250,7 @@ CAUSE_LINE_PASSWORD = "line-password"        # a password and no username, and S
 CAUSE_TELNET_OFF = "telnet-off"              # the testbed says telnet, the run says never
 CAUSE_NO_CLIENT = "no-client"                # no ssh or telnet program on this machine
 CAUSE_TESTBED = "testbed"                    # the device's block cannot be collected (os)
+CAUSE_JUMP_HOST_COLLECTED = "jump-host-collected"  # another device's first jump host, itself behind a proxy
 CAUSE_INTERNAL = "internal"                  # a defect of the collection itself
 CAUSE_OTHER = "other"                        # the connect failed and nothing above was read from it
 
@@ -6022,6 +6027,46 @@ def plain_ssh_command(command: str) -> bool:
     return _plain_ssh_words(words[1:], 1)
 
 
+def plain_ssh_destination(command: str) -> tuple[str, int] | None:
+    """Where a plain ssh command (:func:`plain_ssh_command`) goes: (address, port), or None.
+
+    The destination word, without `user@`; the port from `-p`, `-pN` or
+    `-o Port=N`, else 22. None for any command that is not plain ssh: it is
+    outside the run's host-key policy.
+    """
+    if not plain_ssh_command(command):
+        return None
+    words = shlex.split(command)[1:]
+    port = hostkeys.SSH_PORT
+    destination = ""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.startswith("-o"):
+            value = words[index + 1] if word == "-o" else word[2:]
+            index += 2 if word == "-o" else 1
+            key, _sep, setting = _option_pair(value)
+            if key.lower() == "port" and setting.isdigit():
+                port = int(setting)
+            continue
+        if word in PLAIN_SSH_VALUE_FLAGS:
+            if word == "-p" and words[index + 1].isdigit():
+                port = int(words[index + 1])
+            index += 2
+            continue
+        if re.fullmatch(r"-[lpicme][^-]\S*", word):
+            if word.startswith("-p") and word[2:].isdigit():
+                port = int(word[2:])
+            index += 1
+            continue
+        if word.startswith("-"):
+            index += 1
+            continue
+        destination = word.rsplit("@", 1)[-1]
+        index += 1
+    return (destination, port) if destination else None
+
+
 def plain_ssh_options(options: str) -> bool:
     """Do these `ssh_options` hold only options a plain ssh command may carry (and no destination)?"""
     if _CONTROL.search(options or ""):
@@ -6071,15 +6116,45 @@ def _usernames(holder: Any) -> list[Any]:
         local = ""
     if testbed is not None:
         from_credentials(getattr(testbed, "credentials", None) or {})
-    # Only where a credential gives the login its username: with none,
-    # unicon may take `tacacs.username`, whoever filled it in.
-    given = any(_plaintext(value) if value is not None else "" for value in found)
+    # Only where a credential the login uses gives it its username: with
+    # none, unicon may take `tacacs.username`, whoever filled it in.
+    given = _login_gives_username(holder)
     for owner in (holder, testbed):
         tacacs = getattr(owner, "tacacs", None)
         value = tacacs.get("username") if hasattr(tacacs, "get") else getattr(tacacs, "username", None)
         if value is not None and not (given and str(_plaintext(value) or value) == local):
             found.append(value)
     return found
+
+
+def _login_gives_username(holder: Any) -> bool:
+    """Does a credential the login uses (`default`, or a connection's `login_creds`) give a username?"""
+    used: list[str] = []
+    for connection in login_connections(holder).values():
+        if not hasattr(connection, "get"):
+            continue
+        arguments = connection.get("arguments")
+        for source in (connection, arguments if hasattr(arguments, "get") else {}):
+            named = source.get("login_creds")
+            if isinstance(named, str):
+                used.append(named)
+            elif isinstance(named, (list, tuple)):
+                used.extend(str(name) for name in named)
+    used = used or ["default"]
+    testbed = getattr(holder, "testbed", None)
+    owners = [getattr(holder, "credentials", None), getattr(testbed, "credentials", None)]
+    owners += [connection.get("credentials") for connection in login_connections(holder).values()
+               if hasattr(connection, "get")]
+    for owner in owners:
+        for name in used:
+            try:
+                credential = owner.get(name) if hasattr(owner, "get") else None
+            except Exception:  # noqa: BLE001 - a credentials object that cannot be read gives none
+                credential = None
+            username = credential.get("username") if hasattr(credential, "get") else None
+            if username is not None and _plaintext(username):
+                return True
+    return False
 
 
 def _plain_port(value: Any) -> bool:
@@ -6130,60 +6205,36 @@ def _members(device) -> list[str]:
     return [str(name) for name in listed] if isinstance(listed, (list, tuple)) else []
 
 
-def _holder_problem(holder, hop: bool = False) -> str | None:
-    """Every line a login to ``holder`` spawns or types, held to the plain-ssh rule.
+def _holder_problem(device) -> str | None:
+    """Everything on the path to ``device`` (:func:`on_the_path`), held to the plain-ssh rule.
 
-    The connections the login uses (:func:`login_connections`), whatever
-    their protocol (round 7 set an API block aside, and unicon spawned
-    `netconf <ip> <port>` or its jump host's line for it all the same), the
-    hop commands of their proxies, and the first jump host's own
-    connections. A jump host's own `proxy:` is not followed by unicon, so it
-    is not walked; a later entry of a proxy list is a typed command, and
-    only that entry's usernames reach the line.
+    Every connection of the device and of every jump host at every level,
+    used or not, whatever its protocol or class, but an API block; every
+    proxy entry and its command; every username. One that fails refuses
+    the device.
     """
-    whose = f"the jump host {getattr(holder, 'name', '')}'s" if hop else "its"
-    for username in _usernames(holder):
-        if not _plain_username(username):
-            return f"{whose} username is not a plain one (a blank, a leading `-`, shell syntax or a control character)"
-    checked = login_connections(holder, hop)
-    for connection in checked.values():
-        problem = _connection_problem(connection)
-        if problem:
-            return problem.replace("its", whose, 1)
-        if hop:
-            continue
-        proxy = connection.get("proxy") if hasattr(connection, "get") else None
-        entries = proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else [])
-        for entry in entries:
-            if hasattr(entry, "get"):
-                if set(entry) - {"device", "command"}:
-                    return f"a hop on the way to {getattr(holder, 'name', 'it')} sets more than `device:` and `command:`"
-                command = entry.get("command")
-                if command and not plain_ssh_command(str(command)):
-                    return "a hop's command in the testbed is not a plain ssh command"
-    if hop:
-        return None
-    devices = getattr(getattr(holder, "testbed", None), "devices", None)
-    if not hasattr(devices, "get"):
-        return None
-    for connection in checked.values():
-        for index, name in enumerate(_proxy_names_of(connection)):
-            jump = devices.get(name)
-            if jump is None:
-                # A proxy that is no device of the testbed: refused in every
-                # run before this (:func:`proxy_not_a_device`).
-                return f"its jump host {name} is not a device of the testbed"
-            if index == 0:
-                problem = _holder_problem(jump, hop=True)
-                if problem:
-                    return problem
-                continue
-            for username in _usernames(jump):
-                if not _plain_username(username):
-                    return (
-                        f"the jump host {name}'s username is not a plain one (a blank, a leading `-`, "
-                        f"shell syntax or a control character)"
-                    )
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    for holder, hop, connections in on_the_path(device):
+        whose = f"the jump host {getattr(holder, 'name', '')}'s" if hop else "its"
+        for username in _usernames(holder):
+            if not _plain_username(username):
+                return f"{whose} username is not a plain one (a blank, a leading `-`, shell syntax or a control character)"
+        for connection in connections.values():
+            problem = _connection_problem(connection)
+            if problem:
+                return problem.replace("its", whose, 1)
+            proxy = connection.get("proxy") if hasattr(connection, "get") else None
+            entries = proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else [])
+            for entry in entries:
+                if hasattr(entry, "get"):
+                    if set(entry) - {"device", "command"}:
+                        return f"a hop on the way to {getattr(holder, 'name', 'it')} sets more than `device:` and `command:`"
+                    command = entry.get("command")
+                    if command and not plain_ssh_command(str(command)):
+                        return "a hop's command in the testbed is not a plain ssh command"
+            for name in _proxy_names_of(connection):
+                if hasattr(devices, "get") and devices.get(name) is None:
+                    return f"its jump host {name} is not a device of the testbed"
     return None
 
 
@@ -6207,11 +6258,39 @@ def proxy_not_a_device(device) -> str | None:
     devices = getattr(getattr(device, "testbed", None), "devices", None)
     if not hasattr(devices, "get"):
         return None
-    for connection in login_connections(device).values():
+    for connection in _own_connections(device, True).values():
         for name in _proxy_names_of(connection):
             if devices.get(name) is None:
                 return name
     return None
+
+
+def proxy_cycle(device) -> list[str] | None:
+    """A loop of jump hosts that name each other as proxies, on the way to ``device``, or None.
+
+    Every `proxy:` of every connection, at every level. unicon follows such a
+    loop without end, and the run died of it (a segmentation fault, every
+    device lost). Returns the loop, its first name repeated at the end.
+    """
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    if not hasattr(devices, "get"):
+        return None
+
+    def names_of(holder) -> list[str]:
+        return [name for connection in _connections(holder).values() for name in _proxy_names_of(connection)]
+
+    def walk(holder, trail: list[str]) -> list[str] | None:
+        for name in names_of(holder):
+            if name in trail:
+                return [*trail[trail.index(name):], name]
+            hop = devices.get(name)
+            if hop is not None:
+                found = walk(hop, [*trail, name])
+                if found:
+                    return found
+        return None
+
+    return walk(device, [str(getattr(device, "name", ""))])
 
 
 def is_servers_entry(device, name: str) -> bool:
@@ -6229,40 +6308,36 @@ def not_plain_ssh(device) -> str | None:
 
 
 def declared_telnet(device) -> str | None:
-    """Where the testbed itself puts telnet on the way to this device, in words, or None.
+    """Where the testbed itself puts telnet on the path to this device, in words, or None.
 
-    A connection the login uses (:func:`login_connections`: `protocol:
-    telnet`, or a literal telnet command), a hop's literal command, or a
-    first jump host that is itself logged into over telnet (its own choice
-    of connection: a `defaults: via:` naming ssh keeps an unused telnet
-    entry out, as unicon does). For a run that said never (--no-telnet):
-    each of these sends a login in clear with no fallback involved.
+    Any connection on the path (:func:`on_the_path`: the device's every
+    connection, or the one passed as `via=`, and every connection of every
+    jump host at every level, used or not) that says `protocol: telnet` or
+    is a literal telnet command, and any hop command that is one. For a run
+    that said never (--no-telnet): unicon's choice of connection is not
+    modelled here, so an unused telnet entry on a jump host refuses too.
     """
-    used = login_connections(device)
-    for connection in used.values():
-        if not hasattr(connection, "get"):
-            continue
-        command = connection.get("command")
-        if command:
-            # A literal command is what is spawned, whatever `protocol:` says.
-            if not plain_ssh_command(str(command)) and is_clear_text_command(str(command)):
-                return "its connection command is a telnet command"
-        elif _telnet_declared(connection):
-            if len(used) > 1:
-                return "a connection unicon logs in over is telnet in the testbed"
-            return "its block in the testbed says `protocol: telnet`"
-    for connection in used.values():
-        proxy = connection.get("proxy") if hasattr(connection, "get") else None
-        for entry in proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else []):
-            hop_command = str(entry.get("command") or "") if hasattr(entry, "get") else ""
-            if hop_command and not plain_ssh_command(hop_command) and is_clear_text_command(hop_command):
-                return "a hop on the way to it is a telnet command in the testbed"
-    devices = getattr(getattr(device, "testbed", None), "devices", None)
-    if hasattr(devices, "get"):
-        for name in first_hops(device):
-            hop = devices.get(name)
-            if hop is not None and any(_telnet_declared(entry) for entry in login_connections(hop, hop=True).values()):
-                return f"the jump host {name} is logged into over telnet"
+    for holder, hop, connections in on_the_path(device):
+        for connection in connections.values():
+            if not hasattr(connection, "get"):
+                continue
+            if _telnet_declared(connection):
+                if hop:
+                    return (
+                        f"the jump host {holder.name} has a telnet connection in the testbed (every "
+                        f"connection on the way must pass, used or not: remove unused telnet entries "
+                        f"from jump hosts)"
+                    )
+                if connection.get("command"):
+                    return "its connection command is a telnet command"
+                if len(connections) > 1:
+                    return "a connection of it is telnet in the testbed (every connection must pass, used or not)"
+                return "its block in the testbed says `protocol: telnet`"
+            proxy = connection.get("proxy")
+            for entry in proxy if isinstance(proxy, (list, tuple)) else ([proxy] if proxy else []):
+                hop_command = str(entry.get("command") or "") if hasattr(entry, "get") else ""
+                if hop_command and not plain_ssh_command(hop_command) and is_clear_text_command(hop_command):
+                    return "a hop on the way to it is a telnet command in the testbed"
     return None
 
 
@@ -6599,6 +6674,16 @@ def _run_device(
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s skipped: %s", device.name, outcome.error)
         return outcome
+    loop = proxy_cycle(device)
+    if loop is not None:
+        outcome.error = (
+            f"not logged into: the jump hosts on its way name each other as proxies "
+            f"({' -> '.join(loop)}), which unicon follows without end; break the loop in the testbed. "
+            f"Nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TESTBED
+        log.warning("%s: %s", device.name, outcome.error)
+        return outcome
     outside = proxy_not_a_device(device)
     if outside is not None:
         if is_servers_entry(device, outside):
@@ -6617,7 +6702,7 @@ def _run_device(
         return outcome
     if jump_host_of is not None:
         proxied = sorted(
-            name for name, connection in login_connections(device).items()
+            name for name, connection in _own_connections(device, True).items()
             if _proxy_names_of(connection) and hostkeys.spawned_here(connection, hop=True)
         )
         if proxied:
@@ -6625,9 +6710,10 @@ def _run_device(
                 f"not logged into: it is also the jump host of {jump_host_of} in this run, and unicon "
                 f"opens a jump host from this machine whatever its own `proxy:` says, so its connection "
                 f"'{proxied[0]}' is held to this machine's pinned host keys and cannot also be typed on "
-                f"its own jump host; collect it in a run of its own. Nothing was sent to it"
+                f"its own jump host; collect it on its own: collect --devices {device.name}. "
+                f"Nothing was sent to it"
             )
-            outcome.failure_cause = CAUSE_TESTBED
+            outcome.failure_cause = CAUSE_JUMP_HOST_COLLECTED
             log.warning("%s: %s", device.name, outcome.error)
             return outcome
     if no_telnet:
@@ -6650,24 +6736,26 @@ def _run_device(
         return outcome
     # After the run's never: under --no-telnet a misspelt protocol is refused as
     # more than a plain ssh, above; otherwise it is the testbed's.
-    misspelt = protocol_misspelt(device)
+    misspelt = protocol_not_ssh_or_telnet(device)
     if misspelt is not None:
         outcome.error = (
-            f"not logged into: {misspelt}. unicon builds none of a connection's `ssh_options` into the "
-            f"line of another spelling, so the estate's pinned host keys would not be applied. "
-            f"Nothing was sent to it"
+            f"not logged into: {misspelt}. unicon spawns the program the protocol names and builds the "
+            f"connection's `ssh_options` only into a line that says `ssh` exactly, so the estate's pinned "
+            f"host keys would not be applied. Nothing was sent to it"
         )
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s: %s", device.name, outcome.error)
         return outcome
+    expected = unicon_choice(device, connect_via(device).get("via"))
     unused_telnet = sorted(
         name for name, entry in _connections(device).items()
-        if name != named_connection and _telnet_declared(entry)
+        if expected is not None and name not in expected and _telnet_declared(entry)
     )
-    if unused_telnet:
+    if unused_telnet and expected is not None:
+        # Only where unicon's choice is known (unicon_choice); a log line, no check.
         log.info(
-            "%s: the testbed also gives it the telnet connection(s) %s; the login is made "
-            "over '%s' only", device.name, ", ".join(unused_telnet), named_connection,
+            "%s: the testbed also gives it the telnet connection(s) %s; the login is expected "
+            "over %s only", device.name, ", ".join(unused_telnet), ", ".join(f"'{name}'" for name in expected),
         )
     session_setup, second_enable = _session_steps(device, platform, asked_for_second_enable)
     # What the device proved it runs before any enable was sent, when that
@@ -6735,7 +6823,7 @@ def _run_device(
     # is never asked the question: "yes" is armed only where another ssh
     # client is on the way, a jump host's or a literal command's, and once
     # for each.
-    clients_on_the_way = len(proxy_names(device)) or (
+    clients_on_the_way = len(used_proxy_names(device)) or (
         1 if hasattr(declared_connection, "get") and declared_connection.get("command") else 0
     )
     dialog = (
@@ -6784,7 +6872,7 @@ def _run_device(
         """
         path = _unicon_log_path(device, transcript_path)
         whole = connect_dialog_tail(path, start if str(path) == str(transcript_path) else 0, limit=None)
-        hops = proxy_names(device)
+        hops = used_proxy_names(device)
         on_the_way = hop_not_typed(whole, len(hops))
         # The hop that refused is the last one unicon named.
         hop = hops[min(len(HOP_MARKER.findall(whole)), len(hops)) - 1] if on_the_way else None
@@ -7051,7 +7139,7 @@ def _run_device(
             return failure, transcript, connect_log
         # Through a jump host the ssh that negotiates is the jump host's, and
         # this machine's `ssh -Q` says nothing about what that one can speak.
-        known = None if proxy_names(device) else client_algorithms()
+        known = None if used_proxy_names(device) else client_algorithms()
         original = str(connection.get("ssh_options") or "")
         added: list[str] = []
         families: set[str] = set()
@@ -7124,7 +7212,7 @@ def _run_device(
             return
         if str(connection.get("protocol") or "ssh").lower() != "ssh":
             return
-        known = None if proxy_names(device) else client_algorithms()
+        known = None if used_proxy_names(device) else client_algorithms()
         fix = legacy_ssh_fix(transcript, known)
         if fix is None or not fix.option:
             return
@@ -7169,7 +7257,7 @@ def _run_device(
         mine = {
             (target.address, target.port): target for target in hostkeys.targets(
                 [device, *(hop for hop in on_the_way if hop.name not in first)],
-                [hop for hop in on_the_way if hop.name in first],
+                [hop for hop in on_the_way if hop.name in first], literal=plain_ssh_destination,
             )
         }
         target = mine.get((address, port))
@@ -7461,11 +7549,13 @@ def _run_device(
         missing = SPAWN_MISSING.search(_chain_text(failure))
         if missing:
             return NOSSH_CLIENT_MISSING if missing.group("program") == "ssh" else None
-        hops = proxy_names(device)
+        hops = used_proxy_names(device)
         whole = session["dialog"]
         kind = ssh_failure_kind(whole, len(hops))
         if (
-            kind is not None or hops or host_key_refused(whole) or not telnet_allowed
+            # Any jump host the testbed names keeps telnet and the probe out,
+            # used or not: the count above only reads the dialog.
+            kind is not None or proxy_names(device) or host_key_refused(whole) or not telnet_allowed
             or not hostkeys.spawned_here(connection) or connection.get("command")
         ):
             return kind
@@ -7513,7 +7603,7 @@ def _run_device(
         # The transcript, not the exception, is where the cause is. unicon
         # raises `failed to connect to <name>` and nothing else, however loudly
         # the ssh client complained on the way.
-        hops = proxy_names(device)
+        hops = used_proxy_names(device)
         if hop_not_typed(session["dialog"], len(hops)):
             # The login ended on a jump host: nothing was typed for this
             # device, so nothing about it is known and no other way to it is
@@ -7609,9 +7699,9 @@ def _run_device(
         for note in legacy_notes:
             outcome.error = f"{outcome.error}; {note}"
         outcome.transient = transient_connect_failure(
-            exc, session["dialog"], bool(session["credential_sent"]), len(proxy_names(device)),
+            exc, session["dialog"], bool(session["credential_sent"]), len(used_proxy_names(device)),
         )
-        if cause is None and hop_not_typed(session["dialog"], len(proxy_names(device))):
+        if cause is None and hop_not_typed(session["dialog"], len(used_proxy_names(device))):
             cause = CAUSE_JUMP_HOST
         outcome.failure_cause = cause or {
             TRANSIENT_REFUSED: CAUSE_BUSY, TRANSIENT_CLOSED: CAUSE_BUSY, TRANSIENT_TIMEOUT: CAUSE_TIMEOUT,
@@ -7840,7 +7930,7 @@ def _record_access(
     """Write down how the open session was reached; nothing here judges it."""
     connection = _cli_connection(device)
     get = connection.get if hasattr(connection, "get") else (lambda _key, default=None: default)
-    hops = proxy_names(device)
+    hops = used_proxy_names(device)
     outcome.jump_hosts = tuple(hops)
     literal = bool(get("command")) and not outcome.ssh_client
     protocol = str(get("protocol") or "ssh").lower()
@@ -7871,6 +7961,12 @@ def _record_access(
         outcome.host_key_trust = "accepted-new-on-jump-host" if hops else "accepted-new"
     elif hops:
         outcome.host_key_trust = "jump-host"
+    elif literal and plain_ssh_destination(str(get("command"))) is not None:
+        # A plain ssh command carries the run's pins (hostkeys.apply).
+        address, port = plain_ssh_destination(str(get("command"))) or ("", hostkeys.SSH_PORT)
+        outcome.host_key_trust = (
+            hostkeys.pin_origin(known_hosts, address, port) if known_hosts is not None else None
+        )
     elif literal:
         outcome.host_key_trust = "unmanaged"
     elif known_hosts is None:
@@ -8776,7 +8872,7 @@ def run_collect(
     # One lock per jumphost, built here while the run is still single-threaded.
     gates: dict[tuple[str, ...], threading.Lock] = {}
     for name in selected:
-        key = proxy_names(testbed.devices[name])
+        key = used_proxy_names(testbed.devices[name])
         if key and key not in gates:
             gates[key] = threading.Lock()
 
@@ -8915,7 +9011,18 @@ def run_collect(
                 *((testbed.devices[name], name in first) for name in proxy_names(device) if name in testbed.devices),
             ]:
                 # Only for a run that spares the account; without, as it was.
-                overridden = hostkeys.apply(holder, pins, one_password=resilient.refusal_limit > 0, hop=hop)
+                overridden = hostkeys.apply(
+                    holder, pins, one_password=resilient.refusal_limit > 0, hop=hop, literal=plain_ssh_destination,
+                )
+                outside = [
+                    str(mapping.get(key) or "") for mapping, key in hostkeys.literal_commands(holder, hop)
+                    if plain_ssh_destination(str(mapping.get(key) or "")) is None
+                ]
+                if outside:
+                    log.warning(
+                        "%s: a literal command in the testbed is not a plain ssh command, so the run's "
+                        "host-key policy (the pins in %s) does not reach the session it opens", holder.name, pins,
+                    )
                 if overridden:
                     log.warning(
                         "%s: the testbed's own %s is overridden: host keys are checked "
@@ -8947,7 +9054,7 @@ def run_collect(
                 testbed.devices[hop] for name in names
                 for hop in first_hops(testbed.devices[name]) if hop in testbed.devices
             ]
-            hostkeys.confirm_first_use(reached, pins, confirm_host_key, hops=hops)
+            hostkeys.confirm_first_use(reached, pins, confirm_host_key, hops=hops, literal=plain_ssh_destination)
 
         if session_log:
             log.info(
@@ -8998,13 +9105,13 @@ def run_collect(
             """Each jump host's own credential and username keys, for a device behind it."""
             return {
                 hop: (credential_of(hop), account_of(hop))
-                for hop in proxy_names(testbed.devices[name]) if hop in testbed.devices
+                for hop in used_proxy_names(testbed.devices[name]) if hop in testbed.devices
             }
 
         def blocked(name: str) -> str | None:
             assert governor is not None
             return governor.blocked(
-                credential_of(name), proxy_names(testbed.devices[name]), account_of(name),
+                credential_of(name), used_proxy_names(testbed.devices[name]), account_of(name),
                 [key for keys in hop_keys(name).values() for key in keys if key],
             )
 
@@ -9027,7 +9134,7 @@ def run_collect(
                 # A crawled switch joins the testbed mid-run, after the pins
                 # were applied to the rest.
                 hold_to_pins(device)
-                jump = proxy_names(device)
+                jump = used_proxy_names(device)
                 credential = credential_of(name) if governor is not None else ""
 
                 def not_attempted(error: str) -> DeviceResult:
@@ -9598,8 +9705,8 @@ def connect_via(device) -> dict[str, str]:
     return {"via": name}
 
 
-# The connections of a two-route-processor pair, as unicon names them.
-HA_MEMBERS = ("a", "b")
+# The connections of a multi-route-processor device, as unicon names them.
+RP_MEMBERS = ("a", "b", "c", "d")
 
 
 def unicon_choice(device, via: str | None = None) -> list[str] | None:
@@ -9607,10 +9714,14 @@ def unicon_choice(device, via: str | None = None) -> list[str] | None:
 
     As unicon 26.10 does it, read from what it spawns: the `via`, else
     `connections: defaults: via:`, else the `defaults: connections:` list,
-    else `a:` and `b:` (whichever there are), else the only connection
-    there is. None where unicon would refuse to choose, or where the testbed
-    names a connection it does not have: the callers then hold every
-    connection to their rule, as a choice not known here could be any.
+    else the route processors among `a:` to `d:` (any two of them, or all
+    with `chassis_type: stack` or `quad`), else the only connection there
+    is. None where unicon would refuse to choose, or where the testbed names
+    a connection it does not have.
+
+    For reporting, the pacing of logins and the log only: no check that
+    keeps a password from leaving in clear rests on it (round 8's did, and
+    each gap in the model was a leak; :func:`_on_the_path` is the gate).
     """
     connections = _connections(device)
     named = via or _defaults_via(device)
@@ -9619,20 +9730,24 @@ def unicon_choice(device, via: str | None = None) -> list[str] | None:
     members = _members(device)
     if members:
         return members if all(name in connections for name in members) else None
-    pair = [name for name in HA_MEMBERS if name in connections]
-    if pair:
-        return pair
+    processors = [name for name in RP_MEMBERS if name in connections]
+    if processors:
+        chassis = str(getattr(device, "chassis_type", "") or "").strip().lower()
+        if len(processors) <= 2 or chassis in ("stack", "quad"):
+            return processors
+        return None
     if len(connections) == 1:
         return list(connections)
     return None
 
 
 def login_connections(device, hop: bool = False) -> dict[str, Any]:
-    """The connections a login to ``device`` spawns or types a line for, by name.
+    """The connections a login to ``device`` is expected to be made over, by name.
 
     The device's own: the `via=` the run passes (:func:`connect_via`), else
     unicon's choice. A jump host's (``hop``): unicon's choice, since no
     `via` reaches a proxy. Every connection where the choice is not known.
+    For reporting and pacing only (:func:`unicon_choice`).
     """
     connections = _connections(device)
     chosen = unicon_choice(device, None if hop else connect_via(device).get("via"))
@@ -9641,42 +9756,115 @@ def login_connections(device, hop: bool = False) -> dict[str, Any]:
     return {name: connections[name] for name in chosen}
 
 
-def first_hops(device) -> tuple[str, ...]:
-    """The jump hosts this machine itself spawns a line to, for a login to ``device``.
+def used_proxy_names(device) -> tuple[str, ...]:
+    """The jump hosts of the connections the login is expected to use, in order.
 
-    The first entry of each `proxy:` of the connections the login uses; a
-    later entry's line is typed on the hop before it, and a jump host's own
-    `proxy:` is not followed by unicon at all.
+    What the login governor counts against and the failure is read with: a
+    jump host named only by a connection the login does not use (an `alt:`
+    beside `cli`) had a device's own wrong password blamed on it.
     """
     names: list[str] = []
     for connection in login_connections(device).values():
+        for name in _proxy_names_of(connection):
+            if name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+# The protocols of a connection block for an API, not a CLI. A block that
+# says one of these, exactly, and has no command, proxy or tunnel, is no line
+# of a login; anything else on the path is checked.
+API_PROTOCOLS = frozenset({"netconf", "https", "http", "restconf", "rest", "grpc", "gnmi"})
+
+
+def api_block(connection: Any) -> bool:
+    """Is this a block for an API that no login spawns a line for?"""
+    return (
+        hasattr(connection, "get") and not connection.get("command") and not connection.get("proxy")
+        and not connection.get("sshtunnel") and str(connection.get("protocol") or "") in API_PROTOCOLS
+    )
+
+
+def _own_connections(device, narrowed: bool) -> dict[str, Any]:
+    """A holder's connections on the path: all but API blocks; the device's narrowed to its `via=`."""
+    connections = _connections(device)
+    via = connect_via(device).get("via") if narrowed else None
+    if via and via in connections:
+        connections = {via: connections[via]}
+    return {name: entry for name, entry in connections.items() if not api_block(entry)}
+
+
+def on_the_path(device) -> list[tuple[Any, bool, dict[str, Any]]]:
+    """Every holder on the way to ``device``, it first, with the connections held to a rule.
+
+    Not a model of what unicon chooses (round 8's was, and each gap in it
+    leaked): the device's every connection (only the one the run passes as
+    `via=`, where it passes one), and every connection of every jump host
+    any of them names, at every level, whether a login uses it or not.
+    Returns (holder, is a jump host, its connections by name).
+    """
+    devices = getattr(getattr(device, "testbed", None), "devices", None)
+    found = [(device, False, _own_connections(device, True))]
+    seen = {str(getattr(device, "name", ""))}
+    index = 0
+    while index < len(found):
+        _holder, _hop, connections = found[index]
+        index += 1
+        for connection in connections.values():
+            for name in _proxy_names_of(connection):
+                if name in seen:
+                    continue
+                seen.add(name)
+                hop = devices.get(name) if hasattr(devices, "get") else None
+                if hop is not None:
+                    found.append((hop, True, _own_connections(hop, False)))
+    return found
+
+
+def _path_proxy_names(device) -> list[str]:
+    """Every name a `proxy:` on the path gives, at every level."""
+    return [
+        name for _holder, _hop, connections in on_the_path(device)
+        for connection in connections.values() for name in _proxy_names_of(connection)
+    ]
+
+
+def first_hops(device) -> tuple[str, ...]:
+    """The jump hosts this machine itself may spawn a line to, for a login to ``device``.
+
+    The first entry of each `proxy:` of every connection of the device (its
+    `via=` only, where the run passes one): a later entry's line is typed on
+    the hop before it. Every one that may be: pinning one more is harmless.
+    """
+    names: list[str] = []
+    for connection in _own_connections(device, True).values():
         found = _proxy_names_of(connection)
         if found and found[0] not in names:
             names.append(found[0])
     return tuple(names)
 
 
-def protocol_misspelt(device) -> str | None:
-    """A connection the login uses whose `protocol:` is ssh or telnet written otherwise, or None.
+def protocol_not_ssh_or_telnet(device) -> str | None:
+    """A connection on the path whose `protocol:` is neither `ssh` nor `telnet`, exactly, or None.
 
-    `ssh ` with a blank, `SSH`, `Telnet`: unicon spawns `ssh` for the first
-    but builds none of the connection's `ssh_options` into the line, so the
-    estate's pinned host keys are not applied; the others run a program of
-    that spelling. Refused in every run, the jump hosts' too.
+    unicon spawns whatever program `protocol:` names, with none of the
+    connection's `ssh_options` unless it says `ssh` exactly (`ssh ` with a
+    blank drops them): `ssh -v`, `ssh -oStrictHostKeyChecking=no` or a path
+    is a line the estate's pinned host keys do not reach. Refused in every
+    run; a literal `command:` decides instead, and an API block is no line.
     """
-    devices = getattr(getattr(device, "testbed", None), "devices", None)
-    holders = [(device, False)]
-    if hasattr(devices, "get"):
-        holders += [(hop, True) for name in first_hops(device) if (hop := devices.get(name)) is not None]
-    for holder, hop in holders:
-        for name, connection in login_connections(holder, hop).items():
-            protocol = connection.get("protocol") if hasattr(connection, "get") else None
-            if not isinstance(protocol, str) or connection.get("command"):
+    for holder, hop, connections in on_the_path(device):
+        for name, connection in connections.items():
+            if not hasattr(connection, "get") or connection.get("command"):
                 continue
-            plain = protocol.strip().casefold()
-            if plain in ("ssh", TELNET) and protocol != plain:
-                whose = f"the jump host {holder.name}'s" if hop else "its"
-                return f"{whose} connection '{name}' says `protocol: {protocol!r}`; write `protocol: {plain}`"
+            protocol = connection.get("protocol")
+            if protocol is None or protocol in ("ssh", TELNET):
+                continue
+            whose = f"the jump host {holder.name}'s" if hop else "its"
+            return (
+                f"{whose} connection '{name}' says `protocol: {str(protocol)!r}`; write `protocol: ssh` "
+                f"or `protocol: telnet` (an ssh option belongs in `ssh_options:`)"
+            )
     return None
 
 
@@ -9817,7 +10005,7 @@ def _crawl(
             if candidate.name:
                 known_names.add(hostname_key(candidate.name))
             logins[device.name] = login_prompts(device, testbed)
-            key = proxy_names(device)
+            key = used_proxy_names(device)
             if key and key not in gates:
                 gates[key] = threading.Lock()
             names.append(device.name)

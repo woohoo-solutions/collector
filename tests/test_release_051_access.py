@@ -676,9 +676,8 @@ class AnUnusedTelnetEntryIsNeverOpened(unittest.TestCase):
         return spawned
 
 
-@unittest.skipUnless(HAVE_UNICON, "needs unicon")
-class Round8WhatUniconSpawns(unittest.TestCase):
-    """Round 8, end to end with unicon 26.10: what it spawns decides what is checked and pinned.
+class UniconSpawnCase(unittest.TestCase):
+    """End to end with unicon 26.10: a run whose spawned lines are recorded.
 
     unicon spawns `<protocol> <ip> <port>` for an API block it chose (an HA
     `b:`, a `defaults: connections:` member, a `cli`), and the jump host's
@@ -768,6 +767,12 @@ class Round8WhatUniconSpawns(unittest.TestCase):
             "connections": {"cli": {"protocol": "ssh", "ip": "127.0.0.5", "ssh_options": f"-W 127.0.0.1:{self.port}"}},
         }
 
+
+
+@unittest.skipUnless(HAVE_UNICON, "needs unicon")
+class Round8WhatUniconSpawns(UniconSpawnCase):
+    """Round 8: an API block unicon chooses, a jump host's own proxy, `host:`, a misspelt protocol."""
+
     def test_an_api_block_unicon_chooses_is_held_to_the_rule(self):
         netconf = {"protocol": "netconf", "ip": "127.0.0.6", "port": 23, "proxy": "jw"}
         a = {"protocol": "ssh", "ip": "127.0.0.4"}
@@ -847,17 +852,18 @@ class Round8WhatUniconSpawns(unittest.TestCase):
                         self.assertEqual(results[name].failure_cause, collector.CAUSE_TESTBED, results[name].error)
                         self.assertIn("write `protocol:", results[name].error)
 
-    def test_a_jump_hosts_defaults_via_decides_its_connection(self):
-        # Round 8, item 4: unicon honours a jump host's `defaults: via:`; an
-        # unused telnet command beside it is spawned by nobody.
+    def test_an_unused_telnet_entry_on_a_jump_host_refuses_either_way(self):
+        # Round 8 let a jump host's `defaults: via:` keep an unused telnet
+        # command out; round 9's gate holds every connection on the path.
         spawned, results = self.run_testbed({
             "r1": self.router(cli={"protocol": "ssh", "ip": "127.0.0.6", "proxy": "jh"}),
             "jh": self.linux(defaults={"via": "a"}, a={"protocol": "ssh", "ip": "127.0.0.8"},
                              cli={"command": f"telnet 127.0.0.1 {self.port}"}),
         }, no_telnet=True, allow_telnet=False)
-        self.assertNotEqual(results["r1"].failure_cause, collector.CAUSE_TELNET_OFF, results["r1"].error)
-        self.assertTrue(spawned)
-        self.assertFalse(any("telnet" in line for line in spawned), spawned)
+        # Round 9: refused all the same; every connection on the path must
+        # pass, used or not.
+        self.assertEqual(results["r1"].failure_cause, collector.CAUSE_TELNET_OFF, results["r1"].error)
+        self.assertEqual(spawned, [])
         self.assertEqual(self.accepted, [])
         # Without the via, unicon takes `a:` before `cli` for a jump host.
         spawned, results = self.run_testbed({
@@ -875,8 +881,225 @@ class Round8WhatUniconSpawns(unittest.TestCase):
             "j1": self.router(cli={"protocol": "ssh", "ip": "127.0.0.8", "proxy": "j2"}),
             "j2": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.9"}),
         }, devices=["r1", "j1"])
-        self.assertEqual(results["j1"].failure_cause, collector.CAUSE_TESTBED, results["j1"].error)
+        self.assertEqual(results["j1"].failure_cause, collector.CAUSE_JUMP_HOST_COLLECTED, results["j1"].error)
         self.assertIn("also the jump host of r1", results["j1"].error)
+        self.assertIn("collect --devices j1", results["j1"].error)
+
+
+@unittest.skipUnless(HAVE_UNICON, "needs unicon")
+class Round9EveryConnectionOnThePath(UniconSpawnCase):
+    """Round 9: under --no-telnet the gate holds every connection on the path, and models no choice.
+
+    Round 8's model of unicon's choice missed two ways (any two of `a:` to
+    `d:` are a pair, all four on a stack; a jump host's own proxy command is
+    spawned from here), and each was a password sent to a telnet port.
+    """
+
+    hop_line = Round8WhatUniconSpawns.hop_line
+    assert_pinned = Round8WhatUniconSpawns.assert_pinned
+
+    def router(self, chassis: str | None = None, os_name: str = "iosxe", **connections) -> dict:
+        block = {"os": os_name, "type": "router", "connections": connections}
+        if chassis:
+            block["chassis_type"] = chassis
+        return block
+
+    def telnet(self) -> dict:
+        return {"protocol": "telnet", "ip": "127.0.0.1", "port": self.port}
+
+    def refused(self, testbed_devices: dict, name: str = "r1"):
+        self.accepted.clear()
+        spawned, results = self.run_testbed(testbed_devices, no_telnet=True, allow_telnet=False)
+        self.assertEqual(spawned, [])
+        self.assertEqual(self.accepted, [])
+        self.assertEqual(results[name].failure_cause, collector.CAUSE_TELNET_OFF, results[name].error)
+
+    def shapes(self):
+        ssh = {"protocol": "ssh", "ip": "127.0.0.4"}
+        return (
+            ("a+c", None, {"a": ssh, "c": self.telnet()}),
+            ("a+d", None, {"a": ssh, "d": self.telnet()}),
+            ("b+c", None, {"b": ssh, "c": self.telnet()}),
+            ("stack", "stack", {"a": ssh, "b": {**ssh, "ip": "127.0.0.3"}, "c": self.telnet()}),
+            ("quad", "quad", {"a": ssh, "b": {**ssh, "ip": "127.0.0.3"}, "c": {**ssh, "ip": "127.0.0.2"},
+                              "d": self.telnet()}),
+        )
+
+    def test_route_processor_shapes_on_a_device(self):
+        for os_name in ("iosxe", "nxos", "iosxr", "junos"):
+            for label, chassis, connections in self.shapes():
+                with self.subTest(shape=label, os=os_name):
+                    self.refused({"r1": self.router(chassis, os_name, **connections)})
+
+    def test_route_processor_shapes_on_a_jump_host(self):
+        for label, chassis, connections in self.shapes():
+            with self.subTest(shape=label):
+                jump = self.linux(**connections)
+                if chassis:
+                    jump["chassis_type"] = chassis
+                self.refused({"r1": self.router(cli={"protocol": "ssh", "ip": "127.0.0.6", "proxy": "jh"}),
+                              "jh": jump})
+
+    def jump_with_own_proxy(self, proxy) -> dict:
+        return {
+            "r1": self.router(cli={"protocol": "ssh", "ip": "127.0.0.6", "proxy": "jw"}),
+            "jw": {"os": "linux", "type": "linux",
+                   "credentials": {"default": {"username": "jwuser", "password": "JumpSecret99"}},
+                   "connections": {"cli": {"protocol": "ssh", "ip": "127.0.0.5", "proxy": proxy}}},
+            "j2": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.9", "proxy": "j3"}),
+            "j3": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.10",
+                                  "proxy": [{"device": "j4", "command": f"ssh -W 127.0.0.1:{self.port} 127.0.0.11"}]}),
+            "j4": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.12"}),
+        }
+
+    def test_a_jump_hosts_own_proxy_command(self):
+        for label, proxy in (
+            ("jp_dict_cmd_tel", {"device": "j2", "command": f"telnet 127.0.0.1 {self.port}"}),
+            ("jp_list2_cmd", [{"device": "j2", "command": "ssh 127.0.0.9"},
+                              {"device": "j3", "command": f"ssh -W 127.0.0.1:{self.port} 127.0.0.10"}]),
+            ("h_chain_far_cmd", "j2"),
+        ):
+            with self.subTest(case=label):
+                self.refused(self.jump_with_own_proxy(proxy))
+
+    def test_api_blocks_beside_a_and_b_stay_accepted(self):
+        spawned, results = self.run_testbed({"r1": self.router(
+            a={"protocol": "ssh", "ip": "127.0.0.2"}, b={"protocol": "ssh", "ip": "127.0.0.3"},
+            netconf={"protocol": "netconf", "ip": "127.0.0.2", "port": 830},
+            rest={"protocol": "https", "ip": "127.0.0.2"},
+        )}, no_telnet=True, allow_telnet=False)
+        self.assertNotEqual(results["r1"].failure_cause, collector.CAUSE_TELNET_OFF, results["r1"].error)
+        self.assertTrue(spawned)
+
+    def test_a_plain_literal_command_and_a_jump_hosts_proxy_command_carry_the_pins(self):
+        from netstate import hostkeys
+        for policy in (hostkeys.ACCEPT_NEW, hostkeys.STRICT):
+            for flags in ({}, {"no_telnet": True, "allow_telnet": False}):
+                with self.subTest(host_keys=policy, flags=flags):
+                    spawned, _results = self.run_testbed({
+                        "r1": self.router(cli={"command": "ssh -p 2222 netops@127.0.0.7"}),
+                        "r2": self.router(cli={"protocol": "ssh", "ip": "127.0.0.6", "proxy": "jw"}),
+                        "jw": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.5",
+                                              "proxy": [{"device": "j2", "command": "ssh 127.0.0.10"}]}),
+                        "j2": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.9"}),
+                    }, host_keys=policy, **flags)
+                    self.assert_pinned(self.hop_line(spawned, "127.0.0.7"))
+                    self.assert_pinned(self.hop_line(spawned, "127.0.0.10"))
+
+    def test_a_literal_command_outside_the_policy_is_said(self):
+        with self.assertLogs("netstate.collector", "WARNING") as logged:
+            self.run_testbed({"r1": self.router(cli={"command": "sshpass-wrapper 127.0.0.7"})})
+        self.assertTrue(any("not a plain ssh command" in line and "host-key policy" in line
+                            for line in logged.output), logged.output)
+
+    def test_a_protocol_that_is_not_ssh_or_telnet_exactly_is_refused(self):
+        from netstate import hostkeys
+        for protocol in ("ssh -v", "ssh -oStrictHostKeyChecking=no", "/usr/bin/ssh", "nc"):
+            for policy, flags, cause in (
+                (hostkeys.ACCEPT_NEW, {}, collector.CAUSE_TESTBED),
+                (hostkeys.STRICT, {}, collector.CAUSE_TESTBED),
+                (hostkeys.ACCEPT_NEW, {"no_telnet": True, "allow_telnet": False}, collector.CAUSE_TELNET_OFF),
+            ):
+                with self.subTest(protocol=protocol, host_keys=policy, flags=flags):
+                    spawned, results = self.run_testbed({
+                        "r1": self.router(cli={"protocol": protocol, "ip": "127.0.0.6"}),
+                        "r2": self.router(cli={"protocol": "ssh", "ip": "127.0.0.7", "proxy": "jh"}),
+                        "jh": self.linux(cli={"protocol": protocol, "ip": "127.0.0.8"}),
+                    }, host_keys=policy, **flags)
+                    self.assertEqual(spawned, [])
+                    for name in ("r1", "r2"):
+                        self.assertEqual(results[name].failure_cause, cause, results[name].error)
+
+
+@unittest.skipUnless(HAVE_UNICON, "needs unicon")
+class Round9AProxyLoopIsRefused(UniconSpawnCase):
+    """Jump hosts that name each other as proxies: unicon followed the loop until the run died."""
+
+    def test_a_loop_is_refused_in_every_run_with_nothing_spawned(self):
+        for flags in ({}, {"no_telnet": True, "allow_telnet": False}):
+            with self.subTest(flags=flags):
+                spawned, results = self.run_testbed({
+                    "r1": self.router(cli={"protocol": "ssh", "ip": "127.0.0.6", "proxy": "jw"}),
+                    "jw": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.5", "proxy": "j2"}),
+                    "j2": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.9", "proxy": "j3"}),
+                    "j3": self.linux(cli={"protocol": "ssh", "ip": "127.0.0.10",
+                                          "proxy": [{"device": "j2", "command": "ssh 127.0.0.11"}]}),
+                }, **flags)
+                self.assertEqual(spawned, [])
+                self.assertEqual(results["r1"].failure_cause, collector.CAUSE_TESTBED, results["r1"].error)
+                self.assertIn("j2 -> j3 -> j2", results["r1"].error)
+
+
+class Round9JumpHostCommandsAndPacing(LadderTestCase):
+    """Round 9 with fakes: every clear or not-plain command as a jump host's own proxy command."""
+
+    def test_every_command_that_is_not_plain_ssh_refuses_as_a_jump_hosts_own_proxy_command(self):
+        from types import SimpleNamespace
+        table = [*EverySpellingOfTelnetIsTelnet.CLEAR,
+                 *(command for command in EverySpellingOfTelnetIsTelnet.ENCRYPTED
+                   if not collector.plain_ssh_command(command))]
+        self.assertGreater(len(table), 30)
+        for command in table:
+            with self.subTest(command=command):
+                hop = SimpleNamespace(name="jw", credentials={}, connections={
+                    "cli": {"protocol": "ssh", "ip": "192.0.2.9", "proxy": {"device": "j2", "command": command}}})
+                j2 = SimpleNamespace(name="j2", credentials={}, connections={"cli": {"protocol": "ssh", "ip": "192.0.2.10"}})
+                testbed = SimpleNamespace(devices={"jw": hop, "j2": j2}, custom={})
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jw"},
+                                     testbed=testbed)
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_an_unused_connections_jump_host_is_not_the_logins(self):
+        from types import SimpleNamespace
+        jh1 = SimpleNamespace(name="jh1", credentials={}, connections={"cli": {"protocol": "ssh", "ip": "192.0.2.9"}})
+        d1 = SimpleNamespace(name="d1", credentials={}, testbed=SimpleNamespace(devices={"jh1": jh1}), connections={
+            "cli": {"protocol": "ssh", "ip": ADDRESS},
+            "alt": {"protocol": "ssh", "ip": "192.0.2.13", "proxy": "jh1"},
+        })
+        self.assertEqual(collector.used_proxy_names(d1), ())
+        self.assertEqual(collector.proxy_names(d1), ("jh1",))
+        self.assertFalse(collector.refused_on_the_way(d1, "Permission denied, please try again.\n"))
+
+    def test_a_first_hop_key_refused_by_this_machine_is_this_machines(self):
+        from types import SimpleNamespace
+
+        from netstate import hostkeys
+        jh = SimpleNamespace(name="jh", credentials={}, connections={"cli": {"protocol": "ssh", "ip": "192.0.2.9"}})
+        r1 = SimpleNamespace(name="r1", credentials={}, testbed=SimpleNamespace(devices={"jh": jh}), connections={
+            "cli": {"protocol": "ssh", "ip": ADDRESS, "proxy": "jh"}})
+        for dialog in (
+            "%UNICON-INFO: connection to jh\nHost key verification failed.\n",
+            "%UNICON-INFO: connection to jh\nNo ED25519 host key is known for 192.0.2.9 and you have requested "
+            "strict checking.\nHost key verification failed.\n",
+        ):
+            for policy, expected in ((hostkeys.STRICT, collector.CAUSE_HOST_KEY_STRICT),
+                                     (hostkeys.ACCEPT_NEW, collector.CAUSE_HOST_KEY_UNPINNED)):
+                with self.subTest(dialog=dialog[-60:], host_keys=policy):
+                    cause = collector.connect_failure_cause(
+                        Exception("failed to connect to r1"), False, dialog,
+                        via_jump_host=collector.refused_on_the_way(r1, dialog), host_keys=policy,
+                    )
+                    self.assertEqual(cause, expected)
+        # Once the device's line was typed on the jump host, the refusal is the jump host's.
+        typed = "%UNICON-INFO: connection to jh\n%UNICON-INFO: connection to r1\nHost key verification failed.\n"
+        self.assertTrue(collector.refused_on_the_way(r1, typed))
+
+    def test_the_tacacs_name_counts_unless_a_credential_the_login_uses_gives_one(self):
+        import getpass
+        from types import SimpleNamespace
+        from unittest import mock
+        local = "CORP\\jdoe -W 127.0.0.6:23"
+        with mock.patch.object(getpass, "getuser", return_value=local):
+            device = self.device(
+                "sw-1#\n", credentials={"default": {"password": "login-secret"},
+                                         "other": {"username": "netops", "password": "x"}},
+                testbed=SimpleNamespace(devices={}, custom={}, tacacs={"username": local}),
+            )
+            outcome = self.collect(device, no_telnet=True)
+        self.assertEqual(device.commands, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
 
 
 @unittest.skipUnless(HAVE_UNICON, "needs unicon")
@@ -893,6 +1116,12 @@ class TheChoiceIsUniconsOwn(unittest.TestCase):
         ({"defaults": {"connections": ["x"]}, "x": "ssh", "cli": "telnet"}, None),
         ({"defaults": {"connections": ["p", "q"]}, "cli": "ssh", "p": "ssh", "q": "telnet"}, "cli"),
         ({"a": "netconf", "cli": "ssh"}, "cli"),
+        # Round 9: any two of a to d are a pair; three are refused but on a stack or quad.
+        ({"a": "ssh", "c": "telnet"}, None), ({"a": "ssh", "d": "telnet"}, None), ({"b": "ssh", "c": "telnet"}, None),
+        ({"c": "ssh", "d": "telnet"}, None), ({"a": "ssh", "c": "ssh", "cli": "ssh"}, None),
+        ({"chassis_type": "stack", "a": "ssh", "b": "ssh", "c": "telnet"}, None),
+        ({"chassis_type": "quad", "a": "ssh", "b": "ssh", "c": "ssh", "d": "telnet"}, None),
+        ({"a": "ssh", "e": "telnet"}, None),
     )
 
     def test_every_shape(self):
@@ -905,15 +1134,19 @@ class TheChoiceIsUniconsOwn(unittest.TestCase):
             with self.subTest(shape=shape, via=via):
                 connections: dict = {"defaults": {"class": "unicon.Unicon"}}
                 addresses = {}
+                block: dict = {"os": "iosxe", "type": "router", "connections": connections}
                 for number, (name, protocol) in enumerate(shape.items(), start=2):
                     if name == "defaults":
                         connections["defaults"].update(protocol)
+                        continue
+                    if name == "chassis_type":
+                        block["chassis_type"] = protocol
                         continue
                     addresses[name] = f"127.0.0.{number}"
                     connections[name] = {"protocol": protocol, "ip": addresses[name]}
                 device = load({
                     "testbed": {"name": "lab", "credentials": {"default": {"username": "u", "password": "P"}}},
-                    "devices": {"r1": {"os": "iosxe", "type": "router", "connections": connections}},
+                    "devices": {"r1": block},
                 }).devices["r1"]
                 spawned: list[str] = []
                 real_init = pty_backend.Spawn.__init__
@@ -1310,8 +1543,10 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
         self.assertEqual(OPENED, [])
         self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
 
-    def test_a_jump_host_whose_testbed_names_its_ssh_connection_is_not_refused(self):
-        # Its telnet console entry is never what the hop is made over.
+    def test_a_jump_host_with_an_unused_telnet_console_is_refused(self):
+        # Round 9: under --no-telnet every connection on the path must pass,
+        # used or not; unicon's choice is not modelled by the gate (round 8's
+        # model missed a+c pairs and a jump host's own proxy command).
         devices = self.load("""
             devices:
               jh1:
@@ -1330,7 +1565,8 @@ class NoTelnetHoldsWhateverTheDefaultsNameAsVia(unittest.TestCase):
                   cli: {protocol: ssh, ip: 192.0.2.12, proxy: jh1}
         """).devices
         outcome = self.collect(devices["r1"], allow_telnet=True, no_telnet=True)
-        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF)
+        self.assertIn("remove unused telnet entries from jump hosts", outcome.error)
 
     def test_two_route_processors_are_left_to_pyats_as_in_0_5_0(self):
         # `a:` and `b:` and nothing that names one: pyATS builds a connection

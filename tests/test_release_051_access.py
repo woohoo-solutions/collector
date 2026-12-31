@@ -1030,6 +1030,145 @@ class Round9AProxyLoopIsRefused(UniconSpawnCase):
                 self.assertIn("j2 -> j3 -> j2", results["r1"].error)
 
 
+class Round10(LadderTestCase):
+    """Round 10: API block fields, the tacacs exemption, the pin repair, HA logs, the first port."""
+
+    def test_an_api_blocks_address_and_port_are_held_to_the_field_rule(self):
+        from types import SimpleNamespace
+        for block in (
+            {"protocol": "http", "host": "-a netops 127.0.0.6"},
+            {"protocol": "https", "ip": "127.0.0.6", "port": "443 -a netops"},
+            {"protocol": "netconf", "ip": "127.0.0.6 --auth x"},
+        ):
+            with self.subTest(block=block, where="device"):
+                device = self.device("sw-1#\n")
+                device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS}, "b": block}
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+            with self.subTest(block=block, where="jump host"):
+                hop = SimpleNamespace(name="jh", credentials={}, connections={
+                    "cli": {"protocol": "ssh", "ip": "192.0.2.9"}, "rest": block})
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jh"},
+                                     testbed=SimpleNamespace(devices={"jh": hop}, custom={}))
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        # A well-formed API block beside a and b is still no reason to refuse.
+        device = self.device("sw-1#\n")
+        device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS},
+                              "rest": {"protocol": "https", "ip": ADDRESS, "port": 443}}
+        outcome = self.collect(device, no_telnet=True)
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def tacacs_case(self, credentials: dict, connection: dict | None = None, testbed_credentials: dict | None = None):
+        import getpass
+        from types import SimpleNamespace
+        from unittest import mock
+        local = "CORP\\jdoe -W 127.0.0.6:23"
+        testbed = SimpleNamespace(devices={}, custom={}, tacacs={"username": local},
+                                  credentials=testbed_credentials or {})
+        with mock.patch.object(getpass, "getuser", return_value=local):
+            device = self.device("sw-1#\n", credentials=credentials, testbed=testbed,
+                                 connection=connection or {"protocol": "ssh", "ip": ADDRESS})
+            return device, self.collect(device, no_telnet=True)
+
+    def test_the_tacacs_name_is_exempt_only_where_every_set_gives_a_username(self):
+        user = {"username": "netops", "password": "login-secret"}
+        nouser = {"password": "x"}
+        for label, credentials, connection, shared in (
+            ("logincreds_list_alt_first", {"default": user, "alt": nouser},
+             {"protocol": "ssh", "ip": ADDRESS, "login_creds": ["alt", "default"]}, None),
+            ("logincreds_args_alt", {"default": user, "alt": nouser},
+             {"protocol": "ssh", "ip": ADDRESS, "arguments": {"login_creds": "alt"}}, None),
+            ("tbdefault_user", {"default": nouser}, None, {"default": user}),
+        ):
+            with self.subTest(case=label):
+                device, outcome = self.tacacs_case(credentials, connection, shared)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        # A plain default username (and the enable set beside it): collected.
+        device, outcome = self.tacacs_case({"default": user, "enable": {"password": "enable-secret"}})
+        self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        self.assertTrue(device.commands)
+
+    def scanning(self):
+        from unittest import mock
+
+        from netstate import hostkeys
+        from tests.test_access_policy import scanned
+        return mock.patch.object(hostkeys, "scan", side_effect=lambda address, port, timeout: scanned(address, port))
+
+    def test_the_first_login_behind_an_unpinned_jump_host_collects(self):
+        # The jump host as `init` writes it; its key is new; the connection
+        # that failed through it cannot be destroyed.
+        from types import SimpleNamespace
+
+        from netstate import hostkeys
+        jump = SimpleNamespace(name="jump-host", credentials={}, connections={
+            "cli": {"protocol": "ssh", "ip": "192.0.2.9", "port": 22}})
+        unpinned = (
+            "%UNICON-INFO: connection to jump-host\n"
+            "No ED25519 host key is known for 192.0.2.9 and you have requested strict checking.\n"
+            "Host key verification failed.\n"
+        )
+        device = self.device(unpinned, "pe-1#\n", errors=[CONNECT_FAILED, None],
+                             connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jump-host"},
+                             testbed=SimpleNamespace(devices={"jump-host": jump}, custom={}))
+        device.destroy_error = AttributeError("'NoneType' object has no attribute 'disconnect'")
+        device.connectionmgr = SimpleNamespace(connections={"cli": object()})
+        pins = self.root / "known_hosts"
+        with self.scanning():
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+        self.assertTrue(outcome.connected, outcome.error)
+        self.assertTrue(hostkeys.is_pinned(pins, "192.0.2.9"))
+        self.assertEqual(device.connectionmgr.connections, {})
+
+    def test_an_ha_pairs_refusal_in_its_members_logs_is_pinned(self):
+        from netstate import hostkeys
+        from tests.test_access_policy import KEY_UNPINNED, SteppingDevice
+
+        class HaDevice(type(self.device("x"))):
+            def connect(self, **kwargs):
+                logfile = kwargs.get("logfile")
+                if logfile and self.member_dialogs:
+                    import os
+                    with open(f"{os.path.splitext(logfile)[0]}_a.log", "a", encoding="utf-8") as handle:
+                        handle.write(self.member_dialogs.pop(0))
+                # Past SteppingDevice, which reads a `cli` an HA pair has not.
+                super(SteppingDevice, self).connect(**kwargs)
+
+        device = self.device("", "pe-1#\n", errors=[CONNECT_FAILED, None])
+        device.__class__ = HaDevice
+        device.member_dialogs = [KEY_UNPINNED]
+        device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS}, "b": {"protocol": "ssh", "ip": "192.0.2.13"}}
+        pins = self.root / "known_hosts"
+        with self.scanning():
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+        self.assertTrue(hostkeys.is_pinned(pins, ADDRESS))
+        self.assertTrue(outcome.connected, outcome.error)
+
+    def test_the_first_port_and_no_uri(self):
+        self.assertEqual(collector.plain_ssh_destination("ssh -p 2200 -o Port=2222 h1"), ("h1", 2200))
+        self.assertEqual(collector.plain_ssh_destination("ssh -o Port=2222 -p 2200 h1"), ("h1", 2222))
+        self.assertEqual(collector.plain_ssh_destination("ssh -p2200 -p 2222 h1"), ("h1", 2200))
+        for command in ("ssh ssh://netops@h1:2222", "ssh -p 22 ssh://h1"):
+            with self.subTest(command=command):
+                self.assertFalse(collector.plain_ssh_command(command))
+                self.assertIsNone(collector.plain_ssh_destination(command))
+
+    def test_a_shared_literal_jump_host_is_not_said_overridden_twice(self):
+        from types import SimpleNamespace
+
+        from netstate import hostkeys
+        hop = SimpleNamespace(name="jh", connections={"cli": {"command": "ssh -l netops 192.0.2.9"}})
+        pins = self.root / "known_hosts"
+        first = hostkeys.apply(hop, pins, hop=True, literal=collector.plain_ssh_destination)
+        second = hostkeys.apply(hop, pins, hop=True, literal=collector.plain_ssh_destination)
+        self.assertEqual((first, second), ([], []))
+        self.assertEqual(hop.connections["cli"]["command"].count("StrictHostKeyChecking"), 1)
+
+
 class TheReviewsTokenTable(LadderTestCase):
     """The review's table of 118 commands, verbatim but for its addresses (documentation range here).
 

@@ -494,7 +494,8 @@ def apply(
     if literal is not None:
         for holder, key in literal_commands(device, hop):
             command = str(holder.get(key) or "")
-            if literal(command) is None:
+            if literal(command) is None or command.strip().partition(" ")[2].startswith(prefix):
+                # Not plain ssh, or held already (a jump host two devices share).
                 continue
             overridden.extend(name for name in POLICY_KEYS if name.lower() in command.lower())
             added = f"{prefix} {ONE_PASSWORD}" if one_password and _PROMPTS_KEY not in command.lower() else prefix

@@ -145,12 +145,14 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
                     # Round 4: no whole name header, so no names, and never the site's.
                     self.assertEqual([host.name for host in inventory.read_hosts(path)], [""] * 4)
 
-    def test_a_headerless_sheet_with_two_unique_columns_is_refused(self):
+    def test_a_headerless_sheet_with_two_unique_columns_names_nothing(self):
+        # Round 10: no refusal; every device by its address, and one warning.
         path = self.write("c.csv", "192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n192.0.2.13,pe-3,Pu9pass03\n")
-        with self.assertRaises(inventory.InventoryError) as raised:
-            inventory.read_hosts(path)
-        self.assertIn("`name`", str(raised.exception))
-        self.assertNotIn("Zg7pass01", str(raised.exception))
+        with self.assertLogs("netstate.inventory", "WARNING") as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual([h.name for h in hosts], ["", "", ""])
+        self.assertTrue(any("add a header named `name` to use them" in line for line in logged.output))
+        self.assertFalse(any("Zg7pass01" in line for line in logged.output))
 
     def test_a_named_header_settles_it(self):
         path = self.write("c.csv", "IP,name,x\n192.0.2.11,pe-1,Zg7pass01\n192.0.2.12,pe-2,Ri8pass02\n")
@@ -237,8 +239,7 @@ class NoRowTakesAnotherColumnsCell(SheetTestCase):
 
     def test_the_password_beside_an_empty_name_is_not_a_name(self):
         path = self.write("h.csv", "240.10.0.1,zg-core-01,\n240.10.0.2,,Secr3tPw\n")
-        with self.assertRaises(inventory.InventoryError):
-            inventory.read_hosts(path)
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", ""])
 
     def test_a_hand_kept_text_list_keeps_each_rows_one_name(self):
         path = self.write("hosts.txt", "R1;240.10.0.11\n240.10.0.12;R2\n;R3;240.10.0.13\n")
@@ -284,15 +285,13 @@ class AnUnheadedColumnInAHeadedSheetNamesNothing(SheetTestCase):
                 names = [h.name for h in inventory.read_hosts(path)]
                 self.assertFalse({"Zg7pass01", "Ri8pass02", "Zagreb"} & set(names), names)
 
-    def test_a_ragged_csv_is_refused_with_advice(self):
+    def test_a_ragged_csv_names_nothing_and_says_so(self):
+        # Round 10: no refusal, no advice to save it as .txt.
         path = self.write("r.csv", "R1;240.10.0.11\n240.10.0.12;R2\n;R3;240.10.0.13\n")
-        with self.assertRaises(inventory.InventoryError) as raised:
-            inventory.read_hosts(path)
-        # Round 8: no advice to save it as .txt, which read a password as a
-        # name; the same column, or a header.
-        self.assertIn("put each device's name in the same column, or add a header named `name` above it",
-                      str(raised.exception))
-        self.assertNotIn(".txt", str(raised.exception))
+        with self.assertLogs("netstate.inventory", "WARNING") as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual([h.name for h in hosts], ["", "", ""])
+        self.assertTrue(any("add a header named `name` to use them" in line for line in logged.output))
 
 
 class SheetErrorsAndFillerAreNoNames(SheetTestCase):
@@ -465,24 +464,64 @@ class FillerIsEmptyInEverySheet(SheetTestCase):
                     self.assertEqual([h.name for h in inventory.read_hosts(path)], [""])
 
 
-class Round9AColumnOfFillerAndOneWordIsNoNameColumn(SheetTestCase):
-    """Round 9: skipping filler made a lone password a column's only name."""
+class Round10OneFixedRuleForAHeaderlessSheet(SheetTestCase):
+    """Round 10: a sheet with no header row takes names from the one column that holds words, or none.
 
-    def test_filler_and_one_word(self):
-        for rows, names in (
-            ("127.0.0.1,N/A\n127.0.0.2,N/A\n127.0.0.3,Secr3tPw\n", ["", "", ""]),
-            ("127.0.0.1,unknown\n127.0.0.2,unknown\n127.0.0.3,active\n", ["", "", ""]),
-            ("127.0.0.1,n/a (old)\n127.0.0.2,unassigned\n127.0.0.3,Secr3tPw\n", ["", "", ""]),
-            # A status column beside the names no longer refuses the sheet.
+    Filler is empty. Exactly one column with any other text, all of it
+    hostname-like and different: its names, filler rows by their address.
+    Anything else: every row by its address, one warning, no refusal. A
+    hand-kept .txt list keeps its free-form reading.
+    """
+
+    WARNING = "this sheet has no header row and more than one column could hold names"
+
+    def read(self, name: str, text: str) -> tuple[list[str], bool]:
+        path = self.write(name, text)
+        with self.assertLogs("netstate.inventory", "INFO") as logged:
+            hosts = inventory.read_hosts(path)
+            logging.getLogger("netstate.inventory").info("read")
+        return [h.name for h in hosts], any(self.WARNING in line for line in logged.output)
+
+    def test_every_headerless_case_of_the_review(self):
+        for rows, names, warned in (
+            # Round 10's three.
+            ("127.0.0.1,Zg7pass01,N/A\n127.0.0.2,Ri8pass02,N/A\n127.0.0.3,Bg9pass03,zg-core-03\n", ["", "", ""], True),
+            ("127.0.0.1,zg-core-01,\n127.0.0.2,N/A,Zg7pass01\n127.0.0.3,zg-core-03,\n", ["", "", ""], True),
+            # The known case, documented: one column of distinct words is read
+            # as names, passwords too; add a header.
+            ("127.0.0.1,Zg7pass01\n127.0.0.2,Ri8pass02\n127.0.0.3,N/A\n", ["Zg7pass01", "Ri8pass02", ""], False),
+            # Rounds 1 to 9.
+            ("127.0.0.1,zg-core-01\n127.0.0.2,N/A\n127.0.0.3,zg-core-03\n", ["zg-core-01", "", "zg-core-03"], False),
+            ("127.0.0.1,N/A\n127.0.0.2,N/A\n127.0.0.3,Secr3tPw\n", ["", "", "Secr3tPw"], False),
+            ("127.0.0.1,unknown\n127.0.0.2,unknown\n127.0.0.3,active\n", ["", "", "active"], False),
             ("127.0.0.1,zg-core-01,pending\n127.0.0.2,zg-core-02,pending\n127.0.0.3,zg-core-03,active\n",
-             ["zg-core-01", "zg-core-02", "zg-core-03"]),
-            # Without filler a one-device list keeps its name, as before.
+             ["", "", ""], True),
+            ("127.0.0.1,zg-core-01,\n127.0.0.2,,Secr3tPw\n", ["", ""], True),
+            ("127.0.0.1,pe-1,Zg7pass01\n127.0.0.2,pe-2,Ri8pass02\n", ["", ""], True),
+            ("R1;127.0.0.11\n127.0.0.12;R2\n;R3;127.0.0.13\n", ["", "", ""], True),
+            ("127.0.0.1,pe-1\n127.0.0.2,pe-1\n", ["", ""], True),
+            ("127.0.0.1,iosxe,pe-1\n127.0.0.2,iosxe,pe-2\n", ["pe-1", "pe-2"], False),
+            ("127.0.0.1,ssh,pe-1\n127.0.0.2,telnet,pe-2\n", ["pe-1", "pe-2"], False),
+            ("127.0.0.1,zg-core-01\n127.0.0.2,zg-core-02\n", ["zg-core-01", "zg-core-02"], False),
+            ("127.0.0.1\n127.0.0.2\n", ["", ""], False),
+            # A one-row list.
+            ("127.0.0.1,zg-core-01\n", ["zg-core-01"], False),
+            ("127.0.0.1\n", [""], False),
+        ):
+            for name in ("s.csv", "s.tsv"):
+                text = rows.replace(",", "\t") if name.endswith(".tsv") else rows
+                with self.subTest(rows=rows, file=name):
+                    self.assertEqual(self.read(name, text), (names, warned))
+
+    def test_a_text_list_keeps_its_free_form_reading(self):
+        for rows, names in (
+            ("127.0.0.1,N/A\n127.0.0.2,N/A\n127.0.0.3,Secr3tPw\n", ["", "", "Secr3tPw"]),
+            ("R1;127.0.0.11\n127.0.0.12;R2\n;R3;127.0.0.13\n", ["R1", "R2", "R3"]),
             ("127.0.0.1,zg-core-01\n", ["zg-core-01"]),
         ):
-            for name in ("s.csv", "s.txt"):
-                with self.subTest(rows=rows, file=name):
-                    path = self.write(name, rows)
-                    self.assertEqual([h.name for h in inventory.read_hosts(path)], names)
+            with self.subTest(rows=rows):
+                path = self.write("s.txt", rows)
+                self.assertEqual([h.name for h in inventory.read_hosts(path)], names)
 
     def test_a_note_after_filler_under_a_name_header(self):
         for cell in ("n/a (old)", "TBA - new site", "unassigned", "[blank]"):

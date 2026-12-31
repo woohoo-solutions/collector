@@ -258,12 +258,19 @@ class TheColumnsAreChosenPerTable(unittest.TestCase):
         hosts = inventory.read_hosts(path)
         self.assertEqual([host.name for host in hosts], ["pe-1", "pe-2", ""])
 
-    def test_without_a_header_the_name_that_differs_on_every_row_is_the_device(self):
+    def test_without_a_header_several_columns_of_words_name_nothing(self):
+        # 0.5.1: a sheet with no header row takes names only from the one
+        # column that holds words; with a site and a status beside the
+        # names, every device is named by its address, and the log says why.
         path = self.write("inventory.csv", (
             "SiteA;active;pe-1;192.0.2.1\n"
             "SiteA;active;pe-2;192.0.2.2\n"
         ))
-        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+        with self.assertLogs("netstate.inventory", "WARNING") as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual([host.name for host in hosts], ["", ""])
+        self.assertTrue(any("no header row and more than one column could hold names" in line
+                            for line in logged.output))
 
     def test_a_line_with_its_name_first_still_reads_in_a_text_list(self):
         # A hand-kept list is not a table; a row with one address and one

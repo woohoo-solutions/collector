@@ -520,10 +520,11 @@ def _choose_name_column(
     (a) A column whose whole header is a name header (`name`, `hostname`,
     `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
     refused.
-    (b) Failing that, the one column whose filled cells are all hostname-like
-    and all different, filler aside (:func:`_filler`), under no credential
-    header; where it holds filler too, with at least two different names,
-    in at least half of the cells it fills. Two or more are refused,
+    (b) Failing that, in a sheet with no header row: filler is empty
+    (:func:`_filler`), and where exactly one column holds any other text,
+    all of it hostname-like and all different, that column; otherwise no
+    names and one warning, never a refusal. In a hand-kept text list, each
+    row's one name-like word wherever it stands. Two or more are refused,
     unless no row holds a name in more than one of them (a hand-kept list
     whose rows put their one name anywhere). None: no names; every device is
     named by its address.
@@ -553,48 +554,51 @@ def _choose_name_column(
         # devices either: a blank title over a password column wrote the
         # passwords as device names.
         headed = any(header)
-        # A column that also holds filler qualifies only with at least two
-        # different names, in at least half of the cells it fills: `N/A`,
-        # `N/A`, a password was one "name" and a column of it, and so was a
-        # status column's `active`. A column with no filler is read as
-        # before: a one-device list keeps its one name.
-        fillers = fillers or {}
-
-        def enough(index: int, found: set[str]) -> bool:
-            if not fillers.get(index):
-                return True
-            return len(found) >= 2 and filled.get(index, 0) >= fillers[index]
-
-        qualified = [] if headed else [
-            index for index, found in names.items()
-            if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
-            and enough(index, found)
-        ]
-        if headed and names:
-            log.warning(
-                "%s: no column is headed as the device name; add a header named `name` to use the "
-                "names in this sheet", source or "the inventory",
-            )
-        if len(qualified) > 1:
-            several = any(
-                sum(1 for index in qualified if index in _names_in(_cells(row))) > 1
-                for row in rows if _addresses_in(_cells(row))
-            )
-            if several or not _hand_kept_list(source):
-                # In a sheet, rows that put their name in different columns
-                # are no sheet a name can be read from: `ip,name,` beside
-                # `ip,,password` gave the password as a name. Only a hand-kept
-                # text list keeps each row's one name where it stands.
-                raise _refuse_names(
-                    source, header,
-                    "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
-                    + " could each be the devices' names (put each device's name in the same "
-                    "column, or add a header named `name` above it)",
-                    advice=False,
+        if headed:
+            if names:
+                log.warning(
+                    "%s: no column is headed as the device name; add a header named `name` to use the "
+                    "names in this sheet", source or "the inventory",
                 )
-            columns.ragged = tuple(qualified)
-        elif qualified:
-            columns.name = qualified[0]
+        elif not _hand_kept_list(source):
+            # A sheet with no header row (.csv, .tsv, .xlsx), one fixed rule:
+            # filler is empty; exactly one column holds any other text, and
+            # all of it hostname-like and different, or no names at all. A
+            # guess between columns named devices by passwords, one way or
+            # another, in four rounds of review.
+            holding = sorted(index for index, count in texts.items() if count)
+            single = holding[0] if len(holding) == 1 else None
+            if single is not None and filled.get(single, 0) == texts[single] \
+                    and len(names.get(single, set())) == filled.get(single, 0):
+                columns.name = single
+            elif holding:
+                log.warning(
+                    "%s: this sheet has no header row and more than one column could hold names; "
+                    "add a header named `name` to use them", source or "the inventory",
+                )
+        else:
+            # A hand-kept text list: each row's one name-like word, wherever
+            # it stands (documented: such a list holds no password).
+            qualified = [
+                index for index, found in names.items()
+                if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+            ]
+            if len(qualified) > 1:
+                several = any(
+                    sum(1 for index in qualified if index in _names_in(_cells(row))) > 1
+                    for row in rows if _addresses_in(_cells(row))
+                )
+                if several:
+                    raise _refuse_names(
+                        source, header,
+                        "columns " + " and ".join(str(index + 1) for index in sorted(qualified))
+                        + " could each be the devices' names (put each device's name in the same "
+                        "column, or add a header named `name` above it)",
+                        advice=False,
+                    )
+                columns.ragged = tuple(qualified)
+            elif qualified:
+                columns.name = qualified[0]
     if columns.name is not None:
         log.info(
             "%s: the devices' names are read from column %d%s",

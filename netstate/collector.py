@@ -5505,6 +5505,37 @@ def _log_connect_dialog(device, path: str | None, dialog: str, secrets: Iterable
     )
 
 
+def member_logs(path: str | Path | None) -> list[str]:
+    """The logs unicon writes beside ``path`` for the members of an HA connection, that exist.
+
+    unicon writes each route processor's dialog to `<path without its
+    extension>_a.log` (`connect.log.tmp` gives `connect.log_a.log`), and only
+    some of it to ``path``: a refusal read there alone left an HA pair's key
+    unpinned under accept-new.
+    """
+    if not path:
+        return []
+    base = os.path.splitext(str(path))[0]
+    return [member for name in RP_MEMBERS if Path(member := f"{base}_{name}.log").is_file()]
+
+
+def _drop_connections(device) -> bool:
+    """Forget every connection object of ``device`` without asking it to disconnect.
+
+    For a connection whose `destroy()` raises (one that failed through a jump
+    host has no spawn to close). True when none is left, so that the next
+    `connect()` builds a fresh one.
+    """
+    try:
+        connections = device.connectionmgr.connections
+        for alias in list(connections):
+            connections.pop(alias)
+        return not list(connections)
+    except Exception:  # noqa: BLE001 - a device that keeps no manager has nothing to drop
+        log.debug("could not forget the connections of %s", getattr(device, "name", ""), exc_info=True)
+        return False
+
+
 def _unicon_log_path(device, known: str | Path | None = None) -> str | None:
     """Best-effort path to unicon's connection log, which holds the full SSH
     dialog. On a failed connect this is the only place the real cause appears.
@@ -6006,6 +6037,10 @@ def _plain_ssh_words(words: list[str], destinations: int) -> bool:
                 index += 1
                 continue
             return False
+        if "://" in word:
+            # `ssh://user@host:port`: a destination with its own port, which
+            # neither the pins nor this rule read.
+            return False
         found += 1
         if found > destinations:
             # A word after the destination that is no option: a remote command.
@@ -6037,7 +6072,8 @@ def plain_ssh_destination(command: str) -> tuple[str, int] | None:
     if not plain_ssh_command(command):
         return None
     words = shlex.split(command)[1:]
-    port = hostkeys.SSH_PORT
+    # OpenSSH takes the first port it is given, as it does any option.
+    port: int | None = None
     destination = ""
     index = 0
     while index < len(words):
@@ -6046,16 +6082,16 @@ def plain_ssh_destination(command: str) -> tuple[str, int] | None:
             value = words[index + 1] if word == "-o" else word[2:]
             index += 2 if word == "-o" else 1
             key, _sep, setting = _option_pair(value)
-            if key.lower() == "port" and setting.isdigit():
+            if key.lower() == "port" and setting.isdigit() and port is None:
                 port = int(setting)
             continue
         if word in PLAIN_SSH_VALUE_FLAGS:
-            if word == "-p" and words[index + 1].isdigit():
+            if word == "-p" and words[index + 1].isdigit() and port is None:
                 port = int(words[index + 1])
             index += 2
             continue
         if re.fullmatch(r"-[lpicme][^-]\S*", word):
-            if word.startswith("-p") and word[2:].isdigit():
+            if word.startswith("-p") and word[2:].isdigit() and port is None:
                 port = int(word[2:])
             index += 1
             continue
@@ -6064,7 +6100,7 @@ def plain_ssh_destination(command: str) -> tuple[str, int] | None:
             continue
         destination = word.rsplit("@", 1)[-1]
         index += 1
-    return (destination, port) if destination else None
+    return (destination, port or hostkeys.SSH_PORT) if destination else None
 
 
 def plain_ssh_options(options: str) -> bool:
@@ -6116,8 +6152,8 @@ def _usernames(holder: Any) -> list[Any]:
         local = ""
     if testbed is not None:
         from_credentials(getattr(testbed, "credentials", None) or {})
-    # Only where a credential the login uses gives it its username: with
-    # none, unicon may take `tacacs.username`, whoever filled it in.
+    # Only where every credential set the login can use gives a username:
+    # otherwise unicon may take `tacacs.username`, whoever filled it in.
     given = _login_gives_username(holder)
     for owner in (holder, testbed):
         tacacs = getattr(owner, "tacacs", None)
@@ -6128,33 +6164,55 @@ def _usernames(holder: Any) -> list[Any]:
 
 
 def _login_gives_username(holder: Any) -> bool:
-    """Does a credential the login uses (`default`, or a connection's `login_creds`) give a username?"""
-    used: list[str] = []
-    for connection in login_connections(holder).values():
+    """Does every credential set a login to ``holder`` can use give a username?
+
+    No model of which set a login takes: every set the device names, a set
+    of its own shadowing the testbed's of the same name whole (no field is
+    merged across), every set the testbed names (`enable` aside, which holds
+    the enable password), and every `login_creds`
+    entry of every connection, its `arguments:` included. Any set that
+    gives none, or a name that resolves to no set, makes it False.
+    """
+    testbed = getattr(holder, "testbed", None)
+    own = getattr(holder, "credentials", None)
+    shared = getattr(testbed, "credentials", None)
+
+    def names_of(owner: Any) -> list[str]:
+        try:
+            return [str(name) for name in (owner.keys() if hasattr(owner, "keys") else [])]
+        except Exception:  # noqa: BLE001 - a credentials object that cannot be listed names none
+            return []
+
+    def resolved(name: str) -> Any:
+        for owner in (own, shared):
+            try:
+                if hasattr(owner, "get") and owner.get(name) is not None:
+                    return owner.get(name)
+            except Exception:  # noqa: BLE001 - a credentials object that cannot be read gives none
+                continue
+        return None
+
+    # `enable` holds the enable password, never a login's username, unless a
+    # connection's `login_creds` names it.
+    names = [name for name in names_of(own) + names_of(shared) if name != "enable"]
+    for connection in _connections(holder).values():
         if not hasattr(connection, "get"):
             continue
         arguments = connection.get("arguments")
         for source in (connection, arguments if hasattr(arguments, "get") else {}):
             named = source.get("login_creds")
             if isinstance(named, str):
-                used.append(named)
+                names.append(named)
             elif isinstance(named, (list, tuple)):
-                used.extend(str(name) for name in named)
-    used = used or ["default"]
-    testbed = getattr(holder, "testbed", None)
-    owners = [getattr(holder, "credentials", None), getattr(testbed, "credentials", None)]
-    owners += [connection.get("credentials") for connection in login_connections(holder).values()
-               if hasattr(connection, "get")]
-    for owner in owners:
-        for name in used:
-            try:
-                credential = owner.get(name) if hasattr(owner, "get") else None
-            except Exception:  # noqa: BLE001 - a credentials object that cannot be read gives none
-                credential = None
-            username = credential.get("username") if hasattr(credential, "get") else None
-            if username is not None and _plaintext(username):
-                return True
-    return False
+                names.extend(str(name) for name in named)
+    if not names:
+        return False
+    for name in dict.fromkeys(names):
+        credential = resolved(name)
+        username = credential.get("username") if hasattr(credential, "get") else None
+        if username is None or not _plaintext(username):
+            return False
+    return True
 
 
 def _plain_port(value: Any) -> bool:
@@ -6173,7 +6231,8 @@ def _connection_problem(connection: Any) -> str | None:
     if not hasattr(connection, "get"):
         return None
     protocol = connection.get("protocol")
-    if protocol is not None and str(protocol) not in ("ssh", TELNET) and not connection.get("command"):
+    if protocol is not None and str(protocol) not in ("ssh", TELNET) and not connection.get("command") \
+            and not api_block(connection):
         return "its connection's `protocol:` is neither `ssh` nor `telnet`"
     command = connection.get("command")
     if command and not plain_ssh_command(str(command)):
@@ -7285,6 +7344,7 @@ def _run_device(
         repaired: list[str] = []
         while True:
             start = _dialog_size(connect_log)
+            members_at = {member: _dialog_size(member) for member in member_logs(transcript_path)}
             try:
                 open_session()
             except Exception as failure:  # noqa: BLE001 - read the dialog and decide
@@ -7297,6 +7357,10 @@ def _run_device(
                 offset = start if path == connect_log else 0
                 said = connect_dialog_tail(path, offset)
                 whole = connect_dialog_tail(path, offset, limit=None)
+                for member in member_logs(transcript_path):
+                    # An HA pair: each member's own dialog, from where this login began.
+                    if member != path:
+                        whole += "\n" + connect_dialog_tail(member, members_at.get(member, 0), limit=None)
                 connect_log = path
                 session["dialog"] = whole
                 if credentials_reached(device_words(whole)) or login_accepted(whole):
@@ -7315,7 +7379,13 @@ def _run_device(
                         device.destroy()
                     except Exception:  # noqa: BLE001 - reported as the failure it was
                         log.debug("could not drop the connection to %s", device.name, exc_info=True)
-                        repair = None
+                        # A key just pinned is worth the login again whatever the
+                        # old connection says: a connection that failed through a
+                        # jump host has no spawn, and destroy() raises on it, so
+                        # the first default run behind an unpinned jump host
+                        # failed where the second collected.
+                        if repair != "pin" or not _drop_connections(device):
+                            repair = None
                 if repair is None:
                     if "enable" in repaired:
                         legacy_notes.append(
@@ -9721,7 +9791,7 @@ def unicon_choice(device, via: str | None = None) -> list[str] | None:
 
     For reporting, the pacing of logins and the log only: no check that
     keeps a password from leaving in clear rests on it (round 8's did, and
-    each gap in the model was a leak; :func:`_on_the_path` is the gate).
+    each gap in the model was a leak; :func:`on_the_path` is the gate).
     """
     connections = _connections(device)
     named = via or _defaults_via(device)
@@ -9747,7 +9817,8 @@ def login_connections(device, hop: bool = False) -> dict[str, Any]:
     The device's own: the `via=` the run passes (:func:`connect_via`), else
     unicon's choice. A jump host's (``hop``): unicon's choice, since no
     `via` reaches a proxy. Every connection where the choice is not known.
-    For reporting and pacing only (:func:`unicon_choice`).
+    For reporting and the pacing of logins only (:func:`used_proxy_names`); no
+    check that keeps a password from leaving rests on it (:func:`unicon_choice`).
     """
     connections = _connections(device)
     chosen = unicon_choice(device, None if hop else connect_via(device).get("via"))
@@ -9772,13 +9843,14 @@ def used_proxy_names(device) -> tuple[str, ...]:
 
 
 # The protocols of a connection block for an API, not a CLI. A block that
-# says one of these, exactly, and has no command, proxy or tunnel, is no line
-# of a login; anything else on the path is checked.
+# says one of these, exactly, and has no command, proxy or tunnel, is exempt
+# from the protocol rule only: unicon spawns `<protocol> <host> <port>` for it
+# where it chooses it, so its address and port are checked like any other.
 API_PROTOCOLS = frozenset({"netconf", "https", "http", "restconf", "rest", "grpc", "gnmi"})
 
 
 def api_block(connection: Any) -> bool:
-    """Is this a block for an API that no login spawns a line for?"""
+    """Is this a block for an API, exempt from the protocol rule (and only from that)?"""
     return (
         hasattr(connection, "get") and not connection.get("command") and not connection.get("proxy")
         and not connection.get("sshtunnel") and str(connection.get("protocol") or "") in API_PROTOCOLS
@@ -9786,12 +9858,12 @@ def api_block(connection: Any) -> bool:
 
 
 def _own_connections(device, narrowed: bool) -> dict[str, Any]:
-    """A holder's connections on the path: all but API blocks; the device's narrowed to its `via=`."""
+    """A holder's connections on the path, API blocks included; the device's narrowed to its `via=`."""
     connections = _connections(device)
     via = connect_via(device).get("via") if narrowed else None
     if via and via in connections:
         connections = {via: connections[via]}
-    return {name: entry for name, entry in connections.items() if not api_block(entry)}
+    return dict(connections)
 
 
 def on_the_path(device) -> list[tuple[Any, bool, dict[str, Any]]]:
@@ -9855,7 +9927,7 @@ def protocol_not_ssh_or_telnet(device) -> str | None:
     """
     for holder, hop, connections in on_the_path(device):
         for name, connection in connections.items():
-            if not hasattr(connection, "get") or connection.get("command"):
+            if not hasattr(connection, "get") or connection.get("command") or api_block(connection):
                 continue
             protocol = connection.get("protocol")
             if protocol is None or protocol in ("ssh", TELNET):

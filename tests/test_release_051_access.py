@@ -1030,6 +1030,98 @@ class Round9AProxyLoopIsRefused(UniconSpawnCase):
                 self.assertIn("j2 -> j3 -> j2", results["r1"].error)
 
 
+class TheReviewsTokenTable(LadderTestCase):
+    """The review's table of 118 commands, verbatim but for its addresses (documentation range here).
+
+    Under --no-telnet each is refused as a device's own command and as a jump
+    host's own proxy-entry command, with nothing sent.
+    """
+
+    TAB = "\t"
+    CLEAR = [
+ "sh -c 'telnet x'", "ssh -t bastion 'telnet x'", 'ssh -t bastion "telnet 192.0.2.1"', "ssh -tt jump01 'telnet 192.0.2.1 23'",
+ "ssh -t -o 'RemoteCommand telnet 192.0.2.1' bastion", "ssh -t b 'exec telnet x'", "ssh -t b 'socat - TCP:x:2001'",
+ 'ssh bastion;telnet 192.0.2.1', "script -qc 'telnet x' /dev/null",
+ 'ssh -t bastion "nc x 2001"', 'bash -lc "nc 192.0.2.1 2001"',
+ "env nc 192.0.2.1 2001", "sudo nc 192.0.2.1 2001", "busybox nc 192.0.2.1 2001", "ssh -t bastion nc 192.0.2.1 2001",
+ "socat - TCP:192.0.2.1:2003", "rlogin 192.0.2.1", "rsh 192.0.2.1", "krb5-telnet 192.0.2.1", "TELNET 192.0.2.1",
+ 'ssh -t -o "RemoteCommand=telnet 192.0.2.1" bastion',
+ "ssh -t -o RemoteCommand=telnet\\ 192.0.2.1 bastion",
+ "ssh -t -oRemoteCommand='telnet 192.0.2.1' bastion",
+ "ssh -t -o RemoteCommand='telnet 192.0.2.1' bastion",
+ "ssh -t -o remotecommand=\"nc 192.0.2.1 2001\" bastion",
+ "ssh -t -o 'RemoteCommand=telnet 192.0.2.1' bastion",
+ f"ssh -t -o 'RemoteCommand{TAB}telnet 192.0.2.1' bastion",
+ "ssh -o PermitLocalCommand=yes -o 'LocalCommand=telnet 192.0.2.1' bastion",
+ "ssh -o PermitLocalCommand=yes -o 'LocalCommand telnet 192.0.2.1' bastion",
+ "ssh -t bastion '$(echo telnet) 192.0.2.1'", "ssh -t bastion '`echo telnet` 192.0.2.1'",
+ "sh -c '$(command -v telnet) 192.0.2.1'", "sh -c 'T=telnet; $T 192.0.2.1'", "sh -c 'T=tel; ${T}net 192.0.2.1'",
+ "sh -c 'eval telnet 192.0.2.1'", "sh -c \"eval 'telnet 192.0.2.1'\"", "sh -c '(telnet 192.0.2.1)'",
+ "sh -c '{ telnet 192.0.2.1; }'", "sh -c 'telnet<<<x 192.0.2.1'", "sh -c 'cat <<<x | telnet 192.0.2.1'",
+ "sh -c 'telnet 192.0.2.1</dev/null'", "sh -c 'echo hi\ntelnet 192.0.2.1'", "sh -c \"echo hi\ntelnet 192.0.2.1\"",
+ f"sh -c 'telnet{TAB}192.0.2.1'", f"ssh -t bastion telnet{TAB}192.0.2.1", "sh -c 'tel\"\"net 192.0.2.1'",
+ "sh -c 'exec 3<>/dev/tcp/192.0.2.1/23'", "sh -c 'cat < /dev/tcp/192.0.2.1/2001'",
+ "ssh -t bastion 'xargs telnet <<< 192.0.2.1'", "sh -c 'x=1&&telnet 192.0.2.1'", "sh -c 'true||telnet 192.0.2.1'",
+ "sh -c 'if true; then telnet 192.0.2.1; fi'", "sh -c 'for h in 192.0.2.1; do telnet $h; done'",
+ "sh -c '!telnet 192.0.2.1'", "sh -c 'nohup telnet 192.0.2.1'", "sh -c 'telnet 192.0.2.1 &'",
+ "sh -c 'time telnet 192.0.2.1'", "sh -c '\\telnet 192.0.2.1'", "sh -c 'command telnet 192.0.2.1'",
+ "sh -c 'te\\lnet 192.0.2.1'", "sh -c \"$'telnet' 192.0.2.1\"", "sh -c 'tel\\\nnet 192.0.2.1'",
+ """sh -c "sh -c 'telnet 192.0.2.1'" """,
+ "sh -c \"sh -c 'sh -c \\\"telnet 192.0.2.1\\\"'\"",
+ "plink -telnet 192.0.2.1", "plink -raw -P 2001 192.0.2.1", "curl telnet://192.0.2.1:2001", "ssh -t bastion curl telnet://192.0.2.1",
+ "python3 -c 'import telnetlib; telnetlib.Telnet(\"192.0.2.1\").interact()'", "expect -c 'spawn telnet 192.0.2.1; interact'",
+ "screen telnet 192.0.2.1", "tmux new 'telnet 192.0.2.1'", "cu -l /dev/null", "kermit -J 192.0.2.1", "ckermit -J 192.0.2.1",
+ "busybox telnet 192.0.2.1", "/usr/bin/busybox telnet 192.0.2.1", "ssh -t bastion /usr/bin/telnet.netkit x",
+ "ncat --ssl x 2001", "ssh -t bastion netcat x 2001", "ssh -t bastion gnu-netcat x 2001", "ssh -t bastion pnetcat x 2001",
+ "ssh -t bastion conserver-client x", "ssh -t bastion console -M x r1", "ssh -t bastion minicom -D telnet://x:2001",
+ "ssh -t bastion picocom telnet://x", "ssh -t bastion tclsh", "ssh -t bastion mosh x",
+ "telnet", "Telnet x", "TELNET.NETKIT x", "./telnet x", "~/bin/telnet x", "$HOME/telnet x",
+ "env TELNET=1 telnet x", "env -S 'telnet x'", "ssh bastion -- 'telnet x'",
+ "ssh -t bastion someclient 192.0.2.1 23", "ssh -t bastion someclient 192.0.2.1:23", "ssh -t bastion 'someclient 192.0.2.1:23'",
+ "someclient -p 23 192.0.2.1", "ssh -t bastion someclient -p 23 x", "sh -c 'ssh -p 23 x; telnet y'",
+ "ssh -t bastion -W x:22;telnet y", "sh -c 'telnet x' -W y", "ssh b -W 'h:22;telnet x'",
+ "ssh -J 'j;telnet x' b", "ssh -t -J j bastion 'telnet x'",
+ "ssh -o 'ProxyJump j' -t bastion 'telnet x'", "ssh -oProxyCommand='nc %h %p' -t bastion telnet x",
+ "ssh -t bastion -o ProxyCommand=x telnet y",
+]
+
+    @classmethod
+    def table(cls) -> list[str]:
+        import shlex
+        commands = list(cls.CLEAR)
+        for depth in range(1, 8):
+            command = "telnet 192.0.2.1"
+            for _ in range(depth):
+                command = "sh -c " + shlex.quote(command)
+            commands.append(command)
+        return commands
+
+    def test_the_table_is_whole(self):
+        self.assertEqual(len(self.table()), 118)
+
+    def test_every_command_is_refused_as_a_devices_command(self):
+        for command in self.table():
+            with self.subTest(command=command):
+                device = self.device("sw-1#\n", connection={"command": command})
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+    def test_every_command_is_refused_as_a_jump_hosts_own_proxy_command(self):
+        from types import SimpleNamespace
+        for command in self.table():
+            with self.subTest(command=command):
+                hop = SimpleNamespace(name="jw", credentials={}, connections={
+                    "cli": {"protocol": "ssh", "ip": "192.0.2.9", "proxy": [{"device": "j2", "command": command}]}})
+                j2 = SimpleNamespace(name="j2", credentials={}, connections={"cli": {"protocol": "ssh", "ip": "192.0.2.10"}})
+                testbed = SimpleNamespace(devices={"jw": hop, "j2": j2}, custom={})
+                device = self.device("sw-1#\n", connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jw"},
+                                     testbed=testbed)
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+
+
 class Round9JumpHostCommandsAndPacing(LadderTestCase):
     """Round 9 with fakes: every clear or not-plain command as a jump host's own proxy command."""
 

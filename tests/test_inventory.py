@@ -269,7 +269,7 @@ class TheColumnsAreChosenPerTable(unittest.TestCase):
         with self.assertLogs("netstate.inventory", "WARNING") as logged:
             hosts = inventory.read_hosts(path)
         self.assertEqual([host.name for host in hosts], ["", ""])
-        self.assertTrue(any("no header row and more than one column could hold names" in line
+        self.assertTrue(any("this sheet has no header row, so no names are read from it" in line
                             for line in logged.output))
 
     def test_a_line_with_its_name_first_still_reads_in_a_text_list(self):
@@ -320,7 +320,8 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
         path = self.write("mgmt.csv", "R1;240.15.1.5/24\n240.15.2.0/28\nR3;240.15.1.7/32\n")
         found = inventory.read_address_file(path)
         self.assertEqual([str(n) for n in found.networks], ["240.15.2.0/28"])
-        self.assertEqual([(h.address, h.name) for h in found.hosts], [("240.15.1.5", "R1"), ("240.15.1.7", "R3")])
+        # 0.5.1: a sheet with no header row gives no names.
+        self.assertEqual([(h.address, h.name) for h in found.hosts], [("240.15.1.5", ""), ("240.15.1.7", "")])
 
     def test_a_sheet_whose_only_address_column_is_headed_network_is_still_read_and_said(self):
         # The header word decides between columns, not against the only one:
@@ -380,7 +381,8 @@ class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):
 
     def test_a_mask_before_the_address_on_a_one_row_list_is_not_the_device(self):
         path = self.write("ipam.csv", "255.255.255.0;192.0.2.11;R1\n")
-        self.assertEqual([(h.address, h.name) for h in inventory.read_hosts(path)], [("192.0.2.11", "R1")])
+        # 0.5.1: no names from a sheet with no header row; the address holds.
+        self.assertEqual([(h.address, h.name) for h in inventory.read_hosts(path)], [("192.0.2.11", "")])
 
     def test_a_network_or_broadcast_address_given_with_its_mask_is_not_a_device(self):
         path = self.write("ipam.csv", (

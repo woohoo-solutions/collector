@@ -27,7 +27,7 @@ account:
   every check was made on wherever the testbed names it (`cli` or
   `connections: defaults: via:`); where it names none, every connection
   of the device is checked.
-- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` every connection on the path is held to a plain ssh, on the device and on every jump host on the way, at every level. A literal `command:` is accepted only as `ssh [options] [user@]host`: the program `ssh`; the flags `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, `-t`, `-n`, `-N`, `-y`, alone or bundled (`-qC`); `-l`, `-p`, `-i`, `-c`, `-m` and `-e` with a value; `-o` with one of these keys, in any case: Port, User, IdentityFile, IdentitiesOnly, ConnectTimeout, ServerAliveInterval, ServerAliveCountMax, StrictHostKeyChecking, UserKnownHostsFile, GlobalKnownHostsFile, HostKeyAlias, CheckHostIP, KexAlgorithms, Ciphers, MACs, HostKeyAlgorithms, PubkeyAcceptedAlgorithms, PubkeyAcceptedKeyTypes, RequiredRSASize, PreferredAuthentications, PasswordAuthentication, KbdInteractiveAuthentication, GSSAPIAuthentication, PubkeyAuthentication, NumberOfPasswordPrompts, LogLevel, BatchMode, AddressFamily, Compression, ConnectionAttempts, TCPKeepAlive, ControlMaster, ControlPath, ControlPersist, ForwardAgent, RequestTTY, SendEnv, SetEnv, HashKnownHosts, UpdateHostKeys, CertificateFile, IdentityAgent, AddKeysToAgent, EscapeChar; options may stand before or after the one destination, and nothing that is not an option may follow it; an `ssh://` URI is refused. Every word may hold only letters, digits and `@ . _ : % + = , / ~ [ ] -` (an `-o` value may also hold a blank and `^`), so shell syntax is refused, and so is `-i "/home/a b/key"`; no command or option may hold a control character. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. The same holds for the fields unicon joins into that line: `protocol:` exactly `ssh` (or `telnet`, refused) where no `command:` is set (where one is, the command decides), `port:` a number from 1 to 65535, `ip:` and `host:` an address or hostname not starting with `-`, and every username unicon may choose (the device's, a connection's own `credentials:`, the testbed's, `tacacs:`, except the login name of this machine that pyATS fills `tacacs:` with, where every credential set the device can use gives a username: its own sets, each shadowing the testbed's set of the same name whole, the testbed's, and every `login_creds` entry of every connection, its `arguments:` included; `enable` aside) without blanks, a leading `-`, shell syntax or control characters. A connection's `ssh_options` are held to the same list; a proxy entry may set only `device:` and `command:`; a connection with an `sshtunnel:` is refused. What is held to this is every connection on the path, used or not, whatever its `protocol:` or `class:`: every connection of the device (only the one the run passes as `via=`, which is `connections: defaults: via:` or else `cli`, where it passes one), every connection of every jump host any of them names, at every level, and every `proxy:` entry and its command at every level. The gate does not model which connection unicon takes: one connection that fails refuses the device. So under `--no-telnet` every connection on the path must pass, used or not: remove unused Telnet entries from jump hosts. A block for an API (`protocol:` exactly `netconf`, `https`, `http`, `restconf`, `rest`, `grpc` or `gnmi`, with no command, no `proxy:` and no `sshtunnel:`) is exempt from the protocol rule only: unicon spawns `<protocol> <host> <port>` for one it chooses, so its `ip:`, `host:` and `port:` are held to the same field rules as any connection. Without `--no-telnet` none of this applies.
+- **`--no-telnet` is deny-by-default for a literal command.** Under `--no-telnet` every connection on the path is held to a plain ssh, on the device and on every jump host on the way, at every level. A literal `command:` is accepted only as `ssh [options] [user@]host`: the program `ssh`; the flags `-4`, `-6`, `-q`, `-v`, `-C`, `-A`, `-a`, `-x`, `-X`, `-Y`, `-k`, `-K`, `-T`, `-t`, `-n`, `-N`, `-y`, alone or bundled (`-qC`); `-l`, `-p`, `-i`, `-c`, `-m` and `-e` with a value; `-o` with one of these keys, in any case: Port, User, IdentityFile, IdentitiesOnly, ConnectTimeout, ServerAliveInterval, ServerAliveCountMax, StrictHostKeyChecking, UserKnownHostsFile, GlobalKnownHostsFile, HostKeyAlias, CheckHostIP, KexAlgorithms, Ciphers, MACs, HostKeyAlgorithms, PubkeyAcceptedAlgorithms, PubkeyAcceptedKeyTypes, RequiredRSASize, PreferredAuthentications, PasswordAuthentication, KbdInteractiveAuthentication, GSSAPIAuthentication, PubkeyAuthentication, NumberOfPasswordPrompts, LogLevel, BatchMode, AddressFamily, Compression, ConnectionAttempts, TCPKeepAlive, ControlMaster, ControlPath, ControlPersist, ForwardAgent, RequestTTY, SendEnv, SetEnv, HashKnownHosts, UpdateHostKeys, CertificateFile, IdentityAgent, AddKeysToAgent, EscapeChar; options may stand before or after the one destination, and nothing that is not an option may follow it; an `ssh://` URI is refused. Every word may hold only letters, digits and `@ . _ : % + = , / ~ [ ] -` (an `-o` value may also hold a blank and `^`), so shell syntax is refused, and so is `-i "/home/a b/key"`; no command or option may hold a control character. Anything else (`-W`, `-J`, ProxyJump, ProxyCommand, RemoteCommand, LocalCommand, `-F`, a remote command, a shell or wrapper, quoting that does not parse) is refused as `telnet-off` with nothing sent: write a jump host as `proxy:` instead. The same holds for the fields unicon joins into that line: `protocol:` exactly `ssh` (or `telnet`, refused) where no `command:` is set (where one is, the command decides), `port:` a number from 1 to 65535, `ip:` and `host:` an address or hostname not starting with `-`, and every username unicon may choose (the device's, a connection's own `credentials:`, the testbed's, `tacacs:`, except the login name of this machine that pyATS fills `tacacs:` with, where every credential set the device can use gives a username: its own sets, each shadowing the testbed's set of the same name whole, the testbed's, and every `login_creds` entry of every connection, its `arguments:` included; `enable` counts only where a `login_creds` names it) without blanks, a leading `-`, shell syntax or control characters. A connection's `ssh_options` are held to the same list; a proxy entry may set only `device:` and `command:`; a connection with an `sshtunnel:` is refused. What is held to this is every connection on the path, used or not, whatever its `protocol:` or `class:`: every connection of the device (only the one the run passes as `via=`, which is `connections: defaults: via:` or else `cli`, where it passes one), every connection of every jump host any of them names, at every level, and every `proxy:` entry and its command at every level. The gate does not model which connection unicon takes: one connection that fails refuses the device. So under `--no-telnet` every connection on the path must pass, used or not: remove unused Telnet entries from jump hosts. A block for an API (`protocol:` exactly `netconf`, `https`, `http`, `restconf`, `rest`, `grpc` or `gnmi`, with no command, no `proxy:` and no `sshtunnel:`) is exempt from the protocol rule only: unicon spawns `<protocol> <host> <port>` for one it chooses, so its `ip:`, `host:` and `port:` are held to the same field rules as any connection. Without `--no-telnet` none of this applies.
   0.5.1's earlier cuts tried to recognise Telnet by its spellings, and each
   left a way past (a quoted remote command among them).
 - **Other ways to Telnet are closed**: an address whose SSH host key is
@@ -79,7 +79,7 @@ account:
   is never read as a name now, in English, German and Serbian (password,
   PW, Passwort, Kennwort, Lozinka, Šifra, TACACS, AuthKey, Korisnik and more),
   a header that says name is preferred, and a sheet with no header row
-  takes names only from its one column of words (below).
+  gives no names at all (below).
 - **Passwords could stand in what `init` printed**: a row left out of a
   sheet was printed whole, password cell included; an error during
   `init --check` or the jump host's login could repeat a typed passcode; and
@@ -193,23 +193,34 @@ account:
   counted; raise `--login-hold` for such estates.
 - **A sheet's name column**: the column whose whole header is a name
   header (`name`, `hostname`, `router`, `switch`, `naziv`, `gerät` ...),
-  and no credential word; two are refused, and `init` writes nothing. In a
-  sheet with no header row (.csv, .tsv, .xlsx), the one column that holds
-  any words but filler (`N/A`, `TBA`, `unassigned`, `n/a (old)` ...), where
-  there is exactly one and its words are all hostname-like and all
-  different; otherwise every device is named by its address, with one
-  warning to add a header named `name`, and nothing is refused (0.5.0 read
-  some of these, and 0.5.1's earlier cuts refused them). Known: a headerless
-  sheet of addresses and distinct passwords is read as names; give it a
-  header. A headed column that is not headed as the name never names the
-  devices. A hand-kept text list reads each row's one name-like word
-  wherever it stands. A row whose name cell is empty is named by its
+  and no credential word; two are refused, and `init` writes nothing. A
+  sheet with no header row (.csv, .tsv, .xlsx) gives no names: every device
+  is named by its address, which `finalize` renames to the hostname it
+  reports, with one warning to add a header named `name` above the
+  device-name column (0.5.0 guessed a column, and named devices by
+  passwords). A headed column that is not headed as the name never names
+  the devices. A hand-kept text list reads each row's one name-like word
+  wherever it stands, filler (`N/A`, `TBA`, `unassigned`, `n/a (old)` ...)
+  aside; a column that also holds filler needs at least two names in at
+  least half of its cells. A row whose name cell is empty is named by its
   address, and no other cell of a row is ever its name. A row left out is
   printed with its line, its addresses and the column titles only.
 - **`-o HostKeyAlgorithms=-ssh-rsa`** and other options that take
   algorithms away, or add modern ones, are not counted as legacy and are
   not taken out under `--no-legacy-ssh`; `-o RequiredRSASize` under 2048
   is. An `ssh -F <file>` configuration is not read.
+
+### Known issues
+- In a default run (without `--no-telnet`), an API block with a crafted
+  `host:` or `port:` can pass options to a program named like its
+  protocol (HTTPie's `http`, for one): the field checks apply only under
+  `--no-telnet`. As in 0.5.0.
+- A connection-level `credentials:` set with no username still lets this
+  machine's login name, which pyATS fills `tacacs.username` with, go
+  unchecked; it takes a crafted login name on this machine.
+- A device that failed, or that an interrupted run did not reach, and that
+  was then removed from the testbed, still makes `--retry-failed` exit 2
+  where it was the only one to retry.
 
 ### Formats, exit codes and flags
 - **Manifest, additive**: a merged manifest may carry
@@ -236,11 +247,15 @@ account:
   refuses it again), in `failures.txt` and the summary.
 - **Manifest, `host_key_trust`**: a device reached by a literal ssh command
   that is plain ssh now records its pin's origin (as an `ip:` connection
-  does) where 0.5.0 recorded `unmanaged`; any other literal command is
-  still `unmanaged`.
+  does) where 0.5.0 recorded `unmanaged`. A literal command that is not
+  plain ssh, one with a tab between its words or an option outside the
+  list included, is still `unmanaged`: the pins do not reach it, and the
+  run log says so.
 - **Testbed written by `finalize`**: no `protocol: telnet`/`port: 23`
-  rewrite; a comment instead. A headerless sheet with more than one column
-  of words (0.5.0 read one of them) names every device by its address.
+  rewrite; a comment instead.
+- **Testbed written by `init`**: a sheet with no header row (.csv, .tsv,
+  .xlsx) names every device by its address, where 0.5.0 took a column's
+  words.
   A device's proxy that names a `servers:` entry rather than a device of
   the testbed is refused in every run (that hop's line carries none of the
   estate's pinned host keys): write the jump host as a device. A jump

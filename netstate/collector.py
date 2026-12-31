@@ -1533,7 +1533,10 @@ def redact(text: str, *, automated: bool = False) -> tuple[str, int]:
 
     Returns the redacted text and the number of lines changed. Applied at
     collection time, before anything is written to disk, so no snapshot ever
-    contains a password, key or SNMP community string.
+    contains a password, key or SNMP community string. The session
+    transcripts, which the session library writes as it goes, are redacted
+    when the session ends (:func:`redact_transcript`, :func:`store_connect_log`),
+    each route processor's of an HA pair included.
 
     The text is cleaned of control characters first (see :func:`clean_text`):
     an escape or a NUL in front of `snmp-server community X` kept every rule
@@ -5505,6 +5508,15 @@ def _log_connect_dialog(device, path: str | None, dialog: str, secrets: Iterable
     )
 
 
+def member_log_name(path: str | Path, member: str) -> str:
+    """Where unicon writes route processor ``member``'s session, beside the transcript ``path``."""
+    return f"{os.path.splitext(str(path))[0]}_{member}.log"
+
+
+# What a route processor's redacted transcript is kept as, beside connect.log.
+MEMBER_LOG_KEPT = "connect_{member}.log"
+
+
 def member_logs(path: str | Path | None) -> list[str]:
     """The logs unicon writes beside ``path`` for the members of an HA connection, that exist.
 
@@ -5515,8 +5527,7 @@ def member_logs(path: str | Path | None) -> list[str]:
     """
     if not path:
         return []
-    base = os.path.splitext(str(path))[0]
-    return [member for name in RP_MEMBERS if Path(member := f"{base}_{name}.log").is_file()]
+    return [member for name in RP_MEMBERS if Path(member := member_log_name(path, name)).is_file()]
 
 
 def _drop_connections(device) -> bool:
@@ -6683,6 +6694,12 @@ def _run_device(
     try:
         private.make_dir(transcript_path.parent)
         _create_private(transcript_path)
+        # unicon writes each route processor's session to a log of its own
+        # beside it, mode 666 unless the file is already there: owner-only
+        # before a byte is written, as the transcript is.
+        for member in RP_MEMBERS:
+            if member in _connections(device):
+                _create_private(Path(member_log_name(transcript_path, member)))
     except OSError:
         log.debug("could not prepare %s", transcript_path, exc_info=True)
 
@@ -7306,7 +7323,6 @@ def _run_device(
         named = UNPINNED_ADDRESS.findall(whole)
         if not named:
             return False
-        address, port = _address_and_port(named[-1])
         testbed_devices = getattr(getattr(device, "testbed", None), "devices", None) or {}
         first = first_hops(device)
         on_the_way = [
@@ -7319,15 +7335,22 @@ def _run_device(
                 [hop for hop in on_the_way if hop.name in first], literal=plain_ssh_destination,
             )
         }
-        target = mine.get((address, port))
-        if target is None:
-            return False
-        session["pin_tried"] = True
-        keys = hostkeys.pin_first_use(
-            known_hosts, target.device or str(device.name), address, port,
-            timeout=max(int(connect_timeout), hostkeys.SLOW_SCAN_TIMEOUT),
-        )
-        return bool(keys) or hostkeys.is_pinned(known_hosts, address, port)
+        # Every address and port the dialog names, each member's log included:
+        # an HA pair at two addresses, or a console pair at two ports of one,
+        # is refused once for each, and pinning only the last left the other
+        # to fail the login made again.
+        pinned = False
+        for address, port in dict.fromkeys(_address_and_port(name) for name in named):
+            target = mine.get((address, port))
+            if target is None:
+                continue
+            session["pin_tried"] = True
+            keys = hostkeys.pin_first_use(
+                known_hosts, target.device or str(device.name), address, port,
+                timeout=max(int(connect_timeout), hostkeys.SLOW_SCAN_TIMEOUT),
+            )
+            pinned = bool(keys) or hostkeys.is_pinned(known_hosts, address, port) or pinned
+        return pinned
 
     def attempt(connect_log: str | None) -> tuple[Exception | None, str, str | None]:
         """One login on the route as it stands, and the second logins that route is owed.
@@ -8539,7 +8562,31 @@ def store_connect_log(
             path.unlink()
         except OSError as exc:
             log.warning("%s: an unredacted transcript is still at %s: %s", name, path, exc)
+    # An HA pair's route processors each wrote a session of their own beside
+    # it (`connect.log_a.log`): the active one's holds the whole collection,
+    # running configuration included. Each is redacted into
+    # `connect_<member>.log`, owner-only, and the original removed.
+    for original in dict.fromkeys(member for path in candidates for member in member_logs(path)):
+        _keep_member_log(Path(original), device_dir, secrets, name)
     return written
+
+
+def _keep_member_log(original: Path, device_dir: Path, secrets: Iterable[str], name: str = "") -> bool:
+    """Redact one route processor's session into ``device_dir`` and remove the clear one."""
+    member = os.path.splitext(original.name)[0].rsplit("_", 1)[-1]
+    kept = False
+    try:
+        if original.stat().st_size > 0:
+            text = original.read_text(encoding="utf-8", errors="replace")
+            private.write_text(device_dir / MEMBER_LOG_KEPT.format(member=member), redact_transcript(text, secrets))
+            kept = True
+    except OSError as exc:
+        log.warning("%s: could not keep a route processor's session transcript: %s", name, exc)
+    try:
+        original.unlink()
+    except OSError as exc:
+        log.warning("%s: an unredacted transcript is still at %s: %s", name, original, exc)
+    return kept
 
 
 def sweep_connect_logs(base_dir: Path | str, names: Iterable[str], secrets: Iterable[str] = ()) -> int:
@@ -8588,6 +8635,12 @@ def sweep_snapshot_transcripts(snapshot_root: Path, secrets: Iterable[str] = ())
             handled += 1
         except OSError as exc:
             log.warning("an unredacted transcript is still at %s: %s", leftover, exc)
+    # A route processor's own session, which 0.5.0 left in clear, mode 666.
+    base = os.path.splitext(CONNECT_LOG_TEMP)[0]
+    for member in RP_MEMBERS:
+        for leftover in sorted(Path(snapshot_root).glob(f"*/{glob.escape(base)}_{member}.log")):
+            _keep_member_log(leftover, leftover.parent, secrets)
+            handled += 1
     return handled
 
 

@@ -1169,6 +1169,130 @@ class Round10(LadderTestCase):
         self.assertEqual(hop.connections["cli"]["command"].count("StrictHostKeyChecking"), 1)
 
 
+class Round11HaMemberLogs(LadderTestCase):
+    """Round 11: an HA pair's route processors' own session logs, in clear since 0.5.0."""
+
+    CONFIG = (
+        "%UNICON-INFO: +++ initializing handle +++\n"
+        "pe-1#show running-config\n"
+        "snmp-server community Comm7unitySecret RO\n"
+        "tacacs-server key 7 0822455D0A16544541\n"
+        "username admin secret 9 $9$HaMemberSecretHash\n"
+        "line vty 0 4\n password LinePassw0rd9\n"
+        "pe-1#\n"
+    )
+    SECRETS = ("Comm7unitySecret", "0822455D0A16544541", "HaMemberSecretHash", "LinePassw0rd9", "login-secret")
+
+    def ha_device(self, member_dialogs, errors=(None,)):
+        from tests.test_access_policy import SteppingDevice
+
+        class HaDevice(SteppingDevice):
+            def connect(self, **kwargs):
+                logfile = kwargs.get("logfile")
+                if logfile and self.member_dialogs:
+                    for member, text in self.member_dialogs.pop(0).items():
+                        with open(collector.member_log_name(logfile, member), "a", encoding="utf-8") as handle:
+                            handle.write(text)
+                super(SteppingDevice, self).connect(**kwargs)
+
+        device = self.device(*([""] * len(errors)), errors=list(errors))
+        device.__class__ = HaDevice
+        device.member_dialogs = list(member_dialogs)
+        device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS}, "b": {"protocol": "ssh", "ip": "192.0.2.13"}}
+        return device
+
+    def every_file(self, root: Path) -> list[Path]:
+        return [path for path in root.rglob("*") if path.is_file()]
+
+    def test_no_secret_is_left_in_any_file_of_the_snapshot(self):
+        import os
+        import stat
+        device = self.ha_device([{"a": self.CONFIG + "Password: login-secret\n", "b": "standby\n"}])
+        # The run passes the testbed's credentials as the secrets to replace.
+        outcome = self.collect(device, secrets=("login-secret", "enable-secret"))
+        self.assertTrue(outcome.connected, outcome.error)
+        files = self.every_file(self.root)
+        kept = [path for path in files if path.name.startswith("connect_")]
+        self.assertTrue(kept, files)
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, text, path)
+        for path in kept:
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode) & 0o077, 0, path)
+        self.assertFalse([path for path in files if path.name.endswith(("_a.log", "_b.log")) and
+                          ".log_" in path.name], files)
+
+    def test_the_sweep_cleans_what_0_5_0_left(self):
+        snapshot = self.root / "snap"
+        (snapshot / "pe-1").mkdir(parents=True)
+        left = snapshot / "pe-1" / "connect.log_a.log"
+        left.write_text(self.CONFIG)
+        self.assertEqual(collector.sweep_snapshot_transcripts(snapshot), 1)
+        self.assertFalse(left.exists())
+        kept = (snapshot / "pe-1" / "connect_a.log").read_text()
+        for secret in self.SECRETS[:4]:
+            self.assertNotIn(secret, kept)
+
+    def test_a_failed_pairs_bundle_carries_its_members_logins(self):
+        import json
+        import tarfile
+
+        from netstate import bundle
+        snapshot = self.root / "run"
+        (snapshot / "pe-1").mkdir(parents=True)
+        (snapshot / "pe-1" / "connect_a.log").write_text("ssh: connect to host 192.0.2.12 port 22: timed out\n")
+        (snapshot / "pe-1" / "connect_b.log").write_text(
+            "pe-1#\n%UNICON-INFO: executing command 'show running-config'\nsnmp-server community X RO\n")
+        (snapshot / "manifest.json").write_text(json.dumps({"devices": {"pe-1": {
+            "connected": False, "failure_cause": "timeout", "error": "connect failed: timed out",
+        }}}))
+        (snapshot / "collect.log").write_text("run\n")
+        built = bundle.build_bundle(snapshot, output=self.root / "out.support.tar.gz", error_logs=self.root)
+        with tarfile.open(built.path) as archive:
+            members = [member for member in archive.getmembers() if member.isfile()]
+            names = [member.name for member in members]
+            joined = "".join(archive.extractfile(member).read().decode("utf-8", "replace") for member in members)
+        self.assertTrue(any(name.endswith("pe-1/connect_a.log") for name in names), names)
+        self.assertIn("timed out", joined)
+        self.assertNotIn("snmp-server community X", joined)
+
+    def test_both_members_unpinned_keys_are_pinned_before_the_one_retry(self):
+        from unittest import mock
+
+        from netstate import hostkeys
+        from tests.test_access_policy import scanned
+        unpinned = "No ED25519 host key is known for {} and you have requested strict checking.\nHost key verification failed.\n"
+        device = self.ha_device(
+            [{"a": unpinned.format(ADDRESS), "b": unpinned.format("192.0.2.13")}, {"a": "pe-1#\n", "b": "pe-1#\n"}],
+            errors=(CONNECT_FAILED, None),
+        )
+        pins = self.root / "known_hosts"
+        with mock.patch.object(hostkeys, "scan", side_effect=lambda address, port, timeout: scanned(address, port)):
+            outcome = self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+        self.assertTrue(hostkeys.is_pinned(pins, ADDRESS))
+        self.assertTrue(hostkeys.is_pinned(pins, "192.0.2.13"))
+        self.assertTrue(outcome.connected, outcome.error)
+
+    def test_a_console_pair_on_one_address_with_two_ports(self):
+        from unittest import mock
+
+        from netstate import hostkeys
+        from tests.test_access_policy import scanned
+        unpinned = "No ED25519 host key is known for [{}]:{} and you have requested strict checking.\n"
+        device = self.ha_device(
+            [{"a": unpinned.format(ADDRESS, 2001), "b": unpinned.format(ADDRESS, 2002)}, {"a": "pe-1#\n"}],
+            errors=(CONNECT_FAILED, None),
+        )
+        device.connections = {"a": {"protocol": "ssh", "ip": ADDRESS, "port": 2001},
+                              "b": {"protocol": "ssh", "ip": ADDRESS, "port": 2002}}
+        pins = self.root / "known_hosts"
+        with mock.patch.object(hostkeys, "scan", side_effect=lambda address, port, timeout: scanned(address, port)):
+            self.collect(device, host_keys=hostkeys.ACCEPT_NEW, known_hosts=pins)
+        self.assertTrue(hostkeys.is_pinned(pins, ADDRESS, 2001))
+        self.assertTrue(hostkeys.is_pinned(pins, ADDRESS, 2002))
+
+
 class TheReviewsTokenTable(LadderTestCase):
     """The review's table of 118 commands, verbatim but for its addresses (documentation range here).
 

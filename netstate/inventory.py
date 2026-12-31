@@ -520,11 +520,11 @@ def _choose_name_column(
     (a) A column whose whole header is a name header (`name`, `hostname`,
     `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
     refused.
-    (b) Failing that, in a sheet with no header row: filler is empty
-    (:func:`_filler`), and where exactly one column holds any other text,
-    all of it hostname-like and all different, that column; otherwise no
-    names and one warning, never a refusal. In a hand-kept text list, each
-    row's one name-like word wherever it stands. Two or more are refused,
+    (b) A sheet with no header row (.csv, .tsv, .xlsx) gives no names, and
+    says so once. A hand-kept text list: each row's one name-like word
+    wherever it stands, filler aside (:func:`_filler`), from columns whose
+    words are all hostname-like and different (with filler, at least two of
+    them, in at least half of the cells). Two or more are refused,
     unless no row holds a name in more than one of them (a hand-kept list
     whose rows put their one name anywhere). None: no names; every device is
     named by its address.
@@ -561,27 +561,34 @@ def _choose_name_column(
                     "names in this sheet", source or "the inventory",
                 )
         elif not _hand_kept_list(source):
-            # A sheet with no header row (.csv, .tsv, .xlsx), one fixed rule:
-            # filler is empty; exactly one column holds any other text, and
-            # all of it hostname-like and different, or no names at all. A
-            # guess between columns named devices by passwords, one way or
-            # another, in four rounds of review.
-            holding = sorted(index for index, count in texts.items() if count)
-            single = holding[0] if len(holding) == 1 else None
-            if single is not None and filled.get(single, 0) == texts[single] \
-                    and len(names.get(single, set())) == filled.get(single, 0):
-                columns.name = single
-            elif holding:
+            # A sheet with no header row (.csv, .tsv, .xlsx) gives no names:
+            # every rule that guessed a column, in seven rounds of review,
+            # named devices by passwords or lost every name some other way.
+            # Each device is named by its address; finalize renames it to the
+            # hostname it reports.
+            if any(texts.values()) or any(fillers.values() if fillers else ()):
                 log.warning(
-                    "%s: this sheet has no header row and more than one column could hold names; "
-                    "add a header named `name` to use them", source or "the inventory",
+                    "%s: this sheet has no header row, so no names are read from it; add a header "
+                    "named `name` above the device-name column to use them", source or "the inventory",
                 )
         else:
-            # A hand-kept text list: each row's one name-like word, wherever
-            # it stands (documented: such a list holds no password).
+            # A hand-kept text list, read as 0.5.1's ninth cut read it: each
+            # row's one name-like word wherever it stands. A column that also
+            # holds filler qualifies only with at least two different names,
+            # in at least half of the cells it fills (`N/A`, `N/A`, a password
+            # was one "name"; so was a status column's `active`). A column
+            # with no filler is read as before: a one-device list keeps its name.
+            fillers = fillers or {}
+
+            def enough(index: int, found: set[str]) -> bool:
+                if not fillers.get(index):
+                    return True
+                return len(found) >= 2 and filled.get(index, 0) >= fillers[index]
+
             qualified = [
                 index for index, found in names.items()
                 if filled.get(index, 0) == texts.get(index, 0) and len(found) == filled.get(index, 0)
+                and enough(index, found)
             ]
             if len(qualified) > 1:
                 several = any(

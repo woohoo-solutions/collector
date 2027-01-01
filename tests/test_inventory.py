@@ -19,7 +19,7 @@ from netstate.inventory import Host, InventoryError
 SHARED_STRINGS = (
     '<?xml version="1.0"?>'
     '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    "<si><t>Device</t></si><si><t>Mgmt IP</t></si>"
+    "<si><t>Hostname</t></si><si><t>Mgmt IP</t></si>"
     "<si><t>zz-xc_site_ncs540x_pe_1</t></si><si><t>203.0.113.140</t></si>"
     "<si><t>iosxr</t></si>"
     "</sst>"
@@ -284,7 +284,10 @@ class TheColumnsAreChosenPerTable(unittest.TestCase):
         with self.assertLogs("netstate.inventory", "WARNING") as logged:
             hosts = inventory.dedupe([Host("192.0.2.11", "pe-1"), Host("192.0.2.11", "pe-2")])
         self.assertEqual([(host.address, host.name) for host in hosts], [("192.0.2.11", "pe-1")])
-        self.assertTrue(any("pe-1" in line and "pe-2" in line for line in logged.output))
+        # 0.5.2: said with the address, neither name quoted (the second may be a password).
+        self.assertTrue(any("192.0.2.11 is listed twice with different names; the first is kept" in line
+                            for line in logged.output), logged.output)
+        self.assertFalse(any("pe-2" in line for line in logged.output))
 
 
 class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):

@@ -286,7 +286,8 @@ def run_init(request: InitRequest, terminal: Terminal | None = None) -> InitResu
         say(f"Not read: {len(unread)} line(s) of the address file name no device this can use. "
             f"Correct them and run this again to have those devices:")
         for where, number, text, why in unread[:SHOWN]:
-            say(f"  {where}, line {number}: {text!r} — {why}")
+            # `text` quotes only the line's address-like cells and header words.
+            say(f"  {where}, line {number}: {text} — {why}")
         if len(unread) > SHOWN:
             say(f"  and {len(unread) - SHOWN} more")
     jump, exclude, unresolved = _jump(request)

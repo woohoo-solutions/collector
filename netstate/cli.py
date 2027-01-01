@@ -1107,6 +1107,8 @@ def _collect(args: argparse.Namespace) -> int:
 
     # Which devices. A retry names them from the run it goes back to.
     same_device: dict[str, str] = {}
+    # The devices a retry skips for having left the testbed: said in the run log too.
+    retry_not_live: list[str] = []
     devices = args.devices
     if base is not None:
         needed = runreport.retry_names(base.manifest)
@@ -1180,9 +1182,18 @@ def _collect(args: argparse.Namespace) -> int:
         if gone:
             _out(f"Note:       not retried, no longer live in {testbed.path} (commented out or removed): "
                  f"{', '.join(gone)}")
+            retry_not_live = list(gone)
         if not names:
-            raise _Refused(f"none of the {len(wanted)} device(s) to retry is live in {testbed.path}. "
-                           f"Uncomment their blocks, or pass the testbed that run used with --testbed.")
+            # Every device left to retry has left the testbed since: skipped,
+            # as one of several is, not refused (0.5.1 exited 2). Its record
+            # is not rewritten: it failed, and no run collected it since.
+            _out(f"Nothing to retry in {testbed.path}: the device(s) of {base.snapshot_id} left to retry "
+                 f"are no longer in it, and are skipped. {base.snapshot_id} still records them as not "
+                 f"collected; to retry them, put their blocks back, or pass the testbed that run used "
+                 f"with --testbed.")
+            _out(f"Next: {_command_line('export', _base_flag(args))}")
+            state = runreport.exit_state(base.manifest)
+            return {"complete": EXIT_COMPLETE, "nothing": EXIT_NOTHING}.get(state, EXIT_PARTIAL)
         devices = list(dict.fromkeys(names.values()))
         same_device = {old: new for old, new in names.items() if old != new}
 
@@ -1330,6 +1341,7 @@ def _collect(args: argparse.Namespace) -> int:
             crawl_limit=args.crawl_limit,
             crawl_scope=crawl_scope,
             retry_of=base.snapshot_id if base is not None else "",
+            retry_not_live=retry_not_live,
             # The Collector's own position, passed explicitly: the engine's
             # defaults are the stricter ones another product relies on.
             allow_legacy_ssh=not args.no_legacy_ssh,

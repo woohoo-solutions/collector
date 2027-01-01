@@ -40,11 +40,12 @@ import logging
 import re
 import xml.etree.ElementTree as ElementTree
 import zipfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from netstate.collector import RedactingFilter
@@ -221,9 +222,10 @@ def dedupe(hosts: Iterable[Host]) -> list[Host]:
             # Two names on one address is either one device listed twice or
             # a column read as the address that is not the device's. Either
             # way the second name is dropped, and that is said.
+            # Neither name is quoted: the second may be a cell that is no
+            # name at all (a password in a text list's second word).
             log.warning(
-                "%s is listed as %s and again as %s; it is kept once, as %s",
-                host.address, kept.name, host.name, kept.name,
+                "%s is listed twice with different names; the first is kept", host.address,
             )
         # A list says nothing about how a device is reached; a sweep that
         # found it only on telnet does, and that evidence is kept.
@@ -246,13 +248,36 @@ _NOT_THE_DEVICE = re.compile(
     re.IGNORECASE,
 )
 
-# Header cells that name the column of device names, compared whole: a
-# "Site name" column is not one.
-_NAME_HEADERS = frozenset({
+# The headers that name the column of device names in a sheet with a header
+# row (.csv, .tsv, .xlsx), compared whole after casefolding and trimming: a
+# "Site name" column is not one, nor is "Host-name". Ranked: a hostname (0)
+# over a name (1). The same list and ranks as DiscoNet 1.6.3. Public, and
+# part of the contract DiscoNet reads sheets by (README, "For DiscoNet").
+NAME_HEADERS: Mapping[str, int] = MappingProxyType({
+    "hostname": 0, "host name": 0, "sysname": 0,
+    "name": 1, "device name": 1, "naziv": 1, "ime": 1, "naziv uređaja": 1, "ime uređaja": 1,
+    "naziv uredjaja": 1, "ime uredjaja": 1, "gerätename": 1, "geraetename": 1,
+})
+
+# Headers that say what kind of equipment a row is. In 0.5.1 a sheet's column
+# under one of these named the devices, and such a column held passwords often
+# enough that in a sheet with a header row it never names them (0.5.2).
+EQUIPMENT_HEADERS = frozenset({
+    "router", "switch", "device", "node", "host", "uređaj", "uredjaj", "gerät", "geraet", "ruter", "svič",
+})
+
+# The headers a hand-kept text list (.txt, or no extension) still reads as the
+# name, as 0.5.1 did: its reader is unchanged in 0.5.2. Not part of the
+# contract with DiscoNet.
+_TEXT_LIST_NAME_HEADERS = frozenset({
     "hostname", "host name", "host", "name", "device", "device name", "node",
     "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet", "gerätename", "geraetename",
     "router", "switch",
 })
+
+# 0.5.1's private name, kept for one minor release (removed in 0.6.0): every
+# header this reader may take as a name anywhere, a sheet's or a text list's.
+_NAME_HEADERS = frozenset(NAME_HEADERS) | _TEXT_LIST_NAME_HEADERS
 
 
 # A header that names a credential: its column is never a device's name.
@@ -264,14 +289,16 @@ _NAME_HEADERS = frozenset({
 # so `ssh_password`, `Device_Password`, `pwd1` and `api_key` are read as
 # their words (0.5.1's second cut missed them at the underscore).
 def _header_words(title: str) -> list[str]:
-    return [word for word in re.split(r"[^a-zA-Z\u00C0-\u024F]+", (title or "").lower()) if word]
+    # Letters of any script: a Cyrillic word is a word (0.5.2; it vanished).
+    return [word for word in re.split(r"[\W\d_]+", (title or "").lower()) if word]
 
 
 # A word of a header that names a credential: its column is never a device's
 # name. In the three languages the sheets come in.
 _CREDENTIAL_WORD = re.compile(
     r"pass\w*|pwd?|secrets?|keys?|authkeys?|community|psk|enable|tokens?|otp|pin|credentials?|"
-    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|authentication|"
+    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|лозинка|шифра|tacacs\w*|radius|"
+    r"authentication|"
     r"geslo|hasło|haslo|parola|lösenord|losenord|wachtwoord|contraseña|contrasena|senha|mot"
 )
 def _names_a_credential(title: str) -> bool:
@@ -282,8 +309,58 @@ class AmbiguousNameColumn(InventoryError):
     """Two columns could each be the devices' names, and no header says which."""
 
 
+# Characters that print as nothing and that a copy from a web page or a
+# word processor leaves in a cell: a zero-width space, non-joiner, joiner,
+# word joiner and a byte order mark. `\u200b192.0.2.1` is no address, and
+# `\u200bName` is no header, to a reader that keeps them.
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
+
+
+def _clean(text: Any) -> str:
+    """One cell as the reader decides on it: the zero-width characters taken out, then trimmed."""
+    return str(text or "").translate(_ZERO_WIDTH).strip()
+
+
 def _cells(cells: Sequence[str]) -> list[str]:
-    return [str(cell or "").strip() for cell in cells]
+    return [_clean(cell) for cell in cells]
+
+
+# The words a column's title may be quoted with in a warning: what names an
+# address column (or the network, mask or gateway beside it) or a name
+# column. Any other title is named by its number: a header cell can hold
+# anything, and a data row read as the header can hold a password.
+_ADDRESS_TITLE_WORDS = frozenset({
+    "ip", "ipv4", "address", "addresses", "addr", "adresa", "adresse", "mgmt", "management", "loopback",
+    "oob", "upravljanje", "network", "element", "subnet", "mask", "netmask", "gateway", "gw", "mreža",
+    "mreza", "maska", "netz", "netzmaske",
+})
+
+
+def _title_words(title: str) -> list[str]:
+    # Split in any script: every word of a title, Cyrillic or CJK too, must
+    # be a recognized one for the title to be quoted.
+    return [word for word in re.split(r"[\W_]+", (title or "").casefold()) if word]
+
+
+_RECOGNIZED_TITLE_WORDS = _ADDRESS_TITLE_WORDS | frozenset(
+    word for header in (*NAME_HEADERS, *EQUIPMENT_HEADERS, *_TEXT_LIST_NAME_HEADERS) for word in _title_words(header)
+)
+
+
+def _said_title(title: str) -> bool:
+    """May a warning quote this column title? Only where each of its words is a recognized header word."""
+    words = _title_words(title)
+    # Printable only: a control or bidi character between two header words
+    # would reach the terminal (`ip\x1bIP`).
+    return bool(words) and title.isprintable() and not _names_a_credential(title) \
+        and all(word in _RECOGNIZED_TITLE_WORDS for word in words)
+
+
+def _column_said(index: int, title: str, quoted: bool = True) -> str:
+    """A column as a warning names it: its title where that may be quoted, else its number."""
+    if title and _said_title(title):
+        return f"'{title}'" if quoted else title
+    return f"column {index + 1}"
 
 
 def _os_of(text: str) -> str:
@@ -443,15 +520,15 @@ def _choose_columns(rows: Sequence[Sequence[str]], source: str = "") -> _Columns
     if not addresses and unheaded:
         addresses = unheaded
         columns.titles = ()
-        set_aside = sorted({title(index) for index in unheaded if title(index)})
+        set_aside = [_column_said(index, title(index)) for index in sorted(unheaded) if title(index)]
         log.warning(
             "%s: the only addresses a device could have are under %s, a header that names a "
             "network, mask or gateway; they are read as the devices' own",
-            source or "the inventory", ", ".join(repr(name) for name in set_aside),
+            source or "the inventory", ", ".join(dict.fromkeys(set_aside)),
         )
     if addresses:
         columns.address = max(addresses, key=lambda index: (len(addresses[index]), -index))
-        columns.address_title = title(columns.address)
+        columns.address_title = title(columns.address) if _said_title(title(columns.address)) else ""
     _choose_name_column(columns, rows, header, names, filled, texts, source, fillers)
     return columns
 
@@ -503,11 +580,60 @@ def _named_cell(text: str) -> str:
 
 
 def _refuse_names(source: str, header: Sequence[str], why: str, advice: bool = True) -> AmbiguousNameColumn:
-    titles = ", ".join(repr(title) for title in header if title) or "no header row"
+    titles = ", ".join(_column_said(index, title) for index, title in enumerate(header) if title) or "no header row"
     return AmbiguousNameColumn(
         f"{source or 'the inventory'}: {why}, so no name is guessed and nothing is written "
         f"(columns: {titles})" + (". Add a header named `name` above the device-name column" if advice else "")
     )
+
+
+_NAMED_BY_ADDRESS = "devices are named by their address (finalize renames them to the hostname each reports)"
+
+
+def _choose_by_header(
+    columns: _Columns, header: Sequence[str], names: dict[int, set[str]], texts: dict[int, int], source: str,
+) -> None:
+    """The name column of a sheet with a header row (.csv, .tsv, .xlsx): by its header alone.
+
+    Only a header in :data:`NAME_HEADERS`, compared whole after casefolding
+    and trimming, names the devices; a hostname header outranks a name
+    header. An equipment word (`Router`, `Switch`, `Device` ...) never does.
+    No such header, or two of the same rank: no column names the devices,
+    each is named by its address, and one warning says so, naming columns
+    by their number. Nothing is guessed from the cells, and nothing is
+    refused: a placeholder is never a password.
+    """
+    where = source or "the inventory"
+    ranked = {
+        index: NAME_HEADERS[_clean(text).casefold()] for index, text in enumerate(header)
+        if _clean(text).casefold() in NAME_HEADERS and not _names_a_credential(text)
+    }
+    if not ranked:
+        equipment = [index for index, text in enumerate(header) if _clean(text).casefold() in EQUIPMENT_HEADERS]
+        if equipment:
+            log.warning(
+                "%s: no column is headed as the device name; %s %s headed with a kind of equipment, "
+                "which names no device since 0.5.2 (add a header named `name`, or `hostname`, above the "
+                "device-name column to use it); %s", where, " and ".join(f"column {index + 1}" for index in equipment),
+                "is" if len(equipment) == 1 else "are", _NAMED_BY_ADDRESS,
+            )
+        elif names or any(texts.values()):
+            log.warning(
+                "%s: no column is headed as the device name (add a header named `name`, or `hostname`, "
+                "above the device-name column to use the names in this sheet); %s", where, _NAMED_BY_ADDRESS,
+            )
+        return
+    best = min(ranked.values())
+    top = sorted(index for index, rank in ranked.items() if rank == best)
+    if len(top) > 1:
+        log.warning(
+            "%s: %s are each headed as the device name; rename or remove all but one. Until then %s",
+            where, " and ".join(f"column {index + 1}" for index in top), _NAMED_BY_ADDRESS,
+        )
+        return
+    columns.name = top[0]
+    columns.name_by_header = True
+    log.info("%s: the devices' names are read from column %d", where, columns.name + 1)
 
 
 def _choose_name_column(
@@ -517,9 +643,13 @@ def _choose_name_column(
 ) -> None:
     """The column the devices' names are read from, or none; refused where it is not certain.
 
-    (a) A column whose whole header is a name header (`name`, `hostname`,
-    `router`, `naziv`, `gerät` ...) and no credential word. Two of them are
-    refused.
+    A sheet with a header row (.csv, .tsv, .xlsx) is read by
+    :func:`_choose_by_header` alone (0.5.2). What follows is 0.5.1's reader,
+    kept for a hand-kept text list and for a sheet with no header row.
+
+    (a) A column whose whole header is a text list's name header
+    (:data:`_TEXT_LIST_NAME_HEADERS`: `name`, `hostname`, `router`, `naziv`,
+    `gerät` ...) and no credential word. Two of them are refused.
     (b) A sheet with no header row (.csv, .tsv, .xlsx) gives no names, and
     says so once. A hand-kept text list: each row's one name-like word
     wherever it stands, filler aside (:func:`_filler`), from columns whose
@@ -536,9 +666,12 @@ def _choose_name_column(
     def title(index: int) -> str:
         return header[index] if index < len(header) else ""
 
+    if any(header) and not _hand_kept_list(source):
+        _choose_by_header(columns, header, names, texts, source)
+        return
     exact = [
         index for index, text in enumerate(header)
-        if text.strip().casefold() in _NAME_HEADERS and not _names_a_credential(text)
+        if text.strip().casefold() in _TEXT_LIST_NAME_HEADERS and not _names_a_credential(text)
     ]
     if len(exact) > 1:
         raise _refuse_names(source, header, "more than one column is headed as the devices' name")
@@ -659,8 +792,13 @@ def _row_to_host(cells: Sequence[str], source: str, columns: _Columns | None = N
     )
 
 
-def _rows_to_hosts(rows: Iterable[tuple[list[str], str, int]]) -> list[Host]:
+def rows_to_hosts(rows: Iterable[tuple[list[str], str, int]]) -> list[Host]:
     """Every row that names a device, each table read with its own columns.
+
+    Public, and part of the contract DiscoNet reads sheets by (README, "For
+    DiscoNet"): ``rows`` are (cells, source, line), where ``source`` names
+    the table (a path, or `path:sheet`) and says by its suffix whether it is
+    a sheet (.csv, .tsv, .xlsx) or a hand-kept text list.
 
     A table is one file, or one sheet of a workbook. Rows holding several
     addresses are the ones whose reading is a choice, so that choice is said.
@@ -704,6 +842,10 @@ def _rows_to_hosts(rows: Iterable[tuple[list[str], str, int]]) -> list[Host]:
     return hosts
 
 
+# 0.5.1's private name, kept for one minor release (removed in 0.6.0).
+_rows_to_hosts = rows_to_hosts
+
+
 def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Columns) -> None:
     """The warning for one row left out for holding no address a device could have."""
     if columns.address is None:
@@ -720,7 +862,10 @@ def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Column
     # take out of its log (0.5.0 printed the row whole).
     row = _cells(cells)
     shown = [text for text in row if text and (_valid_address(text) or _valid_network(text) is not None)]
-    titles = [title for title in columns.titles if title]
+    # Only a title that is a recognized address or name header word; any
+    # other column by its number (0.5.1 printed the titles as given, and a
+    # data row read as the header gave a password as one).
+    titles = [_column_said(index, title, quoted=False) for index, title in enumerate(columns.titles) if title]
     log.warning(
         "%s, line %d: %s (a mask, a network or broadcast address, or a gateway is not one), "
         "so the row is left out. Its addresses: %s%s",
@@ -731,8 +876,8 @@ def _say_left_out(source: str, line: int, cells: Sequence[str], columns: _Column
 
 def _row_to_network(cells: Sequence[str]) -> ipaddress.IPv4Network | None:
     """The first cell of a row that is a subnet written as CIDR, or None."""
-    for cell in cells:
-        network = _valid_network(str(cell or ""))
+    for cell in _cells(cells):
+        network = _valid_network(cell)
         if network is not None:
             return network
     return None
@@ -742,11 +887,64 @@ def _text_rows(path: Path) -> list[tuple[list[str], str, int]]:
     """The rows of a plain text file, each with its line number: one per line,
     split on space, comma or semicolon. Lines starting with ``#`` are comments."""
     rows: list[tuple[list[str], str, int]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        line = line.split("#", 1)[0].strip()
+    for number, line in enumerate(_read_text(path).splitlines(), 1):
+        line = _clean(line.split("#", 1)[0])
         if line:
-            rows.append((re.split(r"[\s,;]+", line), str(path), number))
+            rows.append((_cells(re.split(r"[\s,;]+", line)), str(path), number))
     return rows
+
+
+def _read_text(path: Path) -> str:
+    """A text list's or a CSV's contents, as UTF-8 with or without a byte order mark.
+
+    A file saved as UTF-16 (Excel's "Unicode Text", Notepad's "Unicode") is
+    refused with what to do: read as UTF-8 it held no address, and `init`
+    said only that. A NUL byte is taken as the same, since no text list or
+    CSV holds one.
+    """
+    data = path.read_bytes()
+    if _utf16(data):
+        raise InventoryError(
+            f"{path} is saved as UTF-16, which this does not read; save the file as UTF-8 (in Excel: "
+            f"Save As, CSV UTF-8) and try again"
+        )
+    # A stray NUL in a UTF-8 file is one unreadable character, as a byte
+    # that is no UTF-8 is; the rest is read as 0.5.1 read it.
+    return data.decode("utf-8-sig", errors="replace").replace("\x00", "\ufffd")
+
+
+def _holds_nul(path: Path) -> bool:
+    """Does a text list or CSV hold a NUL byte (a UTF-16 file without a mark, in a script that has no Latin)?"""
+    if path.suffix.lower() == ".xlsx":
+        return False
+    try:
+        return b"\x00" in path.read_bytes()
+    except OSError:
+        return False
+
+
+def _utf16(data: bytes) -> bool:
+    """Is this file UTF-16: a UTF-16 byte order mark, or NULs at mostly even or mostly odd offsets?
+
+    Text in UTF-16 without a mark has a NUL in every other byte where it is
+    Latin; a UTF-8 file with a NUL or two has them anywhere. Read from the
+    first 4 KiB.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    def parity(sample: bytes) -> bool:
+        nuls = [index for index, byte in enumerate(sample) if byte == 0]
+        if len(nuls) < max(2, len(sample) // 4):
+            return False
+        even = sum(1 for index in nuls if index % 2 == 0)
+        return max(even, len(nuls) - even) >= 0.9 * len(nuls)
+
+    sample = data[:4096]
+    # The first line too: a file that is UTF-8 at its head and holds a
+    # UTF-16 tail is read as UTF-8, as 0.5.1 read its rows.
+    end = sample.find(b"\n")
+    first = sample[:end + 2] if end >= 0 else sample
+    return parity(sample) and parity(first)
 
 
 def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
@@ -761,7 +959,14 @@ def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
     refused (0.5.1): in a CSV a name read from a different column on each row
     could be a password; the same list saved as .txt is read row by row.
     """
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = _read_text(path)
+    try:
+        return _csv_read(path, text)
+    except csv.Error as exc:
+        raise InventoryError(f"{path} is not a CSV this can read ({exc})") from None
+
+
+def _csv_read(path: Path, text: str) -> list[tuple[list[str], str, int]]:
     try:
         dialect: Any = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error:
@@ -770,7 +975,7 @@ def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
         if text.count(used):
             dialect = type("_Ragged", (csv.excel,), {"delimiter": used})
     reader = csv.reader(text.splitlines(), dialect)
-    return [(list(row), str(path), reader.line_num) for row in reader]
+    return [(_cells(row), str(path), reader.line_num) for row in reader]
 
 
 def read_text_list(path: Path | str) -> list[Host]:
@@ -780,12 +985,12 @@ def read_text_list(path: Path | str) -> list[Host]:
     makes ``192.0.2.11 core-pe-1`` work without that being a documented format
     anyone has to remember.
     """
-    return _rows_to_hosts(_text_rows(Path(path)))
+    return rows_to_hosts(_text_rows(Path(path)))
 
 
 def read_csv_list(path: Path | str) -> list[Host]:
     """Addresses out of a CSV or semicolon-separated file."""
-    return _rows_to_hosts(_csv_rows(Path(path)))
+    return rows_to_hosts(_csv_rows(Path(path)))
 
 
 # The two namespaces an .xlsx uses. Written out rather than derived, because a
@@ -882,7 +1087,7 @@ def _xlsx_rows(path: Path) -> list[tuple[list[str], str, int]]:
                 raise InventoryError(f"{path} has no worksheets in it")
             for sheet in sheets:
                 for number, row in _sheet_rows(archive.read(sheet), strings):
-                    rows.append((list(row), f"{path}:{Path(sheet).stem}", number))
+                    rows.append((_cells(row), f"{path}:{Path(sheet).stem}", number))
     except zipfile.BadZipFile as exc:
         raise InventoryError(
             f"{path} is not a readable .xlsx file. An old .xls is a different "
@@ -895,7 +1100,7 @@ def _xlsx_rows(path: Path) -> list[tuple[list[str], str, int]]:
 
 def read_xlsx_list(path: Path | str) -> list[Host]:
     """Addresses out of a spreadsheet, every sheet, no openpyxl."""
-    return _rows_to_hosts(_xlsx_rows(Path(path)))
+    return rows_to_hosts(_xlsx_rows(Path(path)))
 
 
 def _file_rows(path: Path | str) -> list[tuple[list[str], str, int]]:
@@ -978,7 +1183,7 @@ def read_address_file(path: Path | str) -> AddressFile:
             begun.add(source)
             continue
         if not _addresses_in(cells):
-            written = " ".join(cell for cell in cells if cell)
+            written = _unread_text(cells)
             if any(_is_ipv6(cell) for cell in cells if cell):
                 unread.append((source, line, written, f"an IPv6 address; {IPV4_ONLY}"))
                 begun.add(source)
@@ -987,16 +1192,51 @@ def read_address_file(path: Path | str) -> AddressFile:
         else:
             begun.add(source)
         devices.append((row, source, line))
-    found = AddressFile(path=str(path), hosts=dedupe(_rows_to_hosts(devices)), unread=unread)
+    found = AddressFile(path=str(path), hosts=dedupe(rows_to_hosts(devices)), unread=unread)
     if networks:
         found.networks = parse_subnets(networks)
     if not found.hosts and not found.networks:
         raise InventoryError(
             f"no IPv4 addresses or subnets found in {path}. Expected one address "
             f"or one subnet (192.0.2.0/28) per line, or a column of them in a sheet"
+            + ("; it holds NUL bytes, so it may be saved as UTF-16: save the file as UTF-8"
+               if _holds_nul(Path(path)) else "")
         )
     log.info("%s read from %s", found.describe(), path)
     return found
+
+
+# A cell that looks like an address or a subnet, valid or not: what a line
+# that names no device is quoted by, so the reader sees the octet to fix.
+# Four dotted numbers, with a prefix or not; an IPv6 address is read as one.
+_ADDRESS_SHAPED = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,3})?")
+
+
+def _shown_cell(cell: str) -> bool:
+    """May a cell of an unread line be quoted: printable, and whole an address, a subnet or one header word?"""
+    if not cell.isprintable():
+        return False
+    if _ADDRESS_SHAPED.fullmatch(cell):
+        return True
+    if "%" not in cell and re.fullmatch(r"[0-9A-Fa-f:.]+(?:/[0-9]{1,3})?", cell) and _is_ipv6(cell):
+        return True
+    return cell.casefold() in _RECOGNIZED_TITLE_WORDS and not _names_a_credential(cell)
+
+
+def _unread_text(cells: Sequence[str]) -> str:
+    """A line that names no device, as it is said: only its address-like cells and header words quoted.
+
+    Any other cell is counted, not quoted: a hand-kept list's line without
+    an address may be a hostname and a password (0.5.1 printed it whole).
+    """
+    present = [cell for cell in cells if cell]
+    shown = [cell for cell in present if _shown_cell(cell)]
+    hidden = len(present) - len(shown)
+    parts = [f"'{' '.join(shown)}'"] if shown else []
+    if hidden:
+        parts.append(f"{hidden} other cell{'s' if hidden != 1 else ''} not shown" if shown
+                     else f"{hidden} cell{'s' if hidden != 1 else ''} not shown")
+    return " and ".join(parts)
 
 
 def _why_unread(cells: Sequence[str]) -> str:
@@ -1018,11 +1258,13 @@ def read_hosts(path: Path | str) -> list[Host]:
     :func:`read_address_file`, which is what the setup reads with.
     """
     path = Path(path)
-    hosts = dedupe(_rows_to_hosts(_file_rows(path)))
+    hosts = dedupe(rows_to_hosts(_file_rows(path)))
     if not hosts:
         raise InventoryError(
             f"no IPv4 addresses found in {path}. Expected one address per line, "
             f"or a column of them in a sheet"
+            + ("; it holds NUL bytes, so it may be saved as UTF-16: save the file as UTF-8"
+               if _holds_nul(path) else "")
         )
     log.info("%d address(es) read from %s", len(hosts), path)
     return hosts

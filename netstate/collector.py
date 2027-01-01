@@ -6165,7 +6165,10 @@ def _usernames(holder: Any) -> list[Any]:
         from_credentials(getattr(testbed, "credentials", None) or {})
     # Only where every credential set the login can use gives a username:
     # otherwise unicon may take `tacacs.username`, whoever filled it in.
-    given = _login_gives_username(holder)
+    # And only a local name that is a name at all (0.5.2): no leading `-`,
+    # no blank and no control character, so a credentials shape this model
+    # misses still cannot put an option on the ssh line. `CORP\\jdoe` passes.
+    given = _login_gives_username(holder) and _plain_local_name(local)
     for owner in (holder, testbed):
         tacacs = getattr(owner, "tacacs", None)
         value = tacacs.get("username") if hasattr(tacacs, "get") else getattr(tacacs, "username", None)
@@ -6174,15 +6177,31 @@ def _usernames(holder: Any) -> list[Any]:
     return found
 
 
+def _plain_local_name(name: str) -> bool:
+    """Is this machine's login name one that may be left out of the username rule: no `-` first, no blank, no control?"""
+    return bool(name) and not name.startswith("-") and not re.search(r"\s", name) and not _CONTROL.search(name) \
+        and name.isprintable()
+
+
 def _login_gives_username(holder: Any) -> bool:
     """Does every credential set a login to ``holder`` can use give a username?
 
     No model of which set a login takes: every set the device names, a set
     of its own shadowing the testbed's of the same name whole (no field is
-    merged across), every set the testbed names (`enable` aside, which holds
-    the enable password), and every `login_creds`
-    entry of every connection, its `arguments:` included. Any set that
-    gives none, or a name that resolves to no set, makes it False.
+    merged across), every set the testbed names, every set of each
+    connection's own `credentials:`, and every `login_creds` entry of every
+    connection, its `arguments:` included, resolved against that
+    connection's own sets first, then the device's, then the testbed's.
+    `enable` holds the enable password and is left out, unless a
+    `login_creds` names it. A connection that names no `login_creds` logs in
+    with `default`, as unicon does, so that name must resolve too. Any set
+    that gives no username, or a name that resolves to no set, makes it
+    False.
+
+    A set is looked up by its name among the names its owner lists, never
+    with `get`: pyATS's Credentials hands back `default` for a name it does
+    not hold (0.5.2's first cut was passed that way, with `login_creds:
+    [enable]` and an enable set of the connection's own).
     """
     testbed = getattr(holder, "testbed", None)
     own = getattr(holder, "credentials", None)
@@ -6194,34 +6213,58 @@ def _login_gives_username(holder: Any) -> bool:
         except Exception:  # noqa: BLE001 - a credentials object that cannot be listed names none
             return []
 
-    def resolved(name: str) -> Any:
-        for owner in (own, shared):
-            try:
-                if hasattr(owner, "get") and owner.get(name) is not None:
-                    return owner.get(name)
-            except Exception:  # noqa: BLE001 - a credentials object that cannot be read gives none
-                continue
-        return None
+    def held(owner: Any, name: str) -> tuple[bool, Any]:
+        """(whether ``owner`` lists a set of this name, the set)."""
+        if name not in names_of(owner):
+            return False, None
+        try:
+            return True, owner[name]
+        except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
+            return True, None
 
-    # `enable` holds the enable password, never a login's username, unless a
-    # connection's `login_creds` names it.
-    names = [name for name in names_of(own) + names_of(shared) if name != "enable"]
+    def gives_username(credential: Any) -> bool:
+        try:
+            username = credential.get("username") if hasattr(credential, "get") else None
+        except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
+            return False
+        return username is not None and bool(_plaintext(username))
+
+    # Each set to check, with where its name is looked up, in that order.
+    wanted: list[tuple[str, tuple[Any, ...]]] = [
+        (name, (own, shared)) for name in names_of(own) + names_of(shared) if name != "enable"
+    ]
     for connection in _connections(holder).values():
         if not hasattr(connection, "get"):
             continue
+        sets = connection.get("credentials")
+        named: list[str] = []
         arguments = connection.get("arguments")
         for source in (connection, arguments if hasattr(arguments, "get") else {}):
-            named = source.get("login_creds")
-            if isinstance(named, str):
-                names.append(named)
-            elif isinstance(named, (list, tuple)):
-                names.extend(str(name) for name in named)
-    if not names:
+            listed = source.get("login_creds")
+            if isinstance(listed, str):
+                named.append(listed)
+            elif isinstance(listed, (list, tuple)):
+                named.extend(str(name) for name in listed)
+        # A connection's own sets are ones unicon may log in with, `enable`
+        # too where this connection's `login_creds` names it.
+        wanted.extend(
+            (name, (sets,)) for name in names_of(sets) if name != "enable" or name in named
+        )
+        wanted.extend((name, (sets, own, shared)) for name in named)
+        if not named:
+            # No `login_creds`: unicon logs in with the set named `default`,
+            # and where none is held anywhere, with `tacacs.username`.
+            wanted.append(("default", (sets, own, shared)))
+    if not wanted:
         return False
-    for name in dict.fromkeys(names):
-        credential = resolved(name)
-        username = credential.get("username") if hasattr(credential, "get") else None
-        if username is None or not _plaintext(username):
+    for name, owners in wanted:
+        for owner in owners:
+            found, credential = held(owner, name)
+            if found:
+                if not gives_username(credential):
+                    return False
+                break
+        else:
             return False
     return True
 
@@ -6254,6 +6297,17 @@ def _connection_problem(connection: Any) -> str | None:
     if connection.get("sshtunnel"):
         # A hop the testbed names in another way: refused rather than walked.
         return "its connection goes through an `sshtunnel:`, which --no-telnet does not follow"
+    return _address_field_problem(connection)
+
+
+def _address_field_problem(connection: Any) -> str | None:
+    """A `port:`, `ip:` or `host:` of one block that is not a port, an address or a hostname, or None.
+
+    A control character, a blank, a leading `-` or any other word in one
+    reaches the spawned line as an option or a second argument.
+    """
+    if not hasattr(connection, "get"):
+        return None
     port = connection.get("port")
     if not _plain_port(port) or (isinstance(port, str) and _CONTROL.search(port)):
         return "its connection's `port:` is not a port number"
@@ -6262,6 +6316,26 @@ def _connection_problem(connection: Any) -> str | None:
         text = str(value) if value is not None else ""
         if text and (not _PLAIN_HOST.fullmatch(text) or text.startswith("-")):
             return f"its connection's `{key}:` is not an address or a hostname"
+    return None
+
+
+def api_block_field_problem(device) -> str | None:
+    """An API block on the path whose `port:`, `ip:` or `host:` is more than a port or an address, or None.
+
+    In every run, not only under --no-telnet: unicon spawns `<protocol>
+    <host> <port>` for an API block it chooses, a program named like its
+    protocol (HTTPie's `http`, for one), so a crafted field is an option to
+    that program. Every API block of the device and of every jump host on
+    the path (:func:`on_the_path`), used or not.
+    """
+    for holder, hop, connections in on_the_path(device):
+        whose = f"the jump host {getattr(holder, 'name', '')}'s" if hop else "its"
+        for name, connection in connections.items():
+            if not api_block(connection):
+                continue
+            problem = _address_field_problem(connection)
+            if problem:
+                return problem.replace("its connection's", f"in {whose} API connection '{name}', the", 1)
     return None
 
 
@@ -6818,6 +6892,16 @@ def _run_device(
             f"not logged into: {misspelt}. unicon spawns the program the protocol names and builds the "
             f"connection's `ssh_options` only into a line that says `ssh` exactly, so the estate's pinned "
             f"host keys would not be applied. Nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TESTBED
+        log.warning("%s: %s", device.name, outcome.error)
+        return outcome
+    crafted = api_block_field_problem(device)
+    if crafted is not None:
+        outcome.error = (
+            f"not logged into: {crafted}. unicon spawns a program named like the block's protocol with "
+            f"its host and port as arguments, so anything more there reaches that program as an option. "
+            f"Nothing was sent to it"
         )
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s: %s", device.name, outcome.error)
@@ -8791,6 +8875,7 @@ def run_collect(
     confirm_host_key: hostkeys.Confirm | None = None,
     commands: Recollect | None = None,
     recollect_of: str = "",
+    retry_not_live: Iterable[str] = (),
     host_keys: str = hostkeys.STRICT,
     tolerate_unprivileged: bool = False,
     no_legacy_ssh: bool = False,
@@ -8836,6 +8921,9 @@ def run_collect(
     ``retry_of`` is the run whose missed devices this one collects again, as
     a retry round does. Recorded so the run, which holds those few devices
     only, is never read as the estate in place of that run.
+
+    ``retry_not_live`` are the devices of that run left to retry that the
+    testbed no longer has: skipped, and named in collect.log.
 
     With ``verify_reachability`` the run additionally pings the neighbour
     addresses each device has learned. This is the one part of DiscoNet that
@@ -9070,6 +9158,12 @@ def run_collect(
             __version__, len(selected), snapshot_root,
         )
         log.info("allowlist: %s", policy.source)
+        not_live = [str(name) for name in retry_not_live]
+        if not_live:
+            log.warning(
+                "not retried from %s, no longer in the testbed (commented out or removed): %s",
+                retry_of or "the earlier run", ", ".join(not_live),
+            )
         chosen = tuple(policy.available_features if features is None else features)
         skipped = tuple(key for key in policy.available_features if key not in chosen)
         log.info(

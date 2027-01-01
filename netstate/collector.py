@@ -6179,10 +6179,18 @@ def _login_gives_username(holder: Any) -> bool:
 
     No model of which set a login takes: every set the device names, a set
     of its own shadowing the testbed's of the same name whole (no field is
-    merged across), every set the testbed names (`enable` aside, which holds
-    the enable password), and every `login_creds`
-    entry of every connection, its `arguments:` included. Any set that
-    gives none, or a name that resolves to no set, makes it False.
+    merged across), every set the testbed names, every set of each
+    connection's own `credentials:`, and every `login_creds` entry of every
+    connection, its `arguments:` included, resolved against that
+    connection's own sets first, then the device's, then the testbed's.
+    `enable` holds the enable password and is left out, unless a
+    `login_creds` names it. Any set that gives no username, or a name that
+    resolves to no set, makes it False.
+
+    A set is looked up by its name among the names its owner lists, never
+    with `get`: pyATS's Credentials hands back `default` for a name it does
+    not hold (0.5.2's first cut was passed that way, with `login_creds:
+    [enable]` and an enable set of the connection's own).
     """
     testbed = getattr(holder, "testbed", None)
     own = getattr(holder, "credentials", None)
@@ -6194,51 +6202,54 @@ def _login_gives_username(holder: Any) -> bool:
         except Exception:  # noqa: BLE001 - a credentials object that cannot be listed names none
             return []
 
-    def resolved(name: str) -> Any:
-        for owner in (own, shared):
-            try:
-                if hasattr(owner, "get") and owner.get(name) is not None:
-                    return owner.get(name)
-            except Exception:  # noqa: BLE001 - a credentials object that cannot be read gives none
-                continue
-        return None
+    def held(owner: Any, name: str) -> tuple[bool, Any]:
+        """(whether ``owner`` lists a set of this name, the set)."""
+        if name not in names_of(owner):
+            return False, None
+        try:
+            return True, owner[name]
+        except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
+            return True, None
 
-    # `enable` holds the enable password, never a login's username, unless a
-    # connection's `login_creds` names it.
-    names = [name for name in names_of(own) + names_of(shared) if name != "enable"]
-    for connection in _connections(holder).values():
-        if not hasattr(connection, "get"):
-            continue
-        arguments = connection.get("arguments")
-        for source in (connection, arguments if hasattr(arguments, "get") else {}):
-            named = source.get("login_creds")
-            if isinstance(named, str):
-                names.append(named)
-            elif isinstance(named, (list, tuple)):
-                names.extend(str(name) for name in named)
-    if not names:
-        return False
-    # A connection's own `credentials:` is a set unicon may log in with: one
-    # that gives no username (0.5.1 left it out here) makes it False, so a
-    # crafted login name on this machine is no longer exempt through it.
+    def gives_username(credential: Any) -> bool:
+        try:
+            username = credential.get("username") if hasattr(credential, "get") else None
+        except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
+            return False
+        return username is not None and bool(_plaintext(username))
+
+    # Each set to check, with where its name is looked up, in that order.
+    wanted: list[tuple[str, tuple[Any, ...]]] = [
+        (name, (own, shared)) for name in names_of(own) + names_of(shared) if name != "enable"
+    ]
     for connection in _connections(holder).values():
         if not hasattr(connection, "get"):
             continue
         sets = connection.get("credentials")
-        for set_name in names_of(sets):
-            if set_name == "enable":
-                continue
-            try:
-                credential = sets.get(set_name)
-            except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
-                return False
-            username = credential.get("username") if hasattr(credential, "get") else None
-            if username is None or not _plaintext(username):
-                return False
-    for name in dict.fromkeys(names):
-        credential = resolved(name)
-        username = credential.get("username") if hasattr(credential, "get") else None
-        if username is None or not _plaintext(username):
+        named: list[str] = []
+        arguments = connection.get("arguments")
+        for source in (connection, arguments if hasattr(arguments, "get") else {}):
+            listed = source.get("login_creds")
+            if isinstance(listed, str):
+                named.append(listed)
+            elif isinstance(listed, (list, tuple)):
+                named.extend(str(name) for name in listed)
+        # A connection's own sets are ones unicon may log in with, `enable`
+        # too where this connection's `login_creds` names it.
+        wanted.extend(
+            (name, (sets,)) for name in names_of(sets) if name != "enable" or name in named
+        )
+        wanted.extend((name, (sets, own, shared)) for name in named)
+    if not wanted:
+        return False
+    for name, owners in wanted:
+        for owner in owners:
+            found, credential = held(owner, name)
+            if found:
+                if not gives_username(credential):
+                    return False
+                break
+        else:
             return False
     return True
 

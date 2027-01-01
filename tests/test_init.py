@@ -757,18 +757,22 @@ class TheCommandLineAsksOnlyForWhatIsMissing(InADirectory):
         status, printed, _asked = self.run_cli(["init", "--addresses", hosts, "--output", str(self.output)])
         self.assertEqual(status, 1)
         self.assertIn("Not read: 4 line(s)", printed)
-        self.assertIn(f"{hosts}, line 2: 'core-9'", printed)
+        # 0.5.2: only the address-like cells are quoted; any other word is counted.
+        self.assertIn(f"{hosts}, line 2: 1 cell not shown", printed)
         self.assertIn("a hostname is not resolved", printed)
-        self.assertIn(f"{hosts}, line 3: '192.0.2.300 bad-octet' — not an IPv4 address (an octet above 255)", printed)
+        self.assertIn(f"{hosts}, line 3: '192.0.2.300' and 1 other cell not shown — not an IPv4 address "
+                      "(an octet above 255)", printed)
         self.assertIn(f"{hosts}, line 5: '192.0.2.0/33'", printed)
         self.assertIn("the prefix length or an octet is out of range", printed)
-        self.assertIn(f"{hosts}, line 6: '2001:db8::7 v6' — an IPv6 address", printed)
+        self.assertIn(f"{hosts}, line 6: '2001:db8::7' and 1 other cell not shown — an IPv6 address", printed)
+        for cells in ("core-9", "bad-octet", "2001:db8::7 v6"):
+            self.assertNotIn(cells, printed)
         self.assertEqual(list(self.devices()), ["edge-1"])
 
     def test_a_sheet_s_header_and_title_are_not_unread_lines_but_a_row_below_them_is(self):
         sheet = self.write("hosts.csv", "Management list\nHostname,Mgmt IP\nedge-1,192.0.2.1\ncore-9,tbd\n")
         found = inventory.read_address_file(sheet)
-        self.assertEqual([(line, text) for _where, line, text, _why in found.unread], [(4, "core-9 tbd")])
+        self.assertEqual([(line, text) for _where, line, text, _why in found.unread], [(4, "2 cells not shown")])
 
     def test_a_timeout_or_worker_count_that_cannot_be_is_an_argument_error(self):
         for bad in (["--probe-timeout", "0"], ["--probe-timeout", "-1"], ["--probe-timeout", "soon"],

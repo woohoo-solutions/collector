@@ -222,9 +222,10 @@ def dedupe(hosts: Iterable[Host]) -> list[Host]:
             # Two names on one address is either one device listed twice or
             # a column read as the address that is not the device's. Either
             # way the second name is dropped, and that is said.
+            # Neither name is quoted: the second may be a cell that is no
+            # name at all (a password in a text list's second word).
             log.warning(
-                "%s is listed as %s and again as %s; it is kept once, as %s",
-                host.address, kept.name, host.name, kept.name,
+                "%s is listed twice with different names; the first is kept", host.address,
             )
         # A list says nothing about how a device is reached; a sweep that
         # found it only on telnet does, and that evidence is kept.
@@ -262,12 +263,13 @@ NAME_HEADERS: Mapping[str, int] = MappingProxyType({
 # under one of these named the devices, and such a column held passwords often
 # enough that in a sheet with a header row it never names them (0.5.2).
 EQUIPMENT_HEADERS = frozenset({
-    "router", "switch", "device", "node", "host", "uređaj", "uredjaj", "gerät", "ruter", "svič",
+    "router", "switch", "device", "node", "host", "uređaj", "uredjaj", "gerät", "geraet", "ruter", "svič",
 })
 
 # The headers a hand-kept text list (.txt, or no extension) still reads as the
-# name, as 0.5.1 did: its reader is unchanged in 0.5.2.
-TEXT_LIST_NAME_HEADERS = frozenset({
+# name, as 0.5.1 did: its reader is unchanged in 0.5.2. Not part of the
+# contract with DiscoNet.
+_TEXT_LIST_NAME_HEADERS = frozenset({
     "hostname", "host name", "host", "name", "device", "device name", "node",
     "sysname", "naziv", "ime", "uređaj", "uredjaj", "gerät", "geraet", "gerätename", "geraetename",
     "router", "switch",
@@ -275,7 +277,7 @@ TEXT_LIST_NAME_HEADERS = frozenset({
 
 # 0.5.1's private name, kept for one minor release (removed in 0.6.0): every
 # header this reader may take as a name anywhere, a sheet's or a text list's.
-_NAME_HEADERS = frozenset(NAME_HEADERS) | TEXT_LIST_NAME_HEADERS
+_NAME_HEADERS = frozenset(NAME_HEADERS) | _TEXT_LIST_NAME_HEADERS
 
 
 # A header that names a credential: its column is never a device's name.
@@ -287,14 +289,16 @@ _NAME_HEADERS = frozenset(NAME_HEADERS) | TEXT_LIST_NAME_HEADERS
 # so `ssh_password`, `Device_Password`, `pwd1` and `api_key` are read as
 # their words (0.5.1's second cut missed them at the underscore).
 def _header_words(title: str) -> list[str]:
-    return [word for word in re.split(r"[^a-zA-Z\u00C0-\u024F]+", (title or "").lower()) if word]
+    # Letters of any script: a Cyrillic word is a word (0.5.2; it vanished).
+    return [word for word in re.split(r"[\W\d_]+", (title or "").lower()) if word]
 
 
 # A word of a header that names a credential: its column is never a device's
 # name. In the three languages the sheets come in.
 _CREDENTIAL_WORD = re.compile(
     r"pass\w*|pwd?|secrets?|keys?|authkeys?|community|psk|enable|tokens?|otp|pin|credentials?|"
-    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|tacacs\w*|radius|authentication|"
+    r"users?|usernames?|logins?|korisni\w*|kennwort|lozinka|šifra|sifra|лозинка|шифра|tacacs\w*|radius|"
+    r"authentication|"
     r"geslo|hasło|haslo|parola|lösenord|losenord|wachtwoord|contraseña|contrasena|senha|mot"
 )
 def _names_a_credential(title: str) -> bool:
@@ -333,11 +337,13 @@ _ADDRESS_TITLE_WORDS = frozenset({
 
 
 def _title_words(title: str) -> list[str]:
-    return [word for word in re.split(r"[^0-9a-z\u00C0-\u024F]+", (title or "").casefold()) if word]
+    # Split in any script: every word of a title, Cyrillic or CJK too, must
+    # be a recognized one for the title to be quoted.
+    return [word for word in re.split(r"[\W_]+", (title or "").casefold()) if word]
 
 
 _RECOGNIZED_TITLE_WORDS = _ADDRESS_TITLE_WORDS | frozenset(
-    word for header in (*NAME_HEADERS, *EQUIPMENT_HEADERS, *TEXT_LIST_NAME_HEADERS) for word in _title_words(header)
+    word for header in (*NAME_HEADERS, *EQUIPMENT_HEADERS, *_TEXT_LIST_NAME_HEADERS) for word in _title_words(header)
 )
 
 
@@ -639,7 +645,7 @@ def _choose_name_column(
     kept for a hand-kept text list and for a sheet with no header row.
 
     (a) A column whose whole header is a text list's name header
-    (:data:`TEXT_LIST_NAME_HEADERS`: `name`, `hostname`, `router`, `naziv`,
+    (:data:`_TEXT_LIST_NAME_HEADERS`: `name`, `hostname`, `router`, `naziv`,
     `gerät` ...) and no credential word. Two of them are refused.
     (b) A sheet with no header row (.csv, .tsv, .xlsx) gives no names, and
     says so once. A hand-kept text list: each row's one name-like word
@@ -662,7 +668,7 @@ def _choose_name_column(
         return
     exact = [
         index for index, text in enumerate(header)
-        if text.strip().casefold() in TEXT_LIST_NAME_HEADERS and not _names_a_credential(text)
+        if text.strip().casefold() in _TEXT_LIST_NAME_HEADERS and not _names_a_credential(text)
     ]
     if len(exact) > 1:
         raise _refuse_names(source, header, "more than one column is headed as the devices' name")
@@ -894,12 +900,31 @@ def _read_text(path: Path) -> str:
     CSV holds one.
     """
     data = path.read_bytes()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data:
+    if _utf16(data):
         raise InventoryError(
-            f"{path} is saved as UTF-16 (or holds NUL bytes), which this does not read; save the file as "
-            f"UTF-8 (in Excel: Save As, CSV UTF-8) and try again"
+            f"{path} is saved as UTF-16, which this does not read; save the file as UTF-8 (in Excel: "
+            f"Save As, CSV UTF-8) and try again"
         )
-    return data.decode("utf-8-sig", errors="replace")
+    # A stray NUL in a UTF-8 file is one unreadable character, as a byte
+    # that is no UTF-8 is; the rest is read as 0.5.1 read it.
+    return data.decode("utf-8-sig", errors="replace").replace("\x00", "\ufffd")
+
+
+def _utf16(data: bytes) -> bool:
+    """Is this file UTF-16: a UTF-16 byte order mark, or NULs at mostly even or mostly odd offsets?
+
+    Text in UTF-16 without a mark has a NUL in every other byte where it is
+    Latin; a UTF-8 file with a NUL or two has them anywhere. Read from the
+    first 4 KiB.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    sample = data[:4096]
+    nuls = [index for index, byte in enumerate(sample) if byte == 0]
+    if len(nuls) < max(2, len(sample) // 4):
+        return False
+    even = sum(1 for index in nuls if index % 2 == 0)
+    return max(even, len(nuls) - even) >= 0.9 * len(nuls)
 
 
 def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
@@ -1131,7 +1156,7 @@ def read_address_file(path: Path | str) -> AddressFile:
             begun.add(source)
             continue
         if not _addresses_in(cells):
-            written = " ".join(cell for cell in cells if cell)
+            written = _unread_text(cells)
             if any(_is_ipv6(cell) for cell in cells if cell):
                 unread.append((source, line, written, f"an IPv6 address; {IPV4_ONLY}"))
                 begun.add(source)
@@ -1150,6 +1175,28 @@ def read_address_file(path: Path | str) -> AddressFile:
         )
     log.info("%s read from %s", found.describe(), path)
     return found
+
+
+# A cell that looks like an address or a subnet, valid or not: what a line
+# that names no device is quoted by, so the reader sees the octet to fix.
+# Four dotted numbers, with a prefix or not; an IPv6 address is read as one.
+_ADDRESS_SHAPED = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,3})?")
+
+
+def _unread_text(cells: Sequence[str]) -> str:
+    """A line that names no device, as it is said: only its address-like cells and header words quoted.
+
+    Any other cell is counted, not quoted: a hand-kept list's line without
+    an address may be a hostname and a password (0.5.1 printed it whole).
+    """
+    present = [cell for cell in cells if cell]
+    shown = [cell for cell in present if _ADDRESS_SHAPED.fullmatch(cell) or _is_ipv6(cell) or _said_title(cell)]
+    hidden = len(present) - len(shown)
+    parts = [f"'{' '.join(shown)}'"] if shown else []
+    if hidden:
+        parts.append(f"{hidden} other cell{'s' if hidden != 1 else ''} not shown" if shown
+                     else f"{hidden} cell{'s' if hidden != 1 else ''} not shown")
+    return " and ".join(parts)
 
 
 def _why_unread(cells: Sequence[str]) -> str:

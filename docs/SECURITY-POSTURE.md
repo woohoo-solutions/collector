@@ -460,6 +460,13 @@ temporary directory is removed at the start of the next `collect`.
 
 ### Limits you should know
 
+- **A default run trusts the testbed's ssh and telnet fields.** Without
+  `--no-telnet`, the `host:` of an ssh or telnet block is not checked (a
+  known issue of 0.5.1 and 0.5.2): a crafted testbed with `host:
+  "-oProxyCommand=..."` can run a command on the collecting machine. An
+  API block's fields are checked in every run, and under `--no-telnet`
+  every field on the path is. Review a testbed you did not write, or
+  collect with `--no-telnet`.
 - **Redaction is a set of patterns.** A secret typed where no keyword
   precedes it survives, user names and what operators wrote in descriptions
   are kept, and a platform outside the support list is not covered.

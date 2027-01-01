@@ -115,6 +115,46 @@ class A2ConnectionCredentialsWithNoUsername(LadderTestCase):
         self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
         self.assertTrue(device.commands)
 
+    def test_login_creds_naming_a_connections_enable_set_exempts_nothing(self):
+        # The PM's review of the first cut: `login_creds: [enable]` and an enable
+        # set of the connection's own, under a testbed default with a username.
+        # pyATS's Credentials hands back `default` for a name it does not hold.
+        from pyats.topology.credentials import Credentials
+        for form in ({"login_creds": ["enable"]}, {"login_creds": "enable"},
+                     {"arguments": {"login_creds": "enable"}}, {"arguments": {"login_creds": ["enable"]}}):
+            with self.subTest(form=form, where="device"):
+                connection = {"protocol": "ssh", "ip": ADDRESS,
+                              "credentials": Credentials({"enable": {"password": "x"}}), **form}
+                device, outcome = self.collect_with(connection, Credentials({
+                    "default": {"username": "netops", "password": "login-secret"}}))
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+            with self.subTest(form=form, where="jump host"):
+                hop = SimpleNamespace(
+                    name="jh", credentials=Credentials({"default": {"username": "netops", "password": "x"}}),
+                    tacacs={"username": self.LOCAL},
+                    connections={"cli": {"protocol": "ssh", "ip": "192.0.2.9",
+                                         "credentials": Credentials({"enable": {"password": "x"}}), **form}})
+                testbed = SimpleNamespace(devices={"jh": hop}, custom={}, tacacs={"username": self.LOCAL},
+                                          credentials={})
+                hop.testbed = testbed
+                with mock.patch.object(getpass, "getuser", return_value=self.LOCAL):
+                    device = self.device("sw-1#\n", testbed=testbed,
+                                         connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jh"})
+                    outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+                self.assertIn("jump host jh", outcome.error)
+
+    def test_a_name_credentials_do_not_hold_is_not_taken_for_default(self):
+        from pyats.topology.credentials import Credentials
+        holder = SimpleNamespace(
+            name="r1", testbed=None, credentials=Credentials({"default": {"username": "netops", "password": "x"}}),
+            connections={"cli": {"protocol": "ssh", "ip": ADDRESS, "login_creds": ["alt"]}})
+        self.assertFalse(collector._login_gives_username(holder))
+        holder.connections["cli"]["credentials"] = Credentials({"alt": {"username": "netops", "password": "y"}})
+        self.assertTrue(collector._login_gives_username(holder))
+
     def test_the_rule_itself(self):
         holder = SimpleNamespace(
             name="r1", credentials={"default": {"username": "netops", "password": "x"}}, testbed=None,
@@ -223,6 +263,24 @@ class B6Utf16IsRefusedWithWhatToDo(SheetTestCase):
                     self.assertNotIn("no IPv4 addresses", str(caught.exception))
 
 
+class B6AStrayNulInUtf8IsOneUnreadableCharacter(SheetTestCase):
+    def test_a_utf8_file_with_a_trailing_nul_reads_every_address(self):
+        for name, text in (("list.txt", "192.0.2.11 pe-1\n192.0.2.12 pe-2\n"),
+                           ("list.csv", "Hostname,Mgmt IP\npe-1,192.0.2.11\npe-2,192.0.2.12\n")):
+            with self.subTest(name=name):
+                path = self.directory / name
+                path.write_bytes(text.encode("utf-8") + b"\x00")
+                self.assertEqual([(h.address, h.name) for h in inventory.read_address_file(path).hosts],
+                                 [("192.0.2.11", "pe-1"), ("192.0.2.12", "pe-2")])
+
+    def test_utf16_without_a_mark_is_still_told_apart(self):
+        path = self.directory / "list.csv"
+        path.write_bytes(("Hostname,Mgmt IP\n" + "pe-1,192.0.2.11\n" * 20).encode("utf-16-le"))
+        with self.assertRaises(inventory.InventoryError) as caught:
+            inventory.read_address_file(path)
+        self.assertIn("save the file as UTF-8", str(caught.exception))
+
+
 class B7LeftOutWarningQuotesNoCellText(SheetTestCase):
     def left_out(self, rows) -> str:
         with self.assertLogs("netstate.inventory", logging.WARNING) as logged:
@@ -254,6 +312,33 @@ class B7LeftOutWarningQuotesNoCellText(SheetTestCase):
                               (["255.255.255.0", "y"], "s.csv", 3)])
         self.assertNotIn("Password", line)
         self.assertIn("column 2", line)
+
+    def test_a_title_in_another_script_is_named_by_number(self):
+        for title in ("Mgmt network (лозинка: тајна)", "Mgmt IP 密码", "Шифра", "лозинка"):
+            with self.subTest(title=title):
+                line = self.left_out([(["Hostname", title], "s.csv", 1), (["pe-1", "192.0.2.10"], "s.csv", 2),
+                                      (["pe-3", "255.255.255.0"], "s.csv", 3)])
+                self.assertNotIn(title, line)
+                self.assertIn("column 2", line)
+        for word in ("лозинка", "шифра", "Lozinka", "šifra", "sifra"):
+            self.assertTrue(inventory._names_a_credential(word), word)
+
+    def test_the_dedupe_warning_quotes_no_second_name(self):
+        path = self.write("list.txt", "192.0.2.11 pe-1\n192.0.2.11 WinterPw1\n")
+        with self.assertLogs("netstate.inventory", logging.WARNING) as logged:
+            hosts = inventory.read_hosts(path)
+        self.assertEqual(len(hosts), 1)
+        self.assertNotIn("WinterPw1", "\n".join(logged.output))
+        self.assertTrue(any("192.0.2.11 is listed twice with different names; the first is kept" in line
+                            for line in logged.output), logged.output)
+
+    def test_an_unread_line_quotes_only_its_address_like_cells(self):
+        path = self.write("list.txt", "core-1 hunter2x\n192.0.2.300 Zg7pass01\n192.0.2.11 pe-1\n")
+        found = inventory.read_address_file(path)
+        said = [(line, text) for _where, line, text, _why in found.unread]
+        self.assertEqual(said, [(1, "2 cells not shown"), (2, "'192.0.2.300' and 1 other cell not shown")])
+        for secret in ("hunter2x", "Zg7pass01", "core-1"):
+            self.assertNotIn(secret, repr(found.unread))
 
     def test_no_warning_of_the_reader_quotes_a_cell_that_is_no_header_word(self):
         # The warnings that name columns: the left-out row, the network-only
@@ -292,7 +377,8 @@ class CTheHeaderRule(SheetTestCase):
                                  ["pe-1", "pe-2"])
 
     def test_an_equipment_word_never_names_devices_and_it_is_said(self):
-        for title in ("Router", "switch", "Device", "NODE", "Host", "Uređaj", "uredjaj", "Gerät", "Ruter", "Svič"):
+        for title in ("Router", "switch", "Device", "NODE", "Host", "Uređaj", "uredjaj", "Gerät", "Geraet", "Ruter",
+                      "Svič"):
             with self.subTest(title=title):
                 path = self.write("s.csv", f"Mgmt IP,{title},Secret\n192.0.2.11,pe-1,Zg7pass01\n"
                                            "192.0.2.12,pe-2,Ri8pass02\n")
@@ -344,6 +430,13 @@ class CTheHeaderRule(SheetTestCase):
         self.assertEqual(self.names("Router IP", "pe-1 192.0.2.11", name="l.txt"), ["pe-1"])
         self.assertEqual(self.names("192.0.2.11 pe-1", "192.0.2.12 pe-2", name="l.txt"), ["pe-1", "pe-2"])
 
+    def test_a_bom_saved_txt_headed_router_ip_names_devices_by_that_column(self):
+        # An owner decision, pinned: a .txt list keeps 0.5.1's reader, and with
+        # its mark now read, a BOM-saved list reads as its clean twin did.
+        path = self.directory / "b_bom_router.txt"
+        path.write_bytes(b"\xef\xbb\xbfRouter IP\npe-1 192.0.2.11\npe-2 192.0.2.12\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
 
 # --------------------------------------------------------------------------
 # D. The public names DiscoNet imports
@@ -371,6 +464,9 @@ class DTheDiscoNetContract(unittest.TestCase):
         with self.assertRaises(TypeError):
             inventory.NAME_HEADERS["router"] = 1  # type: ignore[index]  # read-only by design
         self.assertFalse(set(inventory.NAME_HEADERS) & inventory.EQUIPMENT_HEADERS)
+        self.assertEqual(inventory.EQUIPMENT_HEADERS, frozenset({
+            "router", "switch", "device", "node", "host", "uređaj", "uredjaj", "gerät", "geraet", "ruter", "svič",
+        }))
 
     def test_the_telnet_note_helper(self):
         self.assertEqual(list(inspect.signature(testbedgen.with_telnet_note).parameters), ["lines", "protocol"])
@@ -395,7 +491,7 @@ class DTheDiscoNetContract(unittest.TestCase):
         from pathlib import Path
         readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
         for name in ("netstate.inventory.rows_to_hosts", "netstate.inventory.NAME_HEADERS",
-                     "netstate.testbedgen.with_telnet_note"):
+                     "netstate.inventory.EQUIPMENT_HEADERS", "netstate.testbedgen.with_telnet_note"):
             self.assertIn(name, readme)
 
 

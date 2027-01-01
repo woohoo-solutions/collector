@@ -284,7 +284,10 @@ class TheColumnsAreChosenPerTable(unittest.TestCase):
         with self.assertLogs("netstate.inventory", "WARNING") as logged:
             hosts = inventory.dedupe([Host("192.0.2.11", "pe-1"), Host("192.0.2.11", "pe-2")])
         self.assertEqual([(host.address, host.name) for host in hosts], [("192.0.2.11", "pe-1")])
-        self.assertTrue(any("pe-1" in line and "pe-2" in line for line in logged.output))
+        # 0.5.2: said with the address, neither name quoted (the second may be a password).
+        self.assertTrue(any("192.0.2.11 is listed twice with different names; the first is kept" in line
+                            for line in logged.output), logged.output)
+        self.assertFalse(any("pe-2" in line for line in logged.output))
 
 
 class EachRowGivesItsDeviceAddressOrIsLeftOutAloud(unittest.TestCase):

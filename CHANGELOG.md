@@ -36,8 +36,9 @@ only; field status is unchanged (`README.md`, "Field status").
   where it was the only one to retry. It is now skipped: said on the
   terminal and, where others are retried, in the retry's `collect.log`.
   Where it was the only one, nothing is collected and the retry exits 1 (3
-  where the run collected no device): the run it goes back to still
-  records it as not collected, and that record is not rewritten.
+  where the run collected no device). The run it goes back to is past
+  evidence and is not rewritten: the removed device stays "failed" in that
+  run's record, and in what is exported from it.
 - **Sheets, `init --addresses`**:
   - a `.txt` list saved with a byte order mark (Windows Notepad's "UTF-8
     with BOM") reads its first line; a `.csv` already did;
@@ -46,15 +47,25 @@ only; field status is unchanged (`README.md`, "Field status").
     a `.txt` line's subnet included; a cell copied from a web page was no
     address;
   - a `.txt`, `.csv` or `.tsv` file saved as UTF-16 (Excel's "Unicode
-    Text") is refused with "save the file as UTF-8"; 0.5.1 said it held no
-    IPv4 addresses;
+    Text"), told by its byte order mark or by NULs at mostly even or
+    mostly odd offsets, is refused with "save the file as UTF-8"; 0.5.1
+    said it held no IPv4 addresses. A stray NUL in a UTF-8 file is read as
+    one unreadable character, and the rest as 0.5.1 read it;
   - a warning that names a file's columns (a row left out, a header that
     names a network, rows with more than one address, a text list refused)
-    quotes a column's title only where each of its words is an address or
-    name header word (`Mgmt IP`, `Hostname`, `Gateway`), and names any
-    other column by its number (`column 2`). 0.5.1 printed the titles as
-    given, and a data row read as the header, or a header cell, could hold
-    a password.
+    quotes a column's title only where each of its words, in any script,
+    is an address or name header word (`Mgmt IP`, `Hostname`, `Gateway`),
+    and names any other column by its number (`column 2`). 0.5.1 printed
+    the titles as given, and a data row read as the header, or a header
+    cell, could hold a password. `лозинка` and `шифра` are credential words
+    now, beside `lozinka` and `šifra`;
+  - an address listed twice with two names is said without either name
+    ("listed twice with different names; the first is kept"): the second
+    could be a text list's password;
+  - a line `init` could not read is said with its number and why, and
+    quotes only the cells that look like an address or a subnet, or are
+    header words; any other cell is counted (`2 cells not shown`). 0.5.1
+    printed the line whole.
 - **The header rule of a sheet, as DiscoNet 1.6.3 reads it.** In a `.csv`,
   `.tsv` or `.xlsx` sheet with a header row, only a column headed, whole
   (casefolded, blanks around it trimmed), `hostname`, `host name` or
@@ -75,8 +86,8 @@ only; field status is unchanged (`README.md`, "Field status").
 
 ### Compatibility
 - **A sheet headed `Router`, `Switch`, `Device`, `Node` or `Host` no longer
-  names its devices.** Nor do `uređaj`, `uredjaj`, `gerät`, `ruter` and
-  `svič`. 0.5.1 took those columns as the names; `init` now names each
+  names its devices.** Nor do `uređaj`, `uredjaj`, `gerät`, `geraet`,
+  `ruter` and `svič`. 0.5.1 took those columns as the names; `init` now names each
   device by its address, warns once, and `finalize` renames it to the
   hostname it reports after the first collection. To keep the names, head
   the column `hostname` or `name`. Such a column held passwords often
@@ -86,6 +97,14 @@ only; field status is unchanged (`README.md`, "Field status").
   (`Hostname` and `Sysname`, `Name` and `Naziv`) are no longer refused
   either: no column names the devices, and it is said. `AmbiguousNameColumn`
   is now raised for a `.txt` list only.
+- **A `.txt` list keeps 0.5.1's reader**, which still takes a column
+  headed with a kind of equipment as the names. With its byte order mark
+  and zero-width characters now taken out, a `.txt` saved with a mark and
+  headed `Router IP` names its devices by that column, as the same list
+  without a mark did in 0.5.1; and a marked or zero-width `.txt` list that
+  0.5.1 read without names may now be refused (`AmbiguousNameColumn`), as
+  its clean twin was. If a text list may hold passwords, use a sheet
+  headed `hostname`.
 - **A warning names an unrecognized column by its number**, not its title.
   A program that read the titles out of the warning's text (DiscoNet 1.6.3
   does, to hide them) gets `column 2` in their place.
@@ -100,6 +119,14 @@ only; field status is unchanged (`README.md`, "Field status").
   included), now with the four two-word headers `naziv uređaja`, `ime uređaja`,
   `naziv uredjaja` and `ime uredjaja`.
 - No manifest key, failure code or flag changes.
+
+### Known issues
+- In a default run (without `--no-telnet`), the `host:` of an ssh or
+  telnet block is not checked, as in 0.5.1: a crafted testbed with
+  `host: "-oProxyCommand=..."` can run a command on the collecting
+  machine. Under `--no-telnet` it is checked and refused. A testbed is
+  trusted input in a default run; review one you did not write, or
+  collect with `--no-telnet`.
 
 ## 0.5.1
 

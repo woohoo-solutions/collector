@@ -154,13 +154,17 @@ Things to know:
   hostname-like and different names the devices (where it also holds
   filler, only with at least two names in at least half of its cells), and
   where rows hold a name in two such columns the list is refused; a text
-  list's header line is read as in 0.5.1. A file is read as UTF-8, with or
+  list's header line is read as in 0.5.1, so a `.txt` list reads an
+  equipment-headed column (`Router IP`) as names: if it may hold
+  passwords, use a sheet headed `hostname`. A file is read as UTF-8, with or
   without a byte order mark; one saved as UTF-16 is refused with "save the
   file as UTF-8". Zero-width characters (U+200B, U+200C, U+200D, U+2060,
   U+FEFF) are taken out of every cell before it is read. A warning about a
-  row left out quotes a column's title only where it is an address or name
-  header word (`Mgmt IP`, `Hostname`), and names any other column by its
-  number. (Known: where a row's address cell is empty, a valid IPv4 address
+  row left out quotes a column's title only where every word of it, in any
+  script, is an address or name header word (`Mgmt IP`, `Hostname`), and
+  names any other column by its number; a line that names no device quotes
+  only its address-like cells, and an address listed twice with two names
+  is said without them. (Known: where a row's address cell is empty, a valid IPv4 address
   in another cell, a credential's included, is taken as the device's
   address, as in 0.5.0.)
 - An address the file lists as telnet is asked on TCP/22 first like every
@@ -991,8 +995,9 @@ them to this shape):
   `InventoryError`.
 - `netstate.inventory.NAME_HEADERS`: the headers that name devices in a
   sheet with a header row, casefolded, each with its rank (0 outranks 1), a
-  read-only mapping. `netstate.inventory.EQUIPMENT_HEADERS` are the words
-  that never do.
+  read-only mapping.
+- `netstate.inventory.EQUIPMENT_HEADERS`: the equipment words that never
+  name devices in such a sheet, a frozenset.
 - `netstate.testbedgen.with_telnet_note(lines, protocol)`: one device's
   block of testbed lines, with the note that the run reached it over Telnet
   where `protocol` is `telnet`; returns `(lines, changed)`. It never writes
@@ -1001,7 +1006,10 @@ them to this shape):
 The 0.5.1 private names `netstate.inventory._rows_to_hosts`,
 `netstate.inventory._NAME_HEADERS` and `netstate.testbedgen._with_telnet_note`
 still work in 0.5.x and go in 0.6.0. `_NAME_HEADERS` is, as in 0.5.1, every
-header the reader may take as a name anywhere, a text list's included.
+header the reader may take as a name anywhere, a text list's included, and
+now adds the four two-word headers `naziv uređaja`, `ime uređaja`, `naziv
+uredjaja` and `ime uredjaja`. Nothing else in `netstate.inventory` is part
+of this contract.
 
 ## Development
 

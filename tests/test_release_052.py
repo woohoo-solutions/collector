@@ -11,6 +11,7 @@ import inspect
 import logging
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 from netstate import cli, collector, inventory, testbedgen
@@ -90,12 +91,18 @@ class A1ApiBlockFieldsInEveryRun(LadderTestCase):
 
 
 class A2ConnectionCredentialsWithNoUsername(LadderTestCase):
-    LOCAL = "CORP\\jdoe -W 127.0.0.6:23"
+    # A local name that is a name (the check on it passes) but not a plain
+    # username: refused unless exempt, so each test here is the exemption's.
+    LOCAL = "CORP\\jdoe"
 
-    def collect_with(self, connection: dict, credentials: dict | None = None):
-        testbed = SimpleNamespace(devices={}, custom={}, tacacs={"username": self.LOCAL}, credentials={})
-        with mock.patch.object(getpass, "getuser", return_value=self.LOCAL):
-            device = self.device("sw-1#\n", testbed=testbed, connection=connection, credentials=credentials or {
+    def collect_with(self, connection: dict, credentials: Any = None, local: str | None = None,
+                     testbed_credentials: Any = None):
+        local = self.LOCAL if local is None else local
+        testbed = SimpleNamespace(devices={}, custom={}, tacacs={"username": local},
+                                  credentials=testbed_credentials or {})
+        with mock.patch.object(getpass, "getuser", return_value=local):
+            device = self.device("sw-1#\n", testbed=testbed, connection=connection, credentials=credentials if
+                                 credentials is not None else {
                 "default": {"username": "netops", "password": "login-secret"},
                 "enable": {"password": "enable-secret"},
             })
@@ -145,6 +152,53 @@ class A2ConnectionCredentialsWithNoUsername(LadderTestCase):
                 self.assertEqual(device.commands, [])
                 self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
                 self.assertIn("jump host jh", outcome.error)
+
+    def test_an_implied_default_that_no_one_holds_exempts_nothing(self):
+        # The PM's second review: with no login_creds unicon logs in with
+        # `default`, and where no set of that name is held, with the local name.
+        alt = {"alt": {"username": "netops", "password": "x"}}
+        for label, connection, credentials, shared in (
+            ("connection only", {"protocol": "ssh", "ip": ADDRESS, "credentials": alt}, {}, None),
+            ("device only", None, alt, None),
+            ("testbed only", None, {}, alt),
+        ):
+            with self.subTest(case=label, where="device"):
+                device, outcome = self.collect_with(connection or {"protocol": "ssh", "ip": ADDRESS},
+                                                    credentials or {}, testbed_credentials=shared)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        for label, hop_connection, hop_credentials in (
+            ("jump host's connection only", {"protocol": "ssh", "ip": "192.0.2.9", "credentials": alt}, {}),
+            ("jump host's own only", {"protocol": "ssh", "ip": "192.0.2.9"}, alt),
+        ):
+            with self.subTest(case=label, where="jump host"):
+                hop = SimpleNamespace(name="jh", credentials=hop_credentials, tacacs={"username": self.LOCAL},
+                                      connections={"cli": hop_connection})
+                testbed = SimpleNamespace(devices={"jh": hop}, custom={}, tacacs={"username": self.LOCAL},
+                                          credentials={})
+                hop.testbed = testbed
+                with mock.patch.object(getpass, "getuser", return_value=self.LOCAL):
+                    device = self.device("sw-1#\n", testbed=testbed,
+                                         connection={"protocol": "ssh", "ip": ADDRESS, "proxy": "jh"})
+                    outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+                self.assertIn("jump host jh", outcome.error)
+
+    def test_the_local_name_itself_is_checked_under_no_telnet(self):
+        # Defense in depth: a shape the exemption model would let through, with
+        # a local name that is an option, is refused; a real one is not.
+        user = {"default": {"username": "netops", "password": "login-secret"}}
+        for local in ("-oX", "-oProxyCommand=x", "jdoe -W 127.0.0.6:23", "jdoe\t-x", "jdoe\x1b"):
+            with self.subTest(local=local):
+                device, outcome = self.collect_with({"protocol": "ssh", "ip": ADDRESS}, user, local=local)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        for local in ("CORP\\jdoe", "netops"):
+            with self.subTest(local=local):
+                device, outcome = self.collect_with({"protocol": "ssh", "ip": ADDRESS}, user, local=local)
+                self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+                self.assertTrue(device.commands)
 
     def test_a_name_credentials_do_not_hold_is_not_taken_for_default(self):
         from pyats.topology.credentials import Credentials
@@ -273,6 +327,26 @@ class B6AStrayNulInUtf8IsOneUnreadableCharacter(SheetTestCase):
                 self.assertEqual([(h.address, h.name) for h in inventory.read_address_file(path).hosts],
                                  [("192.0.2.11", "pe-1"), ("192.0.2.12", "pe-2")])
 
+    def test_a_utf8_head_with_a_utf16_tail_is_read_as_utf8(self):
+        path = self.directory / "mixed.txt"
+        path.write_bytes(b"192.0.2.11 pe-1\n192.0.2.12 pe-2\n" + "192.0.2.13 pe-3\n".encode("utf-16-le") * 40)
+        hosts = inventory.read_address_file(path).hosts
+        self.assertEqual([h.address for h in hosts][:2], ["192.0.2.11", "192.0.2.12"])
+
+    def test_a_file_with_no_address_and_nul_bytes_says_save_as_utf8(self):
+        path = self.directory / "cyrillic.txt"
+        path.write_bytes("адреса\n".encode("utf-16-le"))
+        with self.assertRaises(inventory.InventoryError) as caught:
+            inventory.read_address_file(path)
+        self.assertIn("save the file as UTF-8", str(caught.exception))
+
+    def test_a_csv_field_over_the_limit_is_refused_as_unreadable(self):
+        path = self.directory / "huge.csv"
+        path.write_text("Hostname,Mgmt IP\npe-1,\"" + "x" * 200_000 + "\"\n", encoding="utf-8")
+        with self.assertRaises(inventory.InventoryError) as caught:
+            inventory.read_address_file(path)
+        self.assertIn("is not a CSV this can read", str(caught.exception))
+
     def test_utf16_without_a_mark_is_still_told_apart(self):
         path = self.directory / "list.csv"
         path.write_bytes(("Hostname,Mgmt IP\n" + "pe-1,192.0.2.11\n" * 20).encode("utf-16-le"))
@@ -339,6 +413,15 @@ class B7LeftOutWarningQuotesNoCellText(SheetTestCase):
         self.assertEqual(said, [(1, "2 cells not shown"), (2, "'192.0.2.300' and 1 other cell not shown")])
         for secret in ("hunter2x", "Zg7pass01", "core-1"):
             self.assertNotIn(secret, repr(found.unread))
+
+    def test_an_unread_line_never_quotes_a_control_or_bidi_character(self):
+        path = self.write("list.txt", "ip\x1bIP\nip\u202eip\nfe80::1%eth0\n192.0.2.11 pe-1\n")
+        found = inventory.read_address_file(path)
+        self.assertEqual([text for _where, _line, text, _why in found.unread], ["1 cell not shown"] * 3)
+        line = self.left_out([(["Hostname", "Mgmt\x1b[2JIP"], "s.csv", 1), (["pe-1", "192.0.2.10"], "s.csv", 2),
+                              (["pe-3", "255.255.255.0"], "s.csv", 3)])
+        self.assertNotIn("\x1b", line)
+        self.assertIn("column 2", line)
 
     def test_no_warning_of_the_reader_quotes_a_cell_that_is_no_header_word(self):
         # The warnings that name columns: the left-out row, the network-only
@@ -436,6 +519,14 @@ class CTheHeaderRule(SheetTestCase):
         path = self.directory / "b_bom_router.txt"
         path.write_bytes(b"\xef\xbb\xbfRouter IP\npe-1 192.0.2.11\npe-2 192.0.2.12\n")
         self.assertEqual([h.name for h in inventory.read_hosts(path)], ["pe-1", "pe-2"])
+
+    def test_a_zero_width_txt_reads_like_its_clean_twin(self):
+        # The same owner decision, pinned: a cleaned .txt list reads as the
+        # same list without the marks did in 0.5.1, word for word.
+        marked = self.directory / "z200b_txt_sep.txt"
+        marked.write_text("192.0.2.2 \u200bS3cr3tB\n", encoding="utf-8")
+        clean = self.write("clean.txt", "192.0.2.2 S3cr3tB\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(marked)], [h.name for h in inventory.read_hosts(clean)])
 
 
 # --------------------------------------------------------------------------

@@ -1061,11 +1061,11 @@ class Round10(LadderTestCase):
         outcome = self.collect(device, no_telnet=True)
         self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
 
-    def tacacs_case(self, credentials: dict, connection: dict | None = None, testbed_credentials: dict | None = None):
+    def tacacs_case(self, credentials: dict, connection: dict | None = None, testbed_credentials: dict | None = None,
+                    local: str = "CORP\\jdoe -W 127.0.0.6:23"):
         import getpass
         from types import SimpleNamespace
         from unittest import mock
-        local = "CORP\\jdoe -W 127.0.0.6:23"
         testbed = SimpleNamespace(devices={}, custom={}, tacacs={"username": local},
                                   credentials=testbed_credentials or {})
         with mock.patch.object(getpass, "getuser", return_value=local):
@@ -1083,14 +1083,23 @@ class Round10(LadderTestCase):
              {"protocol": "ssh", "ip": ADDRESS, "arguments": {"login_creds": "alt"}}, None),
             ("tbdefault_user", {"default": nouser}, None, {"default": user}),
         ):
-            with self.subTest(case=label):
-                device, outcome = self.tacacs_case(credentials, connection, shared)
-                self.assertEqual(device.commands, [])
-                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
-        # A plain default username (and the enable set beside it): collected.
-        device, outcome = self.tacacs_case({"default": user, "enable": {"password": "enable-secret"}})
+            # 0.5.2: with a local name that is a name too, so the refusal is the
+            # exemption's, not the local name check's.
+            for local in ("CORP\\jdoe -W 127.0.0.6:23", "CORP\\jdoe"):
+                with self.subTest(case=label, local=local):
+                    device, outcome = self.tacacs_case(credentials, connection, shared, local=local)
+                    self.assertEqual(device.commands, [])
+                    self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        # A plain default username (and the enable set beside it): collected,
+        # where the local name is a name (`CORP\jdoe`). 0.5.2: a local name
+        # with a blank, a leading `-` or a control character is never exempt.
+        device, outcome = self.tacacs_case({"default": user, "enable": {"password": "enable-secret"}},
+                                           local="CORP\\jdoe")
         self.assertNotEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
         self.assertTrue(device.commands)
+        device, outcome = self.tacacs_case({"default": user, "enable": {"password": "enable-secret"}})
+        self.assertEqual(device.commands, [])
+        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
 
     def scanning(self):
         from unittest import mock
@@ -1445,16 +1454,16 @@ class Round9JumpHostCommandsAndPacing(LadderTestCase):
         import getpass
         from types import SimpleNamespace
         from unittest import mock
-        local = "CORP\\jdoe -W 127.0.0.6:23"
-        with mock.patch.object(getpass, "getuser", return_value=local):
-            device = self.device(
-                "sw-1#\n", credentials={"default": {"password": "login-secret"},
-                                         "other": {"username": "netops", "password": "x"}},
-                testbed=SimpleNamespace(devices={}, custom={}, tacacs={"username": local}),
-            )
-            outcome = self.collect(device, no_telnet=True)
-        self.assertEqual(device.commands, [])
-        self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
+        for local in ("CORP\\jdoe -W 127.0.0.6:23", "CORP\\jdoe"):
+            with self.subTest(local=local), mock.patch.object(getpass, "getuser", return_value=local):
+                device = self.device(
+                    "sw-1#\n", credentials={"default": {"password": "login-secret"},
+                                             "other": {"username": "netops", "password": "x"}},
+                    testbed=SimpleNamespace(devices={}, custom={}, tacacs={"username": local}),
+                )
+                outcome = self.collect(device, no_telnet=True)
+                self.assertEqual(device.commands, [])
+                self.assertEqual(outcome.failure_cause, collector.CAUSE_TELNET_OFF, outcome.error)
 
 
 @unittest.skipUnless(HAVE_UNICON, "needs unicon")

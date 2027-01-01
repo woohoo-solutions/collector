@@ -28,8 +28,17 @@ only; field status is unchanged (`README.md`, "Field status").
   was left unchecked where every set the device names gave a username, even
   when a connection's own `credentials:` held a set that gave none, and
   unicon may log in with that set. Such a set now ends the exemption
-  (`enable` aside, as for the device's own sets). It took a crafted login
-  name on this machine, and matters under `--no-telnet` only.
+  (`enable` aside, unless that connection's `login_creds` names it). Each
+  `login_creds` name is looked up in the connection's own sets, then the
+  device's, then the testbed's, by the names each lists: pyATS hands back
+  `default` for a name it does not hold. A connection with no
+  `login_creds` logs in with `default`, as unicon does, and where no set of
+  that name is held anywhere the name is not exempt. And under
+  `--no-telnet` the login name itself is now checked: one with a leading
+  `-`, a blank or a control character is never exempt (`CORP\jdoe`
+  passes), so a shape of credentials this misses still cannot put an
+  option on the ssh line. It took a crafted login name on this machine,
+  and matters under `--no-telnet` only.
 - **`--retry-failed` skips a device that has left the testbed.** A device
   that failed, or that an interrupted run did not reach, and was then
   removed from (or commented out of) the testbed, made the retry exit 2
@@ -48,9 +57,15 @@ only; field status is unchanged (`README.md`, "Field status").
     address;
   - a `.txt`, `.csv` or `.tsv` file saved as UTF-16 (Excel's "Unicode
     Text"), told by its byte order mark or by NULs at mostly even or
-    mostly odd offsets, is refused with "save the file as UTF-8"; 0.5.1
-    said it held no IPv4 addresses. A stray NUL in a UTF-8 file is read as
-    one unreadable character, and the rest as 0.5.1 read it;
+    mostly odd offsets in its first 4 KiB and in its first line, is refused
+    with "save the file as UTF-8"; 0.5.1 said it held no IPv4 addresses.
+    A stray NUL in a UTF-8 file, or a UTF-16 tail after a UTF-8 head, is
+    read as unreadable characters, and the rest as 0.5.1 read it. A file in
+    which no address is found and that holds NUL bytes says "save the file
+    as UTF-8" too (UTF-16 with no mark, in a script with no Latin);
+  - a CSV this cannot parse (a field over the csv module's limit) is
+    refused as "not a CSV this can read"; 0.5.1 stopped with an internal
+    error (exit 70);
   - a warning that names a file's columns (a row left out, a header that
     names a network, rows with more than one address, a text list refused)
     quotes a column's title only where each of its words, in any script,
@@ -63,9 +78,10 @@ only; field status is unchanged (`README.md`, "Field status").
     ("listed twice with different names; the first is kept"): the second
     could be a text list's password;
   - a line `init` could not read is said with its number and why, and
-    quotes only the cells that look like an address or a subnet, or are
-    header words; any other cell is counted (`2 cells not shown`). 0.5.1
-    printed the line whole.
+    quotes only the cells that are, whole, an address, a subnet or one
+    header word, and printable; any other cell is counted (`2 cells not
+    shown`). 0.5.1 printed the line whole. No quoted title or cell holds a
+    control or bidi character.
 - **The header rule of a sheet, as DiscoNet 1.6.3 reads it.** In a `.csv`,
   `.tsv` or `.xlsx` sheet with a header row, only a column headed, whole
   (casefolded, blanks around it trimmed), `hostname`, `host name` or
@@ -101,10 +117,14 @@ only; field status is unchanged (`README.md`, "Field status").
   headed with a kind of equipment as the names. With its byte order mark
   and zero-width characters now taken out, a `.txt` saved with a mark and
   headed `Router IP` names its devices by that column, as the same list
-  without a mark did in 0.5.1; and a marked or zero-width `.txt` list that
-  0.5.1 read without names may now be refused (`AmbiguousNameColumn`), as
-  its clean twin was. If a text list may hold passwords, use a sheet
-  headed `hostname`.
+  without a mark did in 0.5.1. A marked or zero-width `.txt` list now reads
+  like the same list without them: it may name devices by a word, or be
+  refused (`AmbiguousNameColumn`) where its clean twin was, including one
+  that 0.5.1 read with names. If a text list may hold passwords, use a
+  sheet headed `hostname`.
+- **Under `--no-telnet`, this machine's login name is checked**: one with
+  a leading `-`, a blank or a control character refuses the device where
+  pyATS may take it for `tacacs.username`.
 - **A warning names an unrecognized column by its number**, not its title.
   A program that read the titles out of the warning's text (DiscoNet 1.6.3
   does, to hide them) gets `column 2` in their place.
@@ -121,12 +141,14 @@ only; field status is unchanged (`README.md`, "Field status").
 - No manifest key, failure code or flag changes.
 
 ### Known issues
-- In a default run (without `--no-telnet`), the `host:` of an ssh or
-  telnet block is not checked, as in 0.5.1: a crafted testbed with
-  `host: "-oProxyCommand=..."` can run a command on the collecting
-  machine. Under `--no-telnet` it is checked and refused. A testbed is
-  trusted input in a default run; review one you did not write, or
-  collect with `--no-telnet`.
+- A default run (without `--no-telnet`) does not check ssh or telnet
+  blocks' `host:`, `command:`, `ssh_options` or credential usernames, as
+  in 0.5.1; `--no-telnet` does. A crafted testbed with `host:
+  "-oProxyCommand=..."`, a `command:`, an option in `ssh_options` or a
+  username with a blank can run a command on the collecting machine. A
+  testbed is trusted input in a default run: review one you did not
+  write, or collect with `--no-telnet`, under which this machine's login
+  name is checked too.
 
 ## 0.5.1
 

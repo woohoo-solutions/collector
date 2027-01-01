@@ -350,7 +350,10 @@ _RECOGNIZED_TITLE_WORDS = _ADDRESS_TITLE_WORDS | frozenset(
 def _said_title(title: str) -> bool:
     """May a warning quote this column title? Only where each of its words is a recognized header word."""
     words = _title_words(title)
-    return bool(words) and not _names_a_credential(title) and all(word in _RECOGNIZED_TITLE_WORDS for word in words)
+    # Printable only: a control or bidi character between two header words
+    # would reach the terminal (`ip\x1bIP`).
+    return bool(words) and title.isprintable() and not _names_a_credential(title) \
+        and all(word in _RECOGNIZED_TITLE_WORDS for word in words)
 
 
 def _column_said(index: int, title: str, quoted: bool = True) -> str:
@@ -910,6 +913,16 @@ def _read_text(path: Path) -> str:
     return data.decode("utf-8-sig", errors="replace").replace("\x00", "\ufffd")
 
 
+def _holds_nul(path: Path) -> bool:
+    """Does a text list or CSV hold a NUL byte (a UTF-16 file without a mark, in a script that has no Latin)?"""
+    if path.suffix.lower() == ".xlsx":
+        return False
+    try:
+        return b"\x00" in path.read_bytes()
+    except OSError:
+        return False
+
+
 def _utf16(data: bytes) -> bool:
     """Is this file UTF-16: a UTF-16 byte order mark, or NULs at mostly even or mostly odd offsets?
 
@@ -919,12 +932,19 @@ def _utf16(data: bytes) -> bool:
     """
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return True
+    def parity(sample: bytes) -> bool:
+        nuls = [index for index, byte in enumerate(sample) if byte == 0]
+        if len(nuls) < max(2, len(sample) // 4):
+            return False
+        even = sum(1 for index in nuls if index % 2 == 0)
+        return max(even, len(nuls) - even) >= 0.9 * len(nuls)
+
     sample = data[:4096]
-    nuls = [index for index, byte in enumerate(sample) if byte == 0]
-    if len(nuls) < max(2, len(sample) // 4):
-        return False
-    even = sum(1 for index in nuls if index % 2 == 0)
-    return max(even, len(nuls) - even) >= 0.9 * len(nuls)
+    # The first line too: a file that is UTF-8 at its head and holds a
+    # UTF-16 tail is read as UTF-8, as 0.5.1 read its rows.
+    end = sample.find(b"\n")
+    first = sample[:end + 2] if end >= 0 else sample
+    return parity(sample) and parity(first)
 
 
 def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
@@ -940,6 +960,13 @@ def _csv_rows(path: Path) -> list[tuple[list[str], str, int]]:
     could be a password; the same list saved as .txt is read row by row.
     """
     text = _read_text(path)
+    try:
+        return _csv_read(path, text)
+    except csv.Error as exc:
+        raise InventoryError(f"{path} is not a CSV this can read ({exc})") from None
+
+
+def _csv_read(path: Path, text: str) -> list[tuple[list[str], str, int]]:
     try:
         dialect: Any = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
     except csv.Error:
@@ -1172,6 +1199,8 @@ def read_address_file(path: Path | str) -> AddressFile:
         raise InventoryError(
             f"no IPv4 addresses or subnets found in {path}. Expected one address "
             f"or one subnet (192.0.2.0/28) per line, or a column of them in a sheet"
+            + ("; it holds NUL bytes, so it may be saved as UTF-16: save the file as UTF-8"
+               if _holds_nul(Path(path)) else "")
         )
     log.info("%s read from %s", found.describe(), path)
     return found
@@ -1183,6 +1212,17 @@ def read_address_file(path: Path | str) -> AddressFile:
 _ADDRESS_SHAPED = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,3})?")
 
 
+def _shown_cell(cell: str) -> bool:
+    """May a cell of an unread line be quoted: printable, and whole an address, a subnet or one header word?"""
+    if not cell.isprintable():
+        return False
+    if _ADDRESS_SHAPED.fullmatch(cell):
+        return True
+    if "%" not in cell and re.fullmatch(r"[0-9A-Fa-f:.]+(?:/[0-9]{1,3})?", cell) and _is_ipv6(cell):
+        return True
+    return cell.casefold() in _RECOGNIZED_TITLE_WORDS and not _names_a_credential(cell)
+
+
 def _unread_text(cells: Sequence[str]) -> str:
     """A line that names no device, as it is said: only its address-like cells and header words quoted.
 
@@ -1190,7 +1230,7 @@ def _unread_text(cells: Sequence[str]) -> str:
     an address may be a hostname and a password (0.5.1 printed it whole).
     """
     present = [cell for cell in cells if cell]
-    shown = [cell for cell in present if _ADDRESS_SHAPED.fullmatch(cell) or _is_ipv6(cell) or _said_title(cell)]
+    shown = [cell for cell in present if _shown_cell(cell)]
     hidden = len(present) - len(shown)
     parts = [f"'{' '.join(shown)}'"] if shown else []
     if hidden:
@@ -1223,6 +1263,8 @@ def read_hosts(path: Path | str) -> list[Host]:
         raise InventoryError(
             f"no IPv4 addresses found in {path}. Expected one address per line, "
             f"or a column of them in a sheet"
+            + ("; it holds NUL bytes, so it may be saved as UTF-16: save the file as UTF-8"
+               if _holds_nul(path) else "")
         )
     log.info("%d address(es) read from %s", len(hosts), path)
     return hosts

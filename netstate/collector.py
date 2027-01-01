@@ -6165,13 +6165,22 @@ def _usernames(holder: Any) -> list[Any]:
         from_credentials(getattr(testbed, "credentials", None) or {})
     # Only where every credential set the login can use gives a username:
     # otherwise unicon may take `tacacs.username`, whoever filled it in.
-    given = _login_gives_username(holder)
+    # And only a local name that is a name at all (0.5.2): no leading `-`,
+    # no blank and no control character, so a credentials shape this model
+    # misses still cannot put an option on the ssh line. `CORP\\jdoe` passes.
+    given = _login_gives_username(holder) and _plain_local_name(local)
     for owner in (holder, testbed):
         tacacs = getattr(owner, "tacacs", None)
         value = tacacs.get("username") if hasattr(tacacs, "get") else getattr(tacacs, "username", None)
         if value is not None and not (given and str(_plaintext(value) or value) == local):
             found.append(value)
     return found
+
+
+def _plain_local_name(name: str) -> bool:
+    """Is this machine's login name one that may be left out of the username rule: no `-` first, no blank, no control?"""
+    return bool(name) and not name.startswith("-") and not re.search(r"\s", name) and not _CONTROL.search(name) \
+        and name.isprintable()
 
 
 def _login_gives_username(holder: Any) -> bool:
@@ -6184,8 +6193,10 @@ def _login_gives_username(holder: Any) -> bool:
     connection, its `arguments:` included, resolved against that
     connection's own sets first, then the device's, then the testbed's.
     `enable` holds the enable password and is left out, unless a
-    `login_creds` names it. Any set that gives no username, or a name that
-    resolves to no set, makes it False.
+    `login_creds` names it. A connection that names no `login_creds` logs in
+    with `default`, as unicon does, so that name must resolve too. Any set
+    that gives no username, or a name that resolves to no set, makes it
+    False.
 
     A set is looked up by its name among the names its owner lists, never
     with `get`: pyATS's Credentials hands back `default` for a name it does
@@ -6240,6 +6251,10 @@ def _login_gives_username(holder: Any) -> bool:
             (name, (sets,)) for name in names_of(sets) if name != "enable" or name in named
         )
         wanted.extend((name, (sets, own, shared)) for name in named)
+        if not named:
+            # No `login_creds`: unicon logs in with the set named `default`,
+            # and where none is held anywhere, with `tacacs.username`.
+            wanted.append(("default", (sets, own, shared)))
     if not wanted:
         return False
     for name, owners in wanted:

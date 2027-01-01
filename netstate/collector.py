@@ -6218,6 +6218,23 @@ def _login_gives_username(holder: Any) -> bool:
                 names.extend(str(name) for name in named)
     if not names:
         return False
+    # A connection's own `credentials:` is a set unicon may log in with: one
+    # that gives no username (0.5.1 left it out here) makes it False, so a
+    # crafted login name on this machine is no longer exempt through it.
+    for connection in _connections(holder).values():
+        if not hasattr(connection, "get"):
+            continue
+        sets = connection.get("credentials")
+        for set_name in names_of(sets):
+            if set_name == "enable":
+                continue
+            try:
+                credential = sets.get(set_name)
+            except Exception:  # noqa: BLE001 - a set that cannot be read gives no username
+                return False
+            username = credential.get("username") if hasattr(credential, "get") else None
+            if username is None or not _plaintext(username):
+                return False
     for name in dict.fromkeys(names):
         credential = resolved(name)
         username = credential.get("username") if hasattr(credential, "get") else None
@@ -6254,6 +6271,17 @@ def _connection_problem(connection: Any) -> str | None:
     if connection.get("sshtunnel"):
         # A hop the testbed names in another way: refused rather than walked.
         return "its connection goes through an `sshtunnel:`, which --no-telnet does not follow"
+    return _address_field_problem(connection)
+
+
+def _address_field_problem(connection: Any) -> str | None:
+    """A `port:`, `ip:` or `host:` of one block that is not a port, an address or a hostname, or None.
+
+    A control character, a blank, a leading `-` or any other word in one
+    reaches the spawned line as an option or a second argument.
+    """
+    if not hasattr(connection, "get"):
+        return None
     port = connection.get("port")
     if not _plain_port(port) or (isinstance(port, str) and _CONTROL.search(port)):
         return "its connection's `port:` is not a port number"
@@ -6262,6 +6290,26 @@ def _connection_problem(connection: Any) -> str | None:
         text = str(value) if value is not None else ""
         if text and (not _PLAIN_HOST.fullmatch(text) or text.startswith("-")):
             return f"its connection's `{key}:` is not an address or a hostname"
+    return None
+
+
+def api_block_field_problem(device) -> str | None:
+    """An API block on the path whose `port:`, `ip:` or `host:` is more than a port or an address, or None.
+
+    In every run, not only under --no-telnet: unicon spawns `<protocol>
+    <host> <port>` for an API block it chooses, a program named like its
+    protocol (HTTPie's `http`, for one), so a crafted field is an option to
+    that program. Every API block of the device and of every jump host on
+    the path (:func:`on_the_path`), used or not.
+    """
+    for holder, hop, connections in on_the_path(device):
+        whose = f"the jump host {getattr(holder, 'name', '')}'s" if hop else "its"
+        for name, connection in connections.items():
+            if not api_block(connection):
+                continue
+            problem = _address_field_problem(connection)
+            if problem:
+                return problem.replace("its connection's", f"in {whose} API connection '{name}', the", 1)
     return None
 
 
@@ -6818,6 +6866,16 @@ def _run_device(
             f"not logged into: {misspelt}. unicon spawns the program the protocol names and builds the "
             f"connection's `ssh_options` only into a line that says `ssh` exactly, so the estate's pinned "
             f"host keys would not be applied. Nothing was sent to it"
+        )
+        outcome.failure_cause = CAUSE_TESTBED
+        log.warning("%s: %s", device.name, outcome.error)
+        return outcome
+    crafted = api_block_field_problem(device)
+    if crafted is not None:
+        outcome.error = (
+            f"not logged into: {crafted}. unicon spawns a program named like the block's protocol with "
+            f"its host and port as arguments, so anything more there reaches that program as an option. "
+            f"Nothing was sent to it"
         )
         outcome.failure_cause = CAUSE_TESTBED
         log.warning("%s: %s", device.name, outcome.error)
@@ -8791,6 +8849,7 @@ def run_collect(
     confirm_host_key: hostkeys.Confirm | None = None,
     commands: Recollect | None = None,
     recollect_of: str = "",
+    retry_not_live: Iterable[str] = (),
     host_keys: str = hostkeys.STRICT,
     tolerate_unprivileged: bool = False,
     no_legacy_ssh: bool = False,
@@ -8836,6 +8895,9 @@ def run_collect(
     ``retry_of`` is the run whose missed devices this one collects again, as
     a retry round does. Recorded so the run, which holds those few devices
     only, is never read as the estate in place of that run.
+
+    ``retry_not_live`` are the devices of that run left to retry that the
+    testbed no longer has: skipped, and named in collect.log.
 
     With ``verify_reachability`` the run additionally pings the neighbour
     addresses each device has learned. This is the one part of DiscoNet that
@@ -9070,6 +9132,12 @@ def run_collect(
             __version__, len(selected), snapshot_root,
         )
         log.info("allowlist: %s", policy.source)
+        not_live = [str(name) for name in retry_not_live]
+        if not_live:
+            log.warning(
+                "not retried from %s, no longer in the testbed (commented out or removed): %s",
+                retry_of or "the earlier run", ", ".join(not_live),
+            )
         chosen = tuple(policy.available_features if features is None else features)
         skipped = tuple(key for key in policy.available_features if key not in chosen)
         log.info(

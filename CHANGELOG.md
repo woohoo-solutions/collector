@@ -3,6 +3,104 @@
 Notable changes per release, newest first. `README.md` is the operator's
 guide to the current release; the full history is in git.
 
+## 0.5.2
+
+A correction release for 0.5.1: its three known issues, four fixes to the
+address-sheet reader of `init --addresses`, the sheet header rule of
+DiscoNet 1.6.3, and public names for what DiscoNet imports from the
+engine. Each fix has a test that failed on 0.5.1
+(`test_release_052.py` in `tests`). 0.5.2 has been verified by its test suite
+only; field status is unchanged (`README.md`, "Field status").
+
+### What changed
+- **An API block's `host:`, `ip:` and `port:` are checked in every run.**
+  In a default run (without `--no-telnet`) a block for an API (`protocol:`
+  `netconf`, `https`, `http`, `restconf`, `rest`, `grpc` or `gnmi`, with no
+  command, proxy or tunnel) with a crafted `host:` or `port:` could pass
+  options to a program named like its protocol (HTTPie's `http`, for one).
+  The field rules `--no-telnet` held it to (a port from 1 to 65535, an
+  address or hostname not starting with `-`, no blank and no control
+  character) now apply in every run, on the device and on every jump host
+  on the path. A block that breaks them is refused as `testbed`, with
+  nothing sent; under `--no-telnet` it is `telnet-off`, as before.
+- **A connection's own `credentials:` with no username exempts nothing.**
+  The login name of this machine, which pyATS fills `tacacs.username` with,
+  was left unchecked where every set the device names gave a username, even
+  when a connection's own `credentials:` held a set that gave none, and
+  unicon may log in with that set. Such a set now ends the exemption
+  (`enable` aside, as for the device's own sets). It took a crafted login
+  name on this machine, and matters under `--no-telnet` only.
+- **`--retry-failed` skips a device that has left the testbed.** A device
+  that failed, or that an interrupted run did not reach, and was then
+  removed from (or commented out of) the testbed, made the retry exit 2
+  where it was the only one to retry. It is now skipped: said on the
+  terminal and, where others are retried, in the retry's `collect.log`.
+  Where it was the only one, nothing is collected and the retry exits 1 (3
+  where the run collected no device): the run it goes back to still
+  records it as not collected, and that record is not rewritten.
+- **Sheets, `init --addresses`**:
+  - a `.txt` list saved with a byte order mark (Windows Notepad's "UTF-8
+    with BOM") reads its first line; a `.csv` already did;
+  - zero-width characters (U+200B, U+200C, U+200D, U+2060, U+FEFF) are
+    taken out of every cell before a header, a name or an address is read,
+    a `.txt` line's subnet included; a cell copied from a web page was no
+    address;
+  - a `.txt`, `.csv` or `.tsv` file saved as UTF-16 (Excel's "Unicode
+    Text") is refused with "save the file as UTF-8"; 0.5.1 said it held no
+    IPv4 addresses;
+  - a warning that names a file's columns (a row left out, a header that
+    names a network, rows with more than one address, a text list refused)
+    quotes a column's title only where each of its words is an address or
+    name header word (`Mgmt IP`, `Hostname`, `Gateway`), and names any
+    other column by its number (`column 2`). 0.5.1 printed the titles as
+    given, and a data row read as the header, or a header cell, could hold
+    a password.
+- **The header rule of a sheet, as DiscoNet 1.6.3 reads it.** In a `.csv`,
+  `.tsv` or `.xlsx` sheet with a header row, only a column headed, whole
+  (casefolded, blanks around it trimmed), `hostname`, `host name` or
+  `sysname`, or else `name`, `device name`, `naziv`, `ime`, `naziv
+  uređaja`, `ime uređaja`, `naziv uredjaja`, `ime uredjaja`, `gerätename`
+  or `geraetename`, names the devices; a hostname header outranks a name
+  header. No such header, or two of the same rank, names no device: each
+  is named by its address until `finalize` renames it, and one warning says
+  so, naming the columns by their number. A sheet with no header row still
+  gives no names, and a `.txt` list is read as in 0.5.1. No other spelling
+  is matched: `Host-name`, `Hostname (FQDN)` and `Device_Name` name
+  nothing.
+- **Public names for DiscoNet**: `netstate.inventory.rows_to_hosts`,
+  `netstate.inventory.NAME_HEADERS` (the ranked headers above, read-only),
+  `netstate.inventory.EQUIPMENT_HEADERS` and
+  `netstate.testbedgen.with_telnet_note`, documented in `README.md`, "For
+  DiscoNet", and held to their shape by a test.
+
+### Compatibility
+- **A sheet headed `Router`, `Switch`, `Device`, `Node` or `Host` no longer
+  names its devices.** Nor do `uređaj`, `uredjaj`, `gerät`, `ruter` and
+  `svič`. 0.5.1 took those columns as the names; `init` now names each
+  device by its address, warns once, and `finalize` renames it to the
+  hostname it reports after the first collection. To keep the names, head
+  the column `hostname` or `name`. Such a column held passwords often
+  enough that it is no longer trusted.
+- **A sheet with both a `Hostname` and a `Name` column is read**, by its
+  `Hostname` column, where 0.5.1 refused it. Two of the same rank
+  (`Hostname` and `Sysname`, `Name` and `Naziv`) are no longer refused
+  either: no column names the devices, and it is said. `AmbiguousNameColumn`
+  is now raised for a `.txt` list only.
+- **A warning names an unrecognized column by its number**, not its title.
+  A program that read the titles out of the warning's text (DiscoNet 1.6.3
+  does, to hide them) gets `column 2` in their place.
+- **A testbed whose API block has a `host:` or `port:` that is not an
+  address, a hostname or a port number** is refused in a default run too,
+  as `testbed`. Correct the block, or take it out.
+- **A retry of a removed device** exits 1 (or 3) where 0.5.1 exited 2.
+- The 0.5.1 private names `netstate.inventory._rows_to_hosts`,
+  `netstate.inventory._NAME_HEADERS` and `netstate.testbedgen._with_telnet_note`
+  still work in 0.5.x and go in 0.6.0. `_NAME_HEADERS` is, as in 0.5.1,
+  every header the reader may take as a name anywhere (a text list's
+  included), now with the four two-word headers `naziv uređaja`, `ime uređaja`,
+  `naziv uredjaja` and `ime uredjaja`.
+- No manifest key, failure code or flag changes.
+
 ## 0.5.1
 
 A correction release for 0.5.0. An independent review of 0.5.0 found
@@ -211,16 +309,7 @@ account:
   is. An `ssh -F <file>` configuration is not read.
 
 ### Known issues
-- In a default run (without `--no-telnet`), an API block with a crafted
-  `host:` or `port:` can pass options to a program named like its
-  protocol (HTTPie's `http`, for one): the field checks apply only under
-  `--no-telnet`. As in 0.5.0.
-- A connection-level `credentials:` set with no username still lets this
-  machine's login name, which pyATS fills `tacacs.username` with, go
-  unchecked; it takes a crafted login name on this machine.
-- A device that failed, or that an interrupted run did not reach, and that
-  was then removed from the testbed, still makes `--retry-failed` exit 2
-  where it was the only one to retry.
+The three known issues of 0.5.1 are fixed in 0.5.2 (see there).
 
 ### Formats, exit codes and flags
 - **Manifest, additive**: a merged manifest may carry

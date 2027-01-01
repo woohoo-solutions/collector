@@ -1251,7 +1251,7 @@ def _edit_block(
         if changed:
             report.ssh_options_set[outcome.name] = outcome.ssh_options
     if outcome.protocol:
-        out, changed = _with_telnet_note(out, outcome.protocol)
+        out, changed = with_telnet_note(out, outcome.protocol)
         if changed:
             report.telnet_noted.append(outcome.name)
     if outcome.double_enable:
@@ -1401,7 +1401,7 @@ def finalize(
         if not outcome.answered:
             repair = lines
             if outcome.protocol:
-                repair, changed = _with_telnet_note(lines, outcome.protocol)
+                repair, changed = with_telnet_note(lines, outcome.protocol)
                 if changed:
                     report.telnet_noted.append(name)
             elif outcome.ssh_options:
@@ -1558,11 +1558,14 @@ TELNET_FALLBACK_NOTE = (
 )
 
 
-def _with_telnet_note(lines: list[str], protocol: str) -> tuple[list[str], bool]:
+def with_telnet_note(lines: list[str], protocol: str) -> tuple[list[str], bool]:
     """Say under the connection that the run reached the device over telnet; change nothing else.
 
     A block that already says `protocol: telnet`, or already carries the
     note, is left alone. Its `ssh_options` stay: SSH is tried first again.
+    ``lines`` are one device's block of the testbed; returns the block and
+    whether it changed. Public, and part of the contract DiscoNet's
+    finalize writes the note by (README, "For DiscoNet").
     """
     if protocol != TELNET:
         return lines, False
@@ -1584,6 +1587,10 @@ def _with_telnet_note(lines: list[str], protocol: str) -> tuple[list[str], bool]
             out.insert(position, f"        {TELNET_FALLBACK_NOTE}")
             return out, True
     return out, False
+
+
+# 0.5.1's private name, kept for one minor release (removed in 0.6.0).
+_with_telnet_note = with_telnet_note
 
 
 def _with_double_enable(

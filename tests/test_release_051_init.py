@@ -58,26 +58,28 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
             self.assertNotIn(host.name, self.PASSWORDS)
 
     def test_names_with_spaces_do_not_hand_the_name_to_the_password(self):
-        path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,PE Zagreb 1,Zg7pass01\n192.0.2.12,PE Rijeka 1,Ri8pass02\n")
+        # 0.5.2: `Router` names no device (test_release_052.py); the
+        # same sheet under `Hostname`.
+        path = self.write("c.csv", "Mgmt IP,Hostname,Password\n192.0.2.11,PE Zagreb 1,Zg7pass01\n192.0.2.12,PE Rijeka 1,Ri8pass02\n")
         hosts = inventory.read_hosts(path)
         self.assertEqual([host.address for host in hosts], ["192.0.2.11", "192.0.2.12"])
         self.assertNoPassword(hosts)
-        # `Router` is a name header: its cells are the names, spaces and all
+        # `Hostname` is a name header: its cells are the names, spaces and all
         # (testbedgen.safe_name makes keys of them).
         self.assertEqual([host.name for host in hosts], ["PE Zagreb 1", "PE Rijeka 1"])
 
     def test_an_empty_name_cell_is_named_by_its_address(self):
-        path = self.write("c.csv", "Mgmt IP,Router,Password\n192.0.2.11,pe-zagreb-1,Zg7pass01\n192.0.2.12,,Ri8pass02\n")
+        path = self.write("c.csv", "Mgmt IP,Hostname,Password\n192.0.2.11,pe-zagreb-1,Zg7pass01\n192.0.2.12,,Ri8pass02\n")
         with self.assertLogs("netstate.inventory", logging.INFO) as logged:
             hosts = inventory.read_hosts(path)
         self.assertEqual([host.name for host in hosts], ["pe-zagreb-1", ""])
-        # The log names the column the names were taken from.
-        self.assertTrue(any("read from column 2 (Router)" in line for line in logged.output), logged.output)
+        # The log names the column the names were taken from (0.5.2: by number).
+        self.assertTrue(any("read from column 2" in line for line in logged.output), logged.output)
         self.assertFalse(any("Zg7pass01" in line or "Ri8pass02" in line for line in logged.output))
 
     def test_the_same_from_a_workbook(self):
         path = self.xlsx("c.xlsx", [
-            ["Mgmt IP", "Router", "Username", "Password"],
+            ["Mgmt IP", "Hostname", "Username", "Password"],
             ["192.0.2.11", "pe-zagreb-1", "netops", "Zg7pass01"],
             ["192.0.2.12", None, "netops", "Ri8pass02"],
         ])
@@ -99,10 +101,13 @@ class APasswordColumnNeverNamesADevice(SheetTestCase):
                 self.assertNoPassword(inventory.read_hosts(path))
 
     def test_a_name_header_that_mentions_snmp_is_still_a_name(self):
-        # Round 4: not a whole name header, so it names nothing; `Node` does.
+        # Round 4: not a whole name header, so it names nothing; `Name` does
+        # (0.5.2: `Node` is an equipment word and names nothing either).
         path = self.write("c.csv", "Mgmt IP,Node (SNMP sysName),Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["", ""])
         path = self.write("c.csv", "Mgmt IP,Node,Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
+        self.assertEqual([host.name for host in inventory.read_hosts(path)], ["", ""])
+        path = self.write("c.csv", "Mgmt IP,Name,Site\n192.0.2.11,pe-1,zg\n192.0.2.12,pe-2,zg\n")
         self.assertEqual([host.name for host in inventory.read_hosts(path)], ["pe-1", "pe-2"])
 
     def test_columns_under_no_name_header_name_nothing_and_it_is_said(self):
@@ -216,9 +221,12 @@ class RefuseWhenUnsure(SheetTestCase):
                     self.assertRightOrRefused(self.sheet(first, second, passwords))
 
     def test_an_exact_name_header_is_never_beside_another(self):
+        # 0.5.2, as DiscoNet 1.6.3: a hostname header outranks a name header;
+        # two of the same rank name nothing (test_release_052.py).
         path = self.write("s.csv", "Mgmt IP,Hostname,Name\n240.10.0.1,a-1,b-1\n240.10.0.2,a-2,b-2\n")
-        with self.assertRaises(inventory.InventoryError):
-            inventory.read_hosts(path)
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["a-1", "a-2"])
+        path = self.write("s.csv", "Mgmt IP,Name,Device name\n240.10.0.1,a-1,b-1\n240.10.0.2,a-2,b-2\n")
+        self.assertEqual([h.name for h in inventory.read_hosts(path)], ["", ""])
 
     def test_ordinary_sheets_still_work(self):
         path = self.write("s.csv", "Hostname,Mgmt IP,Site\npe-1,240.10.0.1,zg\npe-2,240.10.0.2,zg\n")

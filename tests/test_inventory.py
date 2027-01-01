@@ -19,7 +19,7 @@ from netstate.inventory import Host, InventoryError
 SHARED_STRINGS = (
     '<?xml version="1.0"?>'
     '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    "<si><t>Device</t></si><si><t>Mgmt IP</t></si>"
+    "<si><t>Hostname</t></si><si><t>Mgmt IP</t></si>"
     "<si><t>zz-xc_site_ncs540x_pe_1</t></si><si><t>203.0.113.140</t></si>"
     "<si><t>iosxr</t></si>"
     "</sst>"
